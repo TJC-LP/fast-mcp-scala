@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`@Param` on the fields of a nested case class reaches the schema at every depth** (GH #167).
+  A case class inside a `List`, `Vector`, `Set`, `Option[List[...]]`, map value, `Either` or
+  sealed-hierarchy case lost its fields' descriptions, examples, `schema` fragments and
+  `required` overrides; only the root argument and case classes nested directly (or in an
+  `Option`) kept them. The usual batch-tool shape, `lines: List[Line]`, advertised `Line`'s
+  fields bare. `@Param` is now applied where each property is derived, so the rule is the same
+  at every depth, for `inputSchema` and `outputSchema`, on both registration paths.
+  Two consequences: `@Param(required = false)` on a nested field that is neither an `Option` nor
+  defaulted is now a compile-time error wherever it appears (it was silently ignored in a `Set`
+  element, a map value, an `Either` side and a sealed case), and a case class with its own `McpSchema` / `McpInputCodec` no longer has
+  its fields' `@Param` merged into that schema: a user-written schema is advertised as written. That now includes a case of a
+  `@jsonDiscriminator` hierarchy with its own `McpSchema`, whose own schema was ignored until now:
+  it is advertised as that schema with the discriminator added (merged into its `properties`
+  and `required` when it is an object schema, so a closed one accepts the tag; through `allOf`
+  otherwise).
+  Binary compatible: code expanded by 1.1.x keeps calling `MacroUtils.injectSchemaMetadata`,
+  which is unchanged.
+
 ## [1.1.1] - 2026-11-16
 
 ### Fixed

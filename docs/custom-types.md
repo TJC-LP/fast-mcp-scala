@@ -116,8 +116,8 @@ case class DrawArgs(shape: Shape, mode: Mode)
   (`case class Node(children: List[Tree]) extends Tree`), a generic one (`sealed trait Box[T]`), a
   Scala 3 enum with parameterized cases, and a sealed trait as the `In` of a typed tool itself. Use
   an `McpInputCodec`.
-- `@Param` on a field of a case is not carried into the schema (as for the values of a `Map` and
-  the sides of an `Either`).
+- `@Param` on a field of a case is carried into the schema, as for every case class below the
+  root argument (see "`@Param` at any depth" below).
 
 ## Results of annotated methods
 
@@ -311,6 +311,33 @@ The parameter below is advertised as
 )
 sortBy: String
 ```
+
+## `@Param` at any depth
+
+`@Param` works the same on the fields of a case class at any depth below the root argument: one
+reached through a `List`, `Vector`, `Set`, `Option`, map value, `Either` side or sealed-hierarchy
+case, or nested in another case class. The field's property carries the `description`,
+`examples` and `schema` fragment, and `required` follows the field's `@Param(required = ...)`
+(otherwise the rules under "What the server enforces"). This holds for an `inputSchema` and an
+`outputSchema`, on both registration paths. Until 1.2.0 the fields of a case class inside a
+collection (and inside a map value, an `Either` or a sealed case) lost their `@Param` (GH #167).
+
+```scala 3 raw
+case class Line(@Param("Account to debit") debit: String, @Param("Decimal amount") amount: String)
+case class PostIn(@Param("Lines to post") lines: List[Line])
+// "lines": {"type":"array","description":"Lines to post","items":{"type":"object",
+//   "properties":{"debit":{"type":"string","description":"Account to debit"}, ...}}}
+```
+
+A type with its own `McpSchema` / `McpInputCodec` is advertised exactly as that schema says: the
+`@Param` annotations on its fields are not merged into it. A case of a `@jsonDiscriminator`
+hierarchy with its own schema is advertised as that schema with the discriminator added: merged
+into its `properties` and `required` when it is an object schema (so `additionalProperties: false`
+still accepts the tag), combined through `allOf` otherwise.
+
+`@Param(required = false)` on a field that is neither an `Option` nor defaulted is a compile-time
+error at any depth, also where it used to be ignored (a `Set` element, a map value, an `Either`
+side, a sealed case).
 
 ## Whole-tool override: `McpTool.withSchema`
 
