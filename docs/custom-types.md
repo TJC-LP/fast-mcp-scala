@@ -333,7 +333,8 @@ A type with its own `McpSchema` / `McpInputCodec` is advertised exactly as that 
 `@Param` annotations on its fields are not merged into it.
 
 `@Param(required = false)` on a field that is neither an `Option` nor defaulted is a compile-time
-error at any depth, also where it used to be ignored.
+error at any depth, also where it used to be ignored (a `Set` element, a map value, an `Either`
+side, a sealed case).
 
 ## Whole-tool override: `McpTool.withSchema`
 

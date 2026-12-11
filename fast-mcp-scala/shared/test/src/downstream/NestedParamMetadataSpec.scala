@@ -47,12 +47,23 @@ case class NpShapes(
     deep: NpBatch
 ) derives JsonCodec
 
+/** A user-written schema is advertised as written: the `@Param` below is not merged into it. */
+case class NpCustom(@Param("not merged") code: String) derives JsonCodec
+object NpCustom:
+  val schema = """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"""
+  given McpSchema[NpCustom] = McpSchema.instance(schema)
+
+case class NpHoldsCustom(@Param("The custom value") custom: NpCustom) derives JsonCodec
+
 case class NpOut(@Param("Posted lines") posted: List[NpLine]) derives JsonCodec
 
 object NpAnnotated:
 
   @Tool(name = Some("post"))
   def post(@Param("Lines to post") lines: List[NpLine]): String = lines.size.toString
+
+  @Tool(name = Some("shapes"))
+  def shapes(@Param("All shapes") shapes: NpShapes): String = shapes.toString
 
 /** `@Param` metadata reaches a case class at any depth below the root argument, through every
   * container the schema derivation knows, on both registration paths and in both directions.
@@ -115,37 +126,63 @@ class NestedParamMetadataSpec extends AsyncFunSuite:
     )
   }
 
+  /** The problems with the `NpShapes` properties, every one of which should carry `@Param`. */
+  private def shapesProblems(props: Json): List[String] =
+    val deep = at(props, "deep", "properties", "inner")
+    val tagged = branch(at(props, "tagged", "oneOf"), 0)
+    val wrapped = at(branch(at(props, "wrapped", "oneOf"), 0), "properties", "NpCredit")
+    val leaf = at(branch(at(props, "either", "oneOf"), 1), "properties", "Right")
+    lineProblems(at(props, "vector", "items"), "vector") ++
+      lineProblems(at(props, "set", "items"), "set") ++
+      lineProblems(branch(at(props, "maybe", "anyOf"), 0), "maybe") ++
+      lineProblems(at(branch(at(props, "maybeMany", "anyOf"), 0), "items"), "maybeMany") ++
+      lineProblems(at(props, "byKey", "additionalProperties"), "byKey") ++
+      lineProblems(at(branch(at(props, "either", "oneOf"), 0), "properties", "Left"), "Left") ++
+      lineProblems(at(deep, "properties", "lines", "items"), "deep") ++
+      List(
+        at(deep, "description") -> Json.Str("Nested batch"),
+        at(tagged, "properties", "account", "description") -> Json.Str("Debit account"),
+        at(tagged, "required") -> Json.Arr(Json.Str("kind"), Json.Str("account")),
+        at(wrapped, "properties", "account", "description") -> Json.Str("Credit account"),
+        // A `schema` fragment replaces the derived property and keeps the description.
+        at(leaf, "properties", "currency") ->
+          json("""{"type":"string","enum":["USD","EUR"],"description":"Currency code"}"""),
+        at(leaf, "properties", "note", "description") -> Json.Str("Always sent"),
+        // An explicit `required = true` puts an `Option` field into `required`.
+        at(leaf, "required") -> Json.Arr(Json.Str("currency"), Json.Str("note"))
+      ).collect { case (actual, expected) if actual != expected =>
+        s"expected $expected, got $actual"
+      }
+
   test("every container, a sealed hierarchy and two levels of nesting carry the metadata") {
     val server = McpServer("nested-shapes")
     run(server.tool(McpTool[NpShapes, String]("shapes")(_ => ZIO.succeed("ok")))).map { _ =>
-      val props = at(inputSchema(server, "shapes"), "properties")
-      val deep = at(props, "deep", "properties", "inner")
-      val tagged = branch(at(props, "tagged", "oneOf"), 0)
-      val wrapped = at(branch(at(props, "wrapped", "oneOf"), 0), "properties", "NpCredit")
-      val leaf = at(branch(at(props, "either", "oneOf"), 1), "properties", "Right")
-      val problems =
-        lineProblems(at(props, "vector", "items"), "vector") ++
-          lineProblems(at(props, "set", "items"), "set") ++
-          lineProblems(branch(at(props, "maybe", "anyOf"), 0), "maybe") ++
-          lineProblems(at(branch(at(props, "maybeMany", "anyOf"), 0), "items"), "maybeMany") ++
-          lineProblems(at(props, "byKey", "additionalProperties"), "byKey") ++
-          lineProblems(at(branch(at(props, "either", "oneOf"), 0), "properties", "Left"), "Left") ++
-          lineProblems(at(deep, "properties", "lines", "items"), "deep") ++
-          List(
-            at(deep, "description") -> Json.Str("Nested batch"),
-            at(tagged, "properties", "account", "description") -> Json.Str("Debit account"),
-            at(tagged, "required") -> Json.Arr(Json.Str("kind"), Json.Str("account")),
-            at(wrapped, "properties", "account", "description") -> Json.Str("Credit account"),
-            // A `schema` fragment replaces the derived property and keeps the description.
-            at(leaf, "properties", "currency") ->
-              json("""{"type":"string","enum":["USD","EUR"],"description":"Currency code"}"""),
-            at(leaf, "properties", "note", "description") -> Json.Str("Always sent"),
-            // An explicit `required = true` puts an `Option` field into `required`.
-            at(leaf, "required") -> Json.Arr(Json.Str("currency"), Json.Str("note"))
-          ).collect { case (actual, expected) if actual != expected =>
-            s"expected $expected, got $actual"
-          }
+      val problems = shapesProblems(at(inputSchema(server, "shapes"), "properties"))
       assert(problems.isEmpty, problems.mkString("\n"))
+    }
+  }
+
+  test("the same shapes as an annotated method's parameter") {
+    val server = McpServer("nested-shapes-annotated")
+    val _ = server.scanAnnotations[NpAnnotated.type]
+    val shapes = at(inputSchema(server, "shapes"), "properties", "shapes")
+    val problems = shapesProblems(at(shapes, "properties"))
+    Future.successful(
+      assert(at(shapes, "description") == Json.Str("All shapes") && problems.isEmpty, problems)
+    )
+  }
+
+  test("a type with its own McpSchema is advertised as written, at the root and nested") {
+    val server = McpServer("nested-custom")
+    val program =
+      server.tool(McpTool[NpCustom, String]("root")(_ => ZIO.succeed("ok"))) *>
+        server.tool(McpTool[NpHoldsCustom, String]("held")(_ => ZIO.succeed("ok")))
+    run(program).map { _ =>
+      val custom = json(NpCustom.schema)
+      val held = at(inputSchema(server, "held"), "properties", "custom")
+      val withDescription =
+        Json.Obj(custom.asObject.get.fields :+ ("description" -> Json.Str("The custom value")))
+      assert(inputSchema(server, "root") == custom && held == withDescription, held)
     }
   }
 

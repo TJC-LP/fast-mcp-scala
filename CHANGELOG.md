@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields bare. `@Param` is now applied where each property is derived, so the rule is the same
   at every depth, for `inputSchema` and `outputSchema`, on both registration paths.
   Two consequences: `@Param(required = false)` on a nested field that is neither an `Option` nor
-  defaulted is now a compile-time error wherever it appears (it was silently ignored in the
-  positions above), and a case class with its own `McpSchema` / `McpInputCodec` no longer has
+  defaulted is now a compile-time error wherever it appears (it was silently ignored in a `Set`
+  element, a map value, an `Either` side and a sealed case), and a case class with its own `McpSchema` / `McpInputCodec` no longer has
   its fields' `@Param` merged into that schema: a user-written schema is advertised as written.
   Binary compatible: code expanded by 1.1.x keeps calling `MacroUtils.injectSchemaMetadata`,
   which is unchanged.
