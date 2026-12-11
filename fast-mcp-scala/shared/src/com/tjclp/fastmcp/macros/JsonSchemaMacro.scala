@@ -105,23 +105,13 @@ object JsonSchemaMacro:
     // their Scala defaults are not visible here (see the Scaladoc of `schemaForFunctionArgs`).
     val fields = params.map { case (name, tpe) => name -> schemaFor(tpe, Nil, input = true) }
     val required = params.collect { case (name, tpe) if !isOption(tpe) => name }
-    val rawSchema = objectSchema(fields, required)
-
-    val metadataEntries = params.map { case (name, tpe) =>
-      tpe.asType match
-        case '[t] =>
-          val metadata = MacroUtils.schemaMetadataForType[t](input = true)
-          '{ ${ Expr(name) } -> $metadata }
-    }
-    val metadata = '{ SchemaMetadataNode(properties = Map(${ Varargs(metadataEntries) }*)) }
-
-    '{ MacroUtils.injectSchemaMetadata($rawSchema, $metadata) }
+    // The `@Param` of each case-class field below a parameter is applied where its property is
+    // derived (`productMembers`); a parameter's own `@Param` is the `@Tool` processor's.
+    objectSchema(fields, required)
 
   private def schemaForTypeImpl[T: Type](input: Boolean)(using Quotes): Expr[Json] =
     given Path = Path.TypedContract
-    val rawSchema = schemaFor(quotes.reflect.TypeRepr.of[T], Nil, input)
-    val metadata = MacroUtils.schemaMetadataForType[T](input)
-    '{ MacroUtils.injectSchemaMetadata($rawSchema, $metadata) }
+    schemaFor(quotes.reflect.TypeRepr.of[T], Nil, input)
 
   private def objectRootSchemaImpl[T: Type](input: Boolean)(using Quotes): Expr[Json] =
     import quotes.reflect.*
@@ -311,8 +301,8 @@ object JsonSchemaMacro:
   /** The object schema of a case class. A field is in `required` unless it is an `Option` or, for
     * an input schema only, has a Scala default the derived decoder applies when the key is absent
     * ([[MacroUtils.decodedDefaultFields]]). An output schema keeps a defaulted field in `required`:
-    * the encoder always writes it. `@Param(required = ...)` is applied on top by
-    * [[MacroUtils.injectSchemaMetadata]].
+    * the encoder always writes it. A field's `@Param(required = ...)` overrides both (see
+    * [[productMembers]]).
     */
   private def productSchema(using Quotes)(
       tpe: quotes.reflect.TypeRepr,
@@ -337,22 +327,52 @@ object JsonSchemaMacro:
     val (fields, required) = productMembers(tpe, seenProducts, input)
     objectSchema(fields, required)
 
-  /** The properties of the case class `tpe` and the names among them that are required. */
+  /** The properties of the case class `tpe` and the names among them that are required.
+    *
+    * Each field's `@Param` is applied to its property here, so it holds at every depth: a case
+    * class reached through a collection, an `Option`, a map value, an `Either` or a sealed
+    * hierarchy carries its fields' descriptions, examples, `schema` fragments and `required`
+    * overrides exactly as the root does (GH #167). A type with a user-supplied `McpSchema` never
+    * reaches this method: its schema is used as written.
+    */
   private def productMembers(using Quotes)(
       tpe: quotes.reflect.TypeRepr,
       seenProducts: List[quotes.reflect.TypeRepr],
       input: Boolean
   )(using path: Path): (List[(String, Expr[Json])], List[String]) =
     val symbol = tpe.typeSymbol
-    val fields = symbol.caseFields.map { field =>
-      field.name -> schemaFor(tpe.memberType(field), tpe :: seenProducts, input)
-    }
     val defaulted = if input then MacroUtils.decodedDefaultFields(symbol) else Set.empty[String]
-    val required = symbol.caseFields.collect {
-      case field if !isOption(tpe.memberType(field)) && !defaulted.contains(field.name) =>
-        field.name
+    val members = symbol.caseFields.map { field =>
+      val fieldTpe = tpe.memberType(field)
+      val derived = schemaFor(fieldTpe, tpe :: seenProducts, input)
+      val param = MacroUtils.fieldParamMetadata(tpe, field, input)
+      val schema = param.fold(derived)(meta => applyParam(derived, meta))
+      val required = param.fold(!isOption(fieldTpe) && !defaulted.contains(field.name))(_.required)
+      (field.name, schema, required)
     }
-    (fields, required)
+    (members.map((name, schema, _) => name -> schema), members.collect { case (n, _, true) => n })
+
+  /** `derived` with one field's `@Param` applied: description, examples, and a `schema` fragment
+    * that replaces the derived property (see `MacroUtils.applyMetadata`). Goes through
+    * [[MacroUtils.injectSchemaMetadata]] with a node that has no structure, so the rules are the
+    * ones a root field has always had.
+    */
+  private def applyParam(derived: Expr[Json], meta: ParamMetadata)(using Quotes): Expr[Json] =
+    '{
+      MacroUtils.injectSchemaMetadata(
+        $derived,
+        SchemaMetadataNode(metadata =
+          Some(
+            ParamMetadata(
+              description = ${ Expr(meta.description) },
+              examples = ${ Expr(meta.examples) },
+              required = ${ Expr(meta.required) },
+              schema = ${ Expr(meta.schema) }
+            )
+          )
+        )
+      )
+    }
 
   private def enumSchema(using Quotes)(tpe: quotes.reflect.TypeRepr): Expr[Json] =
     import quotes.reflect.*

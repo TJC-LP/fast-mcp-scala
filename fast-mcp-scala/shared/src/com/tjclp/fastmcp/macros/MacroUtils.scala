@@ -389,126 +389,49 @@ private[macros] object MacroUtils:
       }
       .toSet
 
-  /** `@Param` metadata of the case-class fields reachable from `T`, as a tree that
-    * [[injectSchemaMetadata]] overlays on the derived schema.
+  /** The `@Param` of the case field `fieldSym` of `ownerTpe`, parsed, or `None` without one.
     *
-    * `input` selects the rule for an annotated field with a Scala default. For a type a client
-    * SENDS (`input = true`) the decoder fills an absent defaulted field, so the field is optional
+    * The annotation is read from the field or, failing that, from the primary-constructor parameter
+    * of the same name. `input` selects the rule for a field with a Scala default: for a type a
+    * client SENDS (`input = true`) the decoder fills an absent defaulted field, so it is optional
     * unless `@Param(required = true)` is written. For a type the server WRITES (`input = false`, an
-    * `outputSchema`) the encoder always emits the field, so a default changes nothing.
+    * `outputSchema`) the encoder always emits the field, so a default changes nothing. `required =
+    * false` on a field that is neither an `Option` nor defaulted aborts.
     */
-  def schemaMetadataForType[T: Type](input: Boolean)(using Quotes): Expr[SchemaMetadataNode] =
-    import quotes.reflect.*
-    schemaMetadataForTypeRepr(TypeRepr.of[T], input).getOrElse('{ SchemaMetadataNode() })
-
-  private def schemaMetadataForTypeRepr(using Quotes)(
-      rawTpe: quotes.reflect.TypeRepr,
+  def fieldParamMetadata(using Quotes)(
+      ownerTpe: quotes.reflect.TypeRepr,
+      fieldSym: quotes.reflect.Symbol,
       input: Boolean
-  ): Option[Expr[SchemaMetadataNode]] =
+  ): Option[ParamMetadata] =
     import quotes.reflect.*
 
-    val tpe = rawTpe.dealias.simplified
-
-    def fieldAnnotation(fieldSym: Symbol, ctorParams: List[Symbol]): Option[Term] =
-      extractAnnotation[com.tjclp.fastmcp.core.Param](fieldSym).orElse {
-        ctorParams
-          .find(_.name == fieldSym.name)
-          .flatMap(param => extractAnnotation[com.tjclp.fastmcp.core.Param](param))
-      }
-
-    tpe.asType match
-      case '[Option[a]] =>
-        schemaMetadataForTypeRepr(TypeRepr.of[a], input)
-      case '[List[a]] =>
-        schemaMetadataForTypeRepr(TypeRepr.of[a], input).map { item =>
-          '{ SchemaMetadataNode(items = Some($item)) }
-        }
-      case '[Seq[a]] =>
-        schemaMetadataForTypeRepr(TypeRepr.of[a], input).map { item =>
-          '{ SchemaMetadataNode(items = Some($item)) }
-        }
-      case '[Array[a]] =>
-        schemaMetadataForTypeRepr(TypeRepr.of[a], input).map { item =>
-          '{ SchemaMetadataNode(items = Some($item)) }
-        }
-      case _ =>
-        val tpeSym = tpe.typeSymbol
-        val isProduct = tpeSym.isClassDef && tpeSym.caseFields.nonEmpty
-
-        if !isProduct then None
-        else
-          val ctorParams = tpeSym.primaryConstructor.paramSymss.flatten
-          val defaultedFields = if input then decodedDefaultFields(tpeSym) else Set.empty[String]
-
-          val entries = tpeSym.caseFields.flatMap { fieldSym =>
-            val fieldTpe = tpe.memberType(fieldSym)
-            val nested = schemaMetadataForTypeRepr(fieldTpe, input)
-            val parsedMeta = fieldAnnotation(fieldSym, ctorParams).map { annot =>
-              val isOption = fieldTpe <:< TypeRepr.of[Option[?]]
-              val (desc, examples, required, schema) =
-                parseToolParam(Some(annot), isOption || defaultedFields.contains(fieldSym.name))
-              if !required then
-                // `HasDefault` lives on the primary-constructor parameter itself (pickled), so a
-                // hand-written companion `apply` overload with defaults can no longer satisfy the
-                // gate on behalf of a field that has none.
-                val hasDefault =
-                  ctorParams.find(_.name == fieldSym.name).exists(_.flags.is(Flags.HasDefault))
-                if !isOption && !hasDefault then
-                  report.errorAndAbort(
-                    s"Field '${fieldSym.name}' in typed request ${tpeSym.name} is marked as required=false " +
-                      s"but is not an Option type and has no default value. " +
-                      s"Use Option[${fieldTpe.show(using Printer.TypeReprShortCode)}] or provide a " +
-                      "default value."
-                  )
-              ParamMetadata(desc, examples, required, schema)
-            }
-
-            if parsedMeta.isDefined || nested.isDefined then
-              val fieldNameExpr = Expr(fieldSym.name)
-              val isCollectionType = fieldTpe.asType match
-                case '[List[?]] | '[Seq[?]] | '[Array[?]] => true
-                case _ => false
-              val metaExpr = parsedMeta match
-                case Some(meta) =>
-                  '{
-                    Some(
-                      ParamMetadata(
-                        description = ${ Expr(meta.description) },
-                        examples = ${ Expr(meta.examples) },
-                        required = ${ Expr(meta.required) },
-                        schema = ${ Expr(meta.schema) }
-                      )
-                    )
-                  }
-                case None => '{ None }
-
-              val itemsExpr = nested match
-                case Some(node) if isCollectionType =>
-                  '{ Some($node) }
-                case _ => '{ None }
-
-              val propertiesExpr =
-                if isCollectionType then '{ Map.empty[String, SchemaMetadataNode] }
-                else
-                  nested match
-                    case Some(node) => '{ $node.properties }
-                    case None => '{ Map.empty[String, SchemaMetadataNode] }
-
-              Some(
-                '{
-                  $fieldNameExpr -> SchemaMetadataNode(
-                    metadata = $metaExpr,
-                    properties = $propertiesExpr,
-                    items = $itemsExpr
-                  )
-                }
-              )
-            else None
-          }
-
-          if entries.nonEmpty then
-            Some('{ SchemaMetadataNode(properties = Map(${ Varargs(entries) }*)) })
-          else None
+    val ownerSym = ownerTpe.typeSymbol
+    val ctorParams = ownerSym.primaryConstructor.paramSymss.flatten
+    val annotation = extractAnnotation[com.tjclp.fastmcp.core.Param](fieldSym).orElse {
+      ctorParams
+        .find(_.name == fieldSym.name)
+        .flatMap(param => extractAnnotation[com.tjclp.fastmcp.core.Param](param))
+    }
+    annotation.map { annot =>
+      val fieldTpe = ownerTpe.memberType(fieldSym)
+      val isOption = fieldTpe <:< TypeRepr.of[Option[?]]
+      val defaulted = input && decodedDefaultFields(ownerSym).contains(fieldSym.name)
+      val (desc, examples, required, schema) = parseToolParam(Some(annot), isOption || defaulted)
+      if !required then
+        // `HasDefault` lives on the primary-constructor parameter itself (pickled), so a
+        // hand-written companion `apply` overload with defaults can no longer satisfy the gate on
+        // behalf of a field that has none.
+        val hasDefault =
+          ctorParams.find(_.name == fieldSym.name).exists(_.flags.is(Flags.HasDefault))
+        if !isOption && !hasDefault then
+          report.errorAndAbort(
+            s"Field '${fieldSym.name}' in typed request ${ownerSym.name} is marked as required=false " +
+              s"but is not an Option type and has no default value. " +
+              s"Use Option[${fieldTpe.show(using Printer.TypeReprShortCode)}] or provide a " +
+              "default value."
+          )
+      ParamMetadata(desc, examples, required, schema)
+    }
 
   /** The `uri` of a `@Resource`: a string literal or a `final val` constant. Anything else aborts
     * with that cause; it used to fall through to "must have a 'uri' parameter", which the
