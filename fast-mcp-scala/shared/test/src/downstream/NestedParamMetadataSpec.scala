@@ -53,6 +53,14 @@ object NpCustom:
   val schema = """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"""
   given McpSchema[NpCustom] = McpSchema.instance(schema)
 
+@jsonDiscriminator("kind") sealed trait NpCustomTagged derives JsonCodec
+case class NpOwnSchema(@Param(description = "not merged", required = false) code: String)
+    extends NpCustomTagged
+object NpOwnSchema:
+  val schema = """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"""
+  given McpSchema[NpOwnSchema] = McpSchema.instance(schema)
+case class NpHoldsTagged(tagged: NpCustomTagged) derives JsonCodec
+
 case class NpHoldsCustom(@Param("The custom value") custom: NpCustom) derives JsonCodec
 
 case class NpOut(@Param("Posted lines") posted: List[NpLine]) derives JsonCodec
@@ -183,6 +191,17 @@ class NestedParamMetadataSpec extends AsyncFunSuite:
       val withDescription =
         Json.Obj(custom.asObject.get.fields :+ ("description" -> Json.Str("The custom value")))
       assert(inputSchema(server, "root") == custom && held == withDescription, held)
+    }
+  }
+
+  test("a discriminated sealed case with its own McpSchema keeps it, the tag added with allOf") {
+    val server = McpServer("nested-custom-tagged")
+    run(server.tool(McpTool[NpHoldsTagged, String]("tagged")(_ => ZIO.succeed("ok")))).map { _ =>
+      val variant = branch(at(inputSchema(server, "tagged"), "properties", "tagged", "oneOf"), 0)
+      val tag = json(
+        """{"type":"object","properties":{"kind":{"const":"NpOwnSchema"}},"required":["kind"]}"""
+      )
+      assert(variant == Json.Obj("allOf" -> Json.Arr(json(NpOwnSchema.schema), tag)), variant)
     }
   }
 

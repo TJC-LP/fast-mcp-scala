@@ -333,7 +333,8 @@ object JsonSchemaMacro:
     * class reached through a collection, an `Option`, a map value, an `Either` or a sealed
     * hierarchy carries its fields' descriptions, examples, `schema` fragments and `required`
     * overrides exactly as the root does (GH #167). A type with a user-supplied `McpSchema` never
-    * reaches this method: its schema is used as written.
+    * reaches this method (a discriminated sealed case included, see [[sumSchema]]): its schema is
+    * used as written.
     */
   private def productMembers(using Quotes)(
       tpe: quotes.reflect.TypeRepr,
@@ -469,12 +470,24 @@ object JsonSchemaMacro:
           if child.flags.is(Flags.Module) then taggedObjectSchema(List(tag), List(discriminator))
           else if child.flags.is(Flags.Case) then
             val childTpe = child.typeRef
-            if (tpe :: seenProducts).exists(_ =:= childTpe) then
-              // Reports the recursion with the usual message.
-              schemaFor(childTpe, tpe :: seenProducts, input)
-            else
-              val (fields, required) = productMembers(childTpe, tpe :: seenProducts, input)
-              taggedObjectSchema(tag :: fields, discriminator :: required)
+            customSchema(childTpe) match
+              // A case with its own schema is described by it, as everywhere else; the
+              // discriminator the codec writes beside its fields is added with `allOf`.
+              case Some(own) =>
+                '{
+                  Json.Obj(
+                    "allOf" -> Json.Arr(
+                      $own,
+                      ${ taggedObjectSchema(List(tag), List(discriminator)) }
+                    )
+                  )
+                }
+              case None if (tpe :: seenProducts).exists(_ =:= childTpe) =>
+                // Reports the recursion with the usual message.
+                schemaFor(childTpe, tpe :: seenProducts, input)
+              case None =>
+                val (fields, required) = productMembers(childTpe, tpe :: seenProducts, input)
+                taggedObjectSchema(tag :: fields, discriminator :: required)
           else schemaFor(child.typeRef, tpe :: seenProducts, input)
         }
         oneOfSchema(variants)
