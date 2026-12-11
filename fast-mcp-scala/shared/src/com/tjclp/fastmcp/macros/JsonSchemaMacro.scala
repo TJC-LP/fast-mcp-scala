@@ -2,6 +2,7 @@ package com.tjclp.fastmcp.macros
 
 import scala.quoted.*
 
+import zio.Chunk
 import zio.json.*
 import zio.json.ast.Json
 
@@ -471,15 +472,14 @@ object JsonSchemaMacro:
           else if child.flags.is(Flags.Case) then
             val childTpe = child.typeRef
             customSchema(childTpe) match
-              // A case with its own schema is described by it, as everywhere else; the
-              // discriminator the codec writes beside its fields is added with `allOf`.
+              // A case with its own schema is described by it, as everywhere else, plus the
+              // discriminator the codec writes beside its fields (`ownWithTag`).
               case Some(own) =>
                 '{
-                  Json.Obj(
-                    "allOf" -> Json.Arr(
-                      $own,
-                      ${ taggedObjectSchema(List(tag), List(discriminator)) }
-                    )
+                  JsonSchemaMacro.ownWithTag(
+                    $own,
+                    ${ Expr(discriminator) },
+                    ${ Expr(caseName(child)) }
                   )
                 }
               case None if (tpe :: seenProducts).exists(_ =:= childTpe) =>
@@ -502,6 +502,39 @@ object JsonSchemaMacro:
           objectSchema(List(name -> payload), List(name))
         }
         oneOfSchema(variants)
+
+  /** The variant of a `@jsonDiscriminator` case whose type has its own `McpSchema`: `own` with the
+    * tag `{discriminator: {"const": name}}` added. An object schema gets the tag merged into its
+    * `properties` and `required`, so a closed one (`additionalProperties: false`) still accepts the
+    * key the codec writes; any other schema is combined with the tag through `allOf`. Called by
+    * expanded code, at the time the schema is built.
+    */
+  def ownWithTag(own: Json, discriminator: String, name: String): Json =
+    val tag = discriminator -> Json.Obj("const" -> Json.Str(name))
+    own match
+      case obj: Json.Obj
+          if obj.get("type").contains(Json.Str("object")) || obj.contains("properties") =>
+        val properties = obj.get("properties").flatMap(_.asObject).getOrElse(Json.Obj())
+        val required = obj.get("required").flatMap(_.asArray).getOrElse(Chunk.empty)
+        val withTag = Json.Obj(properties.fields.filterNot(_._1 == discriminator) :+ tag)
+        val requiredWithTag =
+          if required.contains(Json.Str(discriminator)) then required
+          else required :+ Json.Str(discriminator)
+        Json.Obj(
+          obj.fields.filterNot((key, _) => key == "properties" || key == "required") ++
+            Chunk("properties" -> withTag, "required" -> Json.Arr(requiredWithTag))
+        )
+      case other =>
+        Json.Obj(
+          "allOf" -> Json.Arr(
+            other,
+            Json.Obj(
+              "type" -> Json.Str("object"),
+              "properties" -> Json.Obj(tag),
+              "required" -> Json.Arr(Json.Str(discriminator))
+            )
+          )
+        )
 
   /** What decides the wire shape of a derived sum codec, as far as the schema needs it. */
   private final case class SumCodecSettings(

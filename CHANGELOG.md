@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   element, a map value, an `Either` side and a sealed case), and a case class with its own `McpSchema` / `McpInputCodec` no longer has
   its fields' `@Param` merged into that schema: a user-written schema is advertised as written. That now includes a case of a
   `@jsonDiscriminator` hierarchy with its own `McpSchema`, whose own schema was ignored until now:
-  it is advertised as `allOf` of that schema and the discriminator.
+  it is advertised as that schema with the discriminator added (merged into its `properties`
+  and `required` when it is an object schema, so a closed one accepts the tag; through `allOf`
+  otherwise).
   Binary compatible: code expanded by 1.1.x keeps calling `MacroUtils.injectSchemaMetadata`,
   which is unchanged.
 

@@ -331,8 +331,9 @@ case class PostIn(@Param("Lines to post") lines: List[Line])
 
 A type with its own `McpSchema` / `McpInputCodec` is advertised exactly as that schema says: the
 `@Param` annotations on its fields are not merged into it. A case of a `@jsonDiscriminator`
-hierarchy with its own schema is advertised as `allOf` of that schema and the discriminator
-(`{"properties":{"kind":{"const":"..."}},"required":["kind"]}`).
+hierarchy with its own schema is advertised as that schema with the discriminator added: merged
+into its `properties` and `required` when it is an object schema (so `additionalProperties: false`
+still accepts the tag), combined through `allOf` otherwise.
 
 `@Param(required = false)` on a field that is neither an `Option` nor defaulted is a compile-time
 error at any depth, also where it used to be ignored (a `Set` element, a map value, an `Either`

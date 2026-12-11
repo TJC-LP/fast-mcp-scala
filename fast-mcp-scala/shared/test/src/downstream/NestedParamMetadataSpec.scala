@@ -57,8 +57,13 @@ object NpCustom:
 case class NpOwnSchema(@Param(description = "not merged", required = false) code: String)
     extends NpCustomTagged
 object NpOwnSchema:
-  val schema = """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"""
+  val schema =
+    """{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}"""
   given McpSchema[NpOwnSchema] = McpSchema.instance(schema)
+case class NpAnySchema(count: Int) extends NpCustomTagged
+object NpAnySchema:
+  val schema = """{"anyOf":[{"type":"object","properties":{"count":{"type":"integer"}}}]}"""
+  given McpSchema[NpAnySchema] = McpSchema.instance(schema)
 case class NpHoldsTagged(tagged: NpCustomTagged) derives JsonCodec
 
 case class NpHoldsCustom(@Param("The custom value") custom: NpCustom) derives JsonCodec
@@ -194,14 +199,35 @@ class NestedParamMetadataSpec extends AsyncFunSuite:
     }
   }
 
-  test("a discriminated sealed case with its own McpSchema keeps it, the tag added with allOf") {
+  test("a discriminated sealed case with its own McpSchema keeps it, with the tag added") {
     val server = McpServer("nested-custom-tagged")
-    run(server.tool(McpTool[NpHoldsTagged, String]("tagged")(_ => ZIO.succeed("ok")))).map { _ =>
-      val variant = branch(at(inputSchema(server, "tagged"), "properties", "tagged", "oneOf"), 0)
-      val tag = json(
-        """{"type":"object","properties":{"kind":{"const":"NpOwnSchema"}},"required":["kind"]}"""
+    def call(args: String) =
+      val fields = json(args).asObject.map(_.fields.toMap).getOrElse(Map.empty)
+      server.toolManager.callTool("tagged", fields, None).either.map(_.isRight)
+    val program =
+      for
+        _ <- server.tool(McpTool[NpHoldsTagged, String]("tagged")(_ => ZIO.succeed("ok")))
+        closed <- call("""{"tagged":{"kind":"NpOwnSchema","code":"x"}}""")
+        extra <- call("""{"tagged":{"kind":"NpOwnSchema","code":"x","other":1}}""")
+        any <- call("""{"tagged":{"kind":"NpAnySchema","count":2}}""")
+      yield (closed, extra, any)
+    run(program).map { (closed, extra, any) =>
+      val variants = at(inputSchema(server, "tagged"), "properties", "tagged", "oneOf")
+      // An object schema: the tag is merged in, so a closed schema accepts it.
+      val merged = json(
+        """{"type":"object","properties":{"code":{"type":"string"},"kind":{"const":"NpOwnSchema"}},""" +
+          """"additionalProperties":false,"required":["code","kind"]}"""
       )
-      assert(variant == Json.Obj("allOf" -> Json.Arr(json(NpOwnSchema.schema), tag)), variant)
+      // Any other schema: combined with the tag through allOf.
+      val combined = json(
+        s"""{"allOf":[${NpAnySchema.schema},""" +
+          """{"type":"object","properties":{"kind":{"const":"NpAnySchema"}},"required":["kind"]}]}"""
+      )
+      assert(
+        branch(variants, 0) == merged && branch(variants, 1) == combined &&
+          closed && !extra && any,
+        s"$variants closed=$closed extra=$extra any=$any"
+      )
     }
   }
 
