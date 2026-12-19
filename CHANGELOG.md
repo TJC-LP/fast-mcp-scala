@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Compatibility
+
+- **Scala.js 1.22.0 → 1.23.0** (TJC-6972). Scala.js 1.23 is not forward binary compatible with
+  1.22, and the published `fast-mcp-scala_sjs1_3` POM depends on `scalajs-library` at this
+  version, so **Scala.js consumers of this release must link with Scala.js 1.23.0 or newer**
+  (`def scalaJSVersion = "1.23.0"` in Mill, `//> using jsVersion 1.23.0` in scala-cli,
+  `sbt-scalajs` 1.23.0 in sbt). A 1.23 linker still links 1.0.0–1.2.0, so the docs' snippets move
+  to 1.23.0. JVM and Scala Native artifacts are unaffected.
+
+### Changed
+
+- **mill-bun-plugin 0.3.1 → 0.4.0** (TJC-6972): the plugin-managed Bun that runs `js.test` and
+  `scripts/conformance.sh` moves from 1.4.1 to 1.5.0. The plugin's TypeScript 7 changes do not
+  apply (this build has no TypeScript modules); `js/bun.lock` and `conformance/bun.lock` are
+  unchanged and still pass frozen installs. Build tooling only: nothing in the published
+  artifacts changes apart from the Scala.js version above.
+
 ## [1.2.0] - 2026-12-11
 
 ### Fixed
