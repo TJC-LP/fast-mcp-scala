@@ -98,7 +98,7 @@ What the Scala.js target gives you:
 ```scala 3 raw
 //> using scala 3.9.0
 //> using platform scala-js
-//> using jsVersion 1.22.0
+//> using jsVersion 1.23.0
 //> using jsModuleKind es
 //> using dep com.tjclp::fast-mcp-scala::1.2.0
 
@@ -116,16 +116,18 @@ the version, which selects the platform artifact (`fast-mcp-scala_sjs1_3`).
 Package it to an ES module and run it on Bun:
 
 ```bash
-scala-cli --power package --js --js-version 1.22.0 HelloBun.scala -o hello.mjs -f
+scala-cli --power package --js --js-version 1.23.0 HelloBun.scala -o hello.mjs -f
 bun run hello.mjs
 ```
 
 (`-f` overwrites an existing bundle on rebuilds; without it the second run stops with "already
 exists".)
 
-Scala 3.9 emits Scala.js IR 1.22, so the linker must be 1.22 or newer. scala-cli 1.14 applies the
+Scala 3.9 emits Scala.js IR 1.22, so the linker must be 1.22 or newer; `fast-mcp-scala_sjs1_3`
+releases after 1.2.0 are built with Scala.js 1.23 and need a 1.23 linker, which also links the
+older releases. scala-cli 1.14 applies the
 `//> using jsVersion` directive to compilation but not to the `package --js` linker, which is why
-the command repeats `--js-version 1.22.0`. Point Claude Desktop or the MCP Inspector at
+the command repeats `--js-version 1.23.0`. Point Claude Desktop or the MCP Inspector at
 `bun run hello.mjs` exactly as you would a JVM command.
 
 ### In this repository

@@ -489,7 +489,7 @@ Key dependencies (versions in `build.mill`):
 - scala-yaml 0.3.3 (`org.virtuslab`) - `SKILL.md` frontmatter for the Skills extension (JVM, Scala.js, Scala Native; event-level use, no transitive deps)
 - ZIO HTTP 3.11.4 - HTTP transport (brings netty 4.2.17.Final transitively; the JVM module imports `io.netty:netty-bom` at `Versions.netty` but declares no `io.netty` dependency)
 - Native Scala 3 macros - Compile-time JSON Schema derivation
-- mill-bun-plugin 0.4.0 - Scala.js + Bun build integration (Scala.js 1.22.0 pinned via `Versions.scalaJs`)
+- mill-bun-plugin 0.4.0 - Scala.js + Bun build integration (Scala.js 1.23.0 pinned via `Versions.scalaJs`)
 - `@modelcontextprotocol/sdk` 1.29.0 - TS MCP SDK, pinned in the js module's `bunDevDeps` and frozen by the committed `fast-mcp-scala/js/bun.lock`; consumed only by the `js.test` conformance client (zero production `@JSImport`s, absent from the published bun manifest)
 - WartRemover 3.6.1 - Code quality
 - ScalaTest 3.2.19 - Testing

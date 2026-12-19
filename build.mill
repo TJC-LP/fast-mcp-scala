@@ -45,10 +45,12 @@ object Versions {
   // the netty zio-http declares requests >= this version.
   val bouncyCastle = "1.85"
   val scalaTest = "3.2.19"
-  // Scala 3.9.0 emits Scala.js 1.22 IR, so the linker must be at least 1.22. mill-bun 0.3.x
+  // Scala 3.9.0 emits Scala.js 1.22 IR, so the linker must be at least 1.22; 1.23.0 is pinned, and
+  // because the published sjs artifact depends on scalajs-library at this version, consumers link
+  // with 1.23 or newer (1.23 is not forward binary compatible with 1.22). mill-bun 0.3+
   // delegates to Mill's standard ScalaJSModule and makes this pin explicit (Mill 1.1.x's own
   // bundled linker stops at IR 1.20 and cannot link Scala 3.9 output).
-  val scalaJs = "1.22.0"
+  val scalaJs = "1.23.0"
   val scalaNative = "0.5.12" // publishes scala3lib for Scala 3.9.0 (3.9.0+0.5.12)
   val scalaCheck = "1.18.1"
   // YAML parser for `SKILL.md` frontmatter (Skills extension, SEP-2640). The one YAML library

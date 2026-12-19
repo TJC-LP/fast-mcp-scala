@@ -20,9 +20,9 @@ errors (see [Troubleshooting](#troubleshooting)).
 ## Checklist
 
 1. Compiler **Scala 3.9.0 or newer** (§1.1).
-2. Scala.js projects: **Scala.js 1.22.0+ linker** — Mill: mill-bun 0.3.1 with an explicit
-   `scalaJSVersion` on every `BunScalaJSModule` and a committed `bun.lock`; scala-cli:
-   `//> using jsVersion 1.22.0` (§1.2, §1.3).
+2. Scala.js projects: **Scala.js 1.22.0+ linker** (1.23.0+ for releases after 1.2.0) — Mill:
+   mill-bun 0.3.1 or newer with an explicit `scalaJSVersion` on every `BunScalaJSModule` and a
+   committed `bun.lock`; scala-cli: `//> using jsVersion 1.23.0` (§1.2, §1.3).
 3. WartRemover users: **3.6.1** (§1.5).
 4. Remove `-experimental` from `scalacOptions` — 1.0.0 no longer needs it (§1.4).
 5. `import com.tjclp.fastmcp.{*, given}` — the `given` selector is mandatory (§2.1).
@@ -107,12 +107,12 @@ Caused by: org.scalajs.ir.IRVersionNotSupportedException: This version (1.22) of
 The file named first is usually **your own** `.sjsir` (it is 1.22 IR too), not the library's.
 With a Mill 1.1.5 bundled worker the message reads `(supported up to: 1.20)`.
 
-Fix:
+Fix (releases after 1.2.0 are built with Scala.js 1.23 and need 1.23; it links 1.0.0–1.2.0 too):
 
 ```scala
-//> using jsVersion 1.22.0                  // scala-cli (compile and package)
-def scalaJSVersion = "1.22.0"               // Mill, on every Scala.js module (see 1.3)
-addSbtPlugin("org.scala-js" % "sbt-scalajs" % "1.22.0")   // sbt, project/plugins.sbt
+//> using jsVersion 1.23.0                  // scala-cli (compile and package)
+def scalaJSVersion = "1.23.0"               // Mill, on every Scala.js module (see 1.3)
+addSbtPlugin("org.scala-js" % "sbt-scalajs" % "1.23.0")   // sbt, project/plugins.sbt
 ```
 
 ### 1.3 Mill: mill-bun 0.3.1, `scalaJSVersion` everywhere, frozen `bun.lock`

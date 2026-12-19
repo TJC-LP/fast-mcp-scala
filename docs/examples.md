@@ -68,7 +68,7 @@ a `--` before the Inspector CLI's options (see
 Package a single-file server with scala-cli and run it on Bun:
 
 ```bash
-scala-cli --power package --js --js-version 1.22.0 HelloBun.scala -o hello.mjs
+scala-cli --power package --js --js-version 1.23.0 HelloBun.scala -o hello.mjs
 bun run hello.mjs
 ```
 
