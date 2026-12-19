@@ -26,7 +26,7 @@
 #
 # Requires: a JDK (jvm) and Bun >= 1.4 (every platform). Bun resolution order: $FAST_MCP_BUN when
 # set (must be executable — a bad pin is an error, never a silent fallback), else the Mill-managed
-# Bun (fast-mcp-scala.js.bunExecutable — the same SHA-256-verified 1.4.1 that generated
+# Bun (fast-mcp-scala.js.bunExecutable — the same SHA-256-verified 1.5.0 that installs
 # conformance/bun.lock), else PATH; anything older than 1.4 is refused. The harness is resolved
 # ONLY from conformance/package.json + conformance/bun.lock: a run whose resolution differs from the
 # committed lock fails before the suite starts. To bump: edit the version in conformance/package.json, then

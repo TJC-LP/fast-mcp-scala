@@ -12,7 +12,7 @@ reference kept in sync with this file.
   The JVM modules compile with `-java-output-version 17`, so a build on a newer JDK still
   produces Java 17 class files and cannot use an API that JDK 17 lacks.
 - **Mill** comes with the repo: the `./mill` wrapper reads `.mill-version` (1.1.8). Nothing to install.
-- **Bun.** The build provisions its own pinned Bun (1.4.1) through the mill-bun plugin, so the
+- **Bun.** The build provisions its own pinned Bun (1.5.0) through the mill-bun plugin, so the
   Scala.js tests need nothing extra. `scripts/conformance.sh` prefers that same Mill-managed Bun
   (`FAST_MCP_BUN` overrides; a system `bun` ≥ 1.4 also works) and installs the conformance
   harness from the frozen `conformance/bun.lock`.

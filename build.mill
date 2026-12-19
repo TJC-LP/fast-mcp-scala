@@ -1,4 +1,4 @@
-//| mvnDeps: ["com.lihaoyi::mill-contrib-scoverage:$MILL_VERSION", "com.tjclp::mill-bun_mill1:0.3.1"]
+//| mvnDeps: ["com.lihaoyi::mill-contrib-scoverage:$MILL_VERSION", "com.tjclp::mill-bun_mill1:0.4.0"]
 // Mill 1.1.8 (latest stable) — Scala 3.9.x support and mill-bun-plugin compatibility.
 // Version is controlled via .mill-version file.
 //
