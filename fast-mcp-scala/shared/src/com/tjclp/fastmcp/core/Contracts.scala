@@ -457,10 +457,13 @@ case class ResourceDefinition(
     // `_meta` of the resource's entry on `resources/list` / `resources/templates/list`.
     meta: Option[Map[String, zio.json.ast.Json]] = None,
     // `_meta` of every contents item `resources/read` returns for the resource or template.
-    contentsMeta: Option[Map[String, zio.json.ast.Json]] = None
+    contentsMeta: Option[Map[String, zio.json.ast.Json]] = None,
+    // Whether the resource appears on `resources/list` (a template: `resources/templates/list`).
+    // `false` leaves it out of the list and readable: `resources/read` resolves it as before.
+    listed: Boolean = true
 ):
 
-  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field constructor. The meta fields take their
+  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field constructor. The later fields take their
   // defaults.
   private[fastmcp] def this(
       uri: String,
@@ -470,9 +473,10 @@ case class ResourceDefinition(
       isTemplate: Boolean,
       arguments: Option[List[ResourceArgument]]
   ) =
-    this(uri, name, description, mimeType, isTemplate, arguments, None, None)
+    this(uri, name, description, mimeType, isTemplate, arguments, None, None, true)
 
-  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field `copy`. The meta fields keep their values.
+  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field `copy`. The later fields keep their
+  // values.
   private[fastmcp] def copy(
       uri: String,
       name: Option[String],
@@ -489,7 +493,8 @@ case class ResourceDefinition(
       isTemplate,
       arguments,
       meta,
-      contentsMeta
+      contentsMeta,
+      listed
     )
 
 object ResourceDefinition:
@@ -504,7 +509,17 @@ object ResourceDefinition:
       isTemplate: Boolean,
       arguments: Option[List[ResourceArgument]]
   ): ResourceDefinition =
-    new ResourceDefinition(uri, name, description, mimeType, isTemplate, arguments, None, None)
+    new ResourceDefinition(
+      uri,
+      name,
+      description,
+      mimeType,
+      isTemplate,
+      arguments,
+      None,
+      None,
+      true
+    )
 
   // An explicit companion does not get the synthetic one's `toString`.
   override def toString: String = "ResourceDefinition"
@@ -577,10 +592,32 @@ final case class McpTool[In, Out] private (
     copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
 
   /** Set the tool's `_meta`, written on its `tools/list` entry for protocol revisions from
-    * 2025-06-18 (older revisions have no `Tool._meta`). Replaces any meta set before.
+    * 2025-06-18 (older revisions have no `Tool._meta`). Replaces any meta set before, the `ui`
+    * member of an earlier [[withUi]] included: call `withMeta` first and `withUi` after it.
     */
   def withMeta(meta: Map[String, zio.json.ast.Json]): McpTool[In, Out] =
     copy(definition = definition.copy(meta = Some(meta)))
+
+  /** Link this tool to a UI resource (MCP Apps, `io.modelcontextprotocol/ui`): `_meta.ui` on its
+    * `tools/list` entry becomes `{"resourceUri": ..., "visibility": [...]}`. No `visibility` leaves
+    * the member out, which a host reads as `["model", "app"]`.
+    *
+    * It merges: every other key of the tool's `_meta` is kept, and so is any other member of an
+    * existing `ui` object; `resourceUri` and `visibility` are replaced. A later [[withMeta]]
+    * replaces the whole `_meta`, `ui` included.
+    *
+    * `resourceUri` must use the `ui://` scheme (`IllegalArgumentException` otherwise), and the
+    * resource must be registered on the server by the time it runs: `runStdio()` / `runHttp()` fail
+    * for a tool that points at nothing. Register it with [[McpUiResource]].
+    */
+  def withUi(resourceUri: String, visibility: McpUiVisibility*): McpTool[In, Out] =
+    withUi(McpUiToolMeta(Some(resourceUri), Option.when(visibility.nonEmpty)(visibility.toList)))
+
+  /** [[withUi]] from the whole `_meta.ui` value, e.g. a tool that states only a `visibility`. */
+  def withUi(ui: McpUiToolMeta): McpTool[In, Out] =
+    copy(definition =
+      definition.copy(meta = McpApps.mergeUi(definition.meta, ui.toJson, McpApps.ToolMetaKeys))
+    )
 
 object McpTool:
 
@@ -615,9 +652,23 @@ object McpTool:
     def withOutputSchemaOf[A](using provider: ToolOutputSchemaProvider[A]): WithEnv[In, Out, R] =
       copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
 
-    /** Set the tool's `_meta` on its `tools/list` entry (see [[McpTool.withMeta]]). */
+    /** Set the tool's `_meta` on its `tools/list` entry (see [[McpTool.withMeta]]). Replaces any
+      * meta set before, the `ui` member of an earlier [[withUi]] included.
+      */
     def withMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[In, Out, R] =
       copy(definition = definition.copy(meta = Some(meta)))
+
+    /** Link this tool to a UI resource: merges `ui` into the tool's `_meta` (see
+      * [[McpTool.withUi]]).
+      */
+    def withUi(resourceUri: String, visibility: McpUiVisibility*): WithEnv[In, Out, R] =
+      withUi(McpUiToolMeta(Some(resourceUri), Option.when(visibility.nonEmpty)(visibility.toList)))
+
+    /** [[withUi]] from the whole `_meta.ui` value. */
+    def withUi(ui: McpUiToolMeta): WithEnv[In, Out, R] =
+      copy(definition =
+        definition.copy(meta = McpApps.mergeUi(definition.meta, ui.toJson, McpApps.ToolMetaKeys))
+      )
 
   /** Builder produced by [[apply]] — holds the `ToolDefinition` and captures `In`/`Out` so the
     * handler call site can infer the effect type `F` from the lambda's return.
@@ -963,10 +1014,32 @@ final case class McpStaticResource private (
     copy(definition = definition.copy(meta = Some(meta)))
 
   /** Set the `_meta` of every contents item `resources/read` returns for this resource. Replaces
-    * any contents meta set before.
+    * any contents meta set before, the `ui` member of an earlier [[withUi]] included: call
+    * `withContentsMeta` first and `withUi` after it.
     */
   def withContentsMeta(meta: Map[String, zio.json.ast.Json]): McpStaticResource =
     copy(definition = definition.copy(contentsMeta = Some(meta)))
+
+  /** Set the MCP Apps metadata of this resource: `_meta.ui` (`csp`, `permissions`, `domain`,
+    * `prefersBorder`) on the contents item `resources/read` returns, where a host reads it.
+    *
+    * It merges: every other key of the contents `_meta` is kept, and so is any other member of an
+    * existing `ui` object; the four members above are replaced. A later [[withContentsMeta]]
+    * replaces the whole contents `_meta`, `ui` included. It does not change the URI or the MIME
+    * type: build a UI resource with [[McpUiResource]].
+    */
+  def withUi(ui: McpUiResourceMeta): McpStaticResource =
+    copy(definition =
+      definition.copy(contentsMeta =
+        McpApps.mergeUi(definition.contentsMeta, ui.toJson, McpApps.ResourceMetaKeys)
+      )
+    )
+
+  /** Leave this resource out of `resources/list`; `resources/read` still serves it. MCP Apps lets a
+    * server omit a UI-only resource from the list, because hosts find it through the tool that
+    * names it.
+    */
+  def unlisted: McpStaticResource = copy(definition = definition.copy(listed = false))
 
 object McpStaticResource:
 
@@ -982,10 +1055,23 @@ object McpStaticResource:
       copy(definition = definition.copy(meta = Some(meta)))
 
     /** Set the `_meta` of every contents item `resources/read` returns for this resource. Replaces
-      * any contents meta set before.
+      * any contents meta set before, the `ui` member of an earlier [[withUi]] included.
       */
     def withContentsMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[R] =
       copy(definition = definition.copy(contentsMeta = Some(meta)))
+
+    /** Set the MCP Apps metadata of this resource: merges `ui` into the contents `_meta` (see
+      * [[McpStaticResource.withUi]]).
+      */
+    def withUi(ui: McpUiResourceMeta): WithEnv[R] =
+      copy(definition =
+        definition.copy(contentsMeta =
+          McpApps.mergeUi(definition.contentsMeta, ui.toJson, McpApps.ResourceMetaKeys)
+        )
+      )
+
+    /** Leave this resource out of `resources/list`; `resources/read` still serves it. */
+    def unlisted: WithEnv[R] = copy(definition = definition.copy(listed = false))
 
   /** Builder produced by [[apply]] — carries the `ResourceDefinition`; apply it with your body. */
   final class Builder private[McpStaticResource] (definition: ResourceDefinition):

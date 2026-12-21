@@ -5,7 +5,12 @@ import zio.*
 import zio.json.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.{LoggingLevel, LoggingMessageNotificationParams, ProgressToken}
+import com.tjclp.fastmcp.core.{
+  LoggingLevel,
+  LoggingMessageNotificationParams,
+  McpApps,
+  ProgressToken
+}
 import com.tjclp.fastmcp.core.wire.{
   ClientCapabilities,
   CreateMessageRequestParams,
@@ -18,8 +23,14 @@ import com.tjclp.fastmcp.core.wire.{
   NotificationMethods,
   ProgressNotificationParams
 }
-import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError}
-import com.tjclp.fastmcp.server.router.{ChangeHub, RequestHeaders, Session, TaskHandoff}
+import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError}
+import com.tjclp.fastmcp.server.router.{
+  ChangeHub,
+  ExtensionSupport,
+  RequestHeaders,
+  Session,
+  TaskHandoff
+}
 
 /** Platform-independent MCP request context handed to handlers as `Option[McpContext]`.
   *
@@ -105,6 +116,30 @@ open class McpContext private[fastmcp] (
 
   /** Whether the client declared the extension `id`; see [[clientExtension]]. */
   def clientDeclaresExtension(id: String): Boolean = clientExtension(id).isDefined
+
+  /** The content types the client said it renders as MCP Apps UI: `mimeTypes` of its
+    * `io.modelcontextprotocol/ui` declaration. `None` when the client did not declare the extension
+    * (or declared a `revision`, which the stable extension does not have: SEP-3392, the rule of
+    * [[McpExtension.enabledFor]]); `Some(Nil)` when it declared it without a usable `mimeTypes`.
+    * Entries that are not strings are skipped.
+    */
+  def clientUiMimeTypes: Option[List[String]] =
+    if !ExtensionSupport.enabled(clientCapabilitiesSnapshot, McpApps.ExtensionId, None) then None
+    else
+      Some(
+        clientExtension(McpApps.ExtensionId)
+          .flatMap(JsonFields.get(_, "mimeTypes"))
+          .collect { case Json.Arr(items) =>
+            items.collect { case Json.Str(value) => value }.toList
+          }
+          .getOrElse(Nil)
+      )
+
+  /** Whether the client renders MCP Apps UI resources: it declared `io.modelcontextprotocol/ui`
+    * with `text/html;profile=mcp-app` among its `mimeTypes`. A tool reads it to choose between a
+    * result meant for its view and a text-only one.
+    */
+  def clientSupportsUi: Boolean = clientUiMimeTypes.exists(_.contains(McpApps.MimeType))
 
   /** The request's complete `_meta` object. This preserves extension fields and the W3C
     * `traceparent`, `tracestate`, and `baggage` propagation keys defined by MCP 2026-07-28.

@@ -233,7 +233,8 @@ val guide = McpStaticResource(uri = "docs://guide")("...")
 ```
 
 `withMeta` / `withContentsMeta` also exist on `McpTemplateResource` and on the environment-aware
-forms, and each call replaces what was set before. A typed tool sets a result's `_meta` by
+forms, and each call replaces what was set before (`withUi`, for [MCP Apps](#mcp-apps-iomodelcontextprotocolui),
+merges instead). A typed tool sets a result's `_meta` by
 returning a `StructuredToolResult` (`McpTool[In, StructuredToolResult]`), which is sent as the
 handler built it. Such a tool advertises an `outputSchema` with `.withOutputSchemaOf[A]`, where `A`
 is the type it encodes into `structured`; `.withOutputSchema` is a compile-time error there, because
@@ -244,6 +245,38 @@ A literal that is not JSON, or is not a JSON object, is a compile-time error, an
 non-literal argument. A tool's `_meta` is written for protocol revisions from 2025-06-18, the first
 with `Tool._meta`; resource and result `_meta` are written for every revision. Nothing is written
 where no meta is set. Prompts have no `_meta` yet.
+
+## MCP Apps (`io.modelcontextprotocol/ui`)
+
+Give a tool an interactive view ([MCP Apps](https://github.com/modelcontextprotocol/ext-apps),
+SEP-1865, stable revision 2026-01-26). The view is an HTML document served as a `ui://` resource;
+the tool points at it, and a host renders it in a sandboxed iframe:
+
+```scala 3 raw
+val dashboard = McpUiResource(
+  uri = "ui://weather/dashboard",
+  name = "weather_dashboard",
+  ui = McpUiResourceMeta(
+    csp = Some(McpUiResourceCsp(connectDomains = List("https://api.example.com"))),
+    prefersBorder = Some(true)
+  )
+)("<!DOCTYPE html><html>...</html>")
+
+val weather = McpTool[WeatherArgs, String](name = "get_weather").contextual { (args, ctx) =>
+  if ctx.exists(_.clientSupportsUi) then summary(args) else fullText(args)   // text fallback
+}.withUi("ui://weather/dashboard")
+
+server.tool(weather) *> server.resource(dashboard) *> server.runStdio()
+```
+
+`McpUiResource` returns an ordinary `McpStaticResource` with the MIME type
+`text/html;profile=mcp-app` and `_meta.ui` on its `resources/read` contents; `.unlisted` keeps it
+out of `resources/list`. `withUi` merges `ui` into the tool's `_meta` (call it after `withMeta`,
+which replaces), and takes a visibility: `.withUi(uri, McpUiVisibility.App)` is a tool for the view
+only. A tool that points at a resource the server does not serve fails startup. The server declares
+the extension when it has a UI resource. Enforcing visibility, the sandbox and the CSP are the
+host's. Full guide: [docs/apps.md](docs/apps.md); pinned spec revision and the requirement-to-test
+matrix: [docs/apps-conformance.md](docs/apps-conformance.md).
 
 ## Skills (`io.modelcontextprotocol/skills`)
 
@@ -409,6 +442,8 @@ The official MCP conformance suite runs in CI against the JVM, Bun and Scala Nat
 - [docs/tasks.md](docs/tasks.md) — the experimental MCP Tasks extension
 - [docs/skills.md](docs/skills.md) — the Skills extension (`io.modelcontextprotocol/skills`, SEP-2640): authoring, URIs, digests, providers, directory reads, host responsibilities
 - [docs/skills-conformance.md](docs/skills-conformance.md) — pinned spec revisions, requirement-to-test matrix, upstream conformance run
+- [docs/apps.md](docs/apps.md) — MCP Apps (`io.modelcontextprotocol/ui`, SEP-1865): UI resources, `withUi`, visibility, the text fallback, the declaration
+- [docs/apps-conformance.md](docs/apps-conformance.md) — pinned spec revision and requirement-to-test matrix for MCP Apps
 - [docs/extensions.md](docs/extensions.md) — registering your own MCP extension (`McpExtension`): declaration, methods, the client-capability gate, revisions
 - [docs/custom-types.md](docs/custom-types.md) — `McpInputCodec`, `McpSchema`, `@Param(schema = ...)`, `McpTool.withSchema`
 - [docs/platforms.md](docs/platforms.md) — parity matrix, running on Bun and Scala Native

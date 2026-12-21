@@ -270,7 +270,8 @@ final class Builtins[R](
   val resourcesList: RequestHandler[R] = (_, _) =>
     val resources = resourceManager
       .listDefinitions()
-      .filterNot(_.isTemplate)
+      // An unlisted resource (`ResourceDefinition.listed = false`) is read, not listed.
+      .filter(d => !d.isTemplate && d.listed)
       .sortBy(_.uri)
       .map(WireMapping.resourceToWire)
     ok(ListResourcesResult(resources = resources))
@@ -284,7 +285,7 @@ final class Builtins[R](
       if exposeTemplates then
         resourceManager
           .listDefinitions()
-          .filter(_.isTemplate)
+          .filter(d => d.isTemplate && d.listed)
           .sortBy(_.uri)
           .map(WireMapping.templateToWire)
       else List.empty

@@ -167,7 +167,11 @@ object RouterBuilder:
     // travel in `changes`.
     val listChanged = false
 
-    val extensionDeclarations = ExtensionSupport.declarations(extensions)
+    // MCP Apps: declared when the server has a UI resource or a tool that names one, never
+    // otherwise, so a server without UI sends the capabilities it always sent.
+    val extensionDeclarations =
+      AppsSupport.declaration(toolManager.listDefinitions(), resourceDefs) ++
+        ExtensionSupport.declarations(extensions)
 
     val capabilities =
       McpRouter.deriveCapabilities(

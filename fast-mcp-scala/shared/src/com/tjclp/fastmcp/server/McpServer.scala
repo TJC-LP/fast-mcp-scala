@@ -241,7 +241,16 @@ final class McpServer[R](
       if settings.tasks.enabled then
         TaskManager.make[R](settings.tasks, backend.randomId(), clock).map(Some(_))
       else ZIO.none
-    taskMgr.map { tm =>
+    // MCP Apps: "Resource MUST exist on the server". Registration is effectful and unordered (a
+    // tool may be registered before the UI resource it names), so the reference is checked here,
+    // once everything is registered, and a dangling one fails startup.
+    val uiReferences: IO[Throwable, Unit] =
+      ZIO.suspendSucceed {
+        router.AppsSupport.referenceProblems(toolManager.listDefinitions(), resourceManager) match
+          case Nil => ZIO.unit
+          case problems => ZIO.fail(new IllegalArgumentException(problems.mkString("; ")))
+      }
+    (uiReferences *> taskMgr).map { tm =>
       val router = RouterBuilder.buildOn[R](
         clock = clock,
         serverInfo = Implementation(name = name, version = version),
