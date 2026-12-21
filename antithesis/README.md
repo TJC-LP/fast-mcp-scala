@@ -123,7 +123,7 @@ drawn mode. The three modes are the ones
 
 | Mode | Harness arguments | Scenarios |
 |---|---|---|
-| active suite | `--suite active --expected-failures <baseline>` | 31 (73 checks), all at the 2025-11-25 wire through legacy sessions |
+| active suite | `--suite active --spec-version 2025-11-25 --expected-failures <baseline>` | 31 (73 checks), all at the 2025-11-25 wire through legacy sessions |
 | 2026-07-28 requirements | `--requirements 2026-07-28` | the 37 that revision requires, at its own wire; 13 more run without being scored |
 | skills extension scenarios | `--scenario <name>`, one harness process for each | the three of the Skills extension (SEP-2640): `sep-2640-skills-enumeration` (32 checks), `sep-2640-skills-manifest` (6) and `sep-2640-skills-directory` (7), at the 2026-07-28 wire |
 

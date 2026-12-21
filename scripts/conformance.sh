@@ -10,8 +10,9 @@
 # follows the harness (0 = all scored scenarios pass or match the platform baseline; 1 = regression /
 # stale baseline), plus the two gates the modes below add on top of it.
 #
-# Modes: "active" (default) runs the harness's active suite — 31 scenarios / 73 checks, every one at
-# the 2025-11-25 wire — with the per-platform baseline; "2026" runs `--requirements 2026-07-28` —
+# Modes: "active" (default) runs the harness's active suite at `--spec-version 2025-11-25` — 31
+# scenarios / 73 checks, every one at the 2025-11-25 wire (without the flag harness 0.2.0 targets
+# 2026-07-28 only and leaves 11 of them out) — with the per-platform baseline; "2026" runs `--requirements 2026-07-28` —
 # exactly the scenarios that revision requires, frozen at its release (37 scored; extension/pending
 # scenarios are reported but not scored by the harness) — and is the only mode that sends
 # 2026-07-28 requests. The unscored scenarios are gated by this script: the harness's exit code
@@ -334,7 +335,7 @@ set +e
 case "$MODE" in
   active)
     echo "→ conformance active suite ($PLATFORM, baseline $(basename "$BASELINE"))" >&2
-    run_harness server --url "$URL" --suite active --expected-failures "$BASELINE"
+    run_harness server --url "$URL" --suite active --spec-version 2025-11-25 --expected-failures "$BASELINE"
     ;;
   2026)
     echo "→ conformance 2026-07-28 requirements ($PLATFORM)" >&2

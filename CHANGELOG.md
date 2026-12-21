@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Compatibility
 
+- Binary compatible with 1.0.0 to 1.2.0. `Skill` and `ReadResourceDirectoryResult` keep their
+  3-field constructor, `apply` and `copy` as hidden forwarders.
 - **Scala.js 1.22.0 → 1.23.0** (TJC-6972). Scala.js 1.23 is not forward binary compatible with
   1.22, and the published `fast-mcp-scala_sjs1_3` POM depends on `scalajs-library` at this
   version, so **Scala.js consumers of this release must link with Scala.js 1.23.0 or newer**
@@ -23,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Skills: `resources/directory/read` carries `ttlMs` and `cacheScope`.** The extension's page
+  (ext-skills `specification/beta/skills.mdx`, since its 2026-10-15 revision) makes
+  `ReadResourceDirectoryResult` a `CacheableResult`, so both fields are required on a 2026-07-28
+  request. They take `SkillSettings.ttlMs` / `cacheScope`, as on `skills/list` and `skills/get`;
+  a legacy session gets neither, like every other list. 1.1.0 to 1.2.0 sent neither field.
 - **Scala Native HTTP no longer crashes under concurrent large payloads or leaks memory under
   sustained load** (TJC-6972), both runtime defects fixed in Scala Native 0.5.13: the
   large-object allocator race (scala-native#4916, fixed by #4935) and the unreclaimed
@@ -38,8 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `test-interface` 0.5.1, whose runner protocol no longer matches the 0.5.14 test runner (every
   run failed with an `EOFException` before its first test). Build only.
 
+### Added
+
+- **`Skill._meta`** (optional, same revision of the page): a `SkillProvider` can attach metadata
+  to an entry; keys of the extension use the `io.modelcontextprotocol.skills/` prefix. Absent on
+  the wire when unset.
+
 ### Changed
 
+- The Skills extension is pinned to `specification/beta/skills.mdx` (SEP-3392 classified it as
+  Beta; identifier and wire are unchanged). Pins and the diff since the last one:
+  `docs/skills-conformance.md`.
+- Conformance harness `0.2.0` (was `0.2.0-alpha.12`). Its active suite now targets 2026-07-28
+  unless told otherwise, so the `active` mode of `scripts/conformance.sh` passes
+  `--spec-version 2025-11-25` and still runs the same 31 scenarios / 73 checks at the legacy wire.
 - **mill-bun-plugin 0.3.1 → 0.4.0** (TJC-6972): the plugin-managed Bun that runs `js.test` and
   `scripts/conformance.sh` moves from 1.4.1 to 1.5.0. The plugin's TypeScript 7 changes do not
   apply (this build has no TypeScript modules); `js/bun.lock` and `conformance/bun.lock` are
