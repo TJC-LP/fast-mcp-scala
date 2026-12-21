@@ -103,8 +103,18 @@ class SkillsWireCodecTest extends AnyFunSuite with Matchers:
     val dir = ReadResourceDirectoryResult(
       List(Resource(uri = "skill://a/x/templates", name = "templates", mimeType = Some(Skills.DirectoryMimeType)))
     )
-    dir.toJson shouldBe """{"resources":[{"uri":"skill://a/x/templates","name":"templates","mimeType":"inode/directory"}]}"""
+    // `ReadResourceDirectoryResult extends CacheableResult` since ext-skills `specification/beta`.
+    dir.toJson shouldBe """{"resources":[{"uri":"skill://a/x/templates","name":"templates","mimeType":"inode/directory"}],"ttlMs":0,"cacheScope":"private"}"""
     dir.toJson.fromJson[ReadResourceDirectoryResult] shouldBe Right(dir)
+    val cachedDir = dir.copy(ttlMs = 300000L, cacheScope = CacheScope.Public)
+    cachedDir.toJson should include(""""ttlMs":300000,"cacheScope":"public"""")
+    cachedDir.toJson.fromJson[ReadResourceDirectoryResult] shouldBe Right(cachedDir)
+
+    // `Skill._meta` is optional: absent on the wire when unset, kept when set.
+    entry.toJson should not include "_meta"
+    val tagged = entry.copy(_meta = Some(Map("io.modelcontextprotocol.skills/origin" -> Json.Str("test"))))
+    tagged.toJson should include(""""_meta":{"io.modelcontextprotocol.skills/origin":"test"}""")
+    tagged.toJson.fromJson[Skill] shouldBe Right(tagged)
 
     """{"uri":"skill://a/x"}""".fromJson[ReadResourceDirectoryRequestParams] shouldBe
       Right(ReadResourceDirectoryRequestParams("skill://a/x"))

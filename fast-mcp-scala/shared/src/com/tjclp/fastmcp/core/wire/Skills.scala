@@ -211,9 +211,36 @@ object SkillFrontmatter:
 /** The entry for one skill, returned by `skills/list` (in `skills[]`) and by `skills/get` (as
   * `skill`) with identical shape and meaning.
   */
-final case class Skill(uri: String, frontmatter: SkillFrontmatter, resources: SkillResources)
+final case class Skill(
+    uri: String,
+    frontmatter: SkillFrontmatter,
+    resources: SkillResources,
+    /** Keys defined by the extension use the `io.modelcontextprotocol.skills/` prefix. */
+    _meta: Option[Map[String, Json]] = None
+):
+
+  // Binary compatibility with 1.1.0 and 1.2.0: the 3-field constructor.
+  private[fastmcp] def this(uri: String, frontmatter: SkillFrontmatter, resources: SkillResources) =
+    this(uri, frontmatter, resources, None)
+
+  // Binary compatibility with 1.1.0 and 1.2.0: the 3-field `copy`; `_meta` keeps its value.
+  private[fastmcp] def copy(
+      uri: String,
+      frontmatter: SkillFrontmatter,
+      resources: SkillResources
+  ): Skill =
+    copy(uri, frontmatter, resources, _meta)
 
 object Skill:
+
+  // Binary compatibility with 1.1.0 and 1.2.0: the 3-field `apply`.
+  private[fastmcp] def apply(
+      uri: String,
+      frontmatter: SkillFrontmatter,
+      resources: SkillResources
+  ): Skill =
+    new Skill(uri, frontmatter, resources, None)
+
   given JsonCodec[Skill] = DeriveJsonCodec.gen[Skill]
 
 // ---------- skills/list ----------
@@ -263,14 +290,51 @@ object ReadResourceDirectoryRequestParams:
   given JsonCodec[ReadResourceDirectoryRequestParams] =
     DeriveJsonCodec.gen[ReadResourceDirectoryRequestParams]
 
-/** `ReadResourceDirectoryResult extends PaginatedResult` — ordinary [[Resource]] metadata of the
-  * directory's direct children; no caching attributes are prescribed for it.
+/** `ReadResourceDirectoryResult extends PaginatedResult, CacheableResult` — ordinary [[Resource]]
+  * metadata of the directory's direct children. `ttlMs` / `cacheScope` are REQUIRED at 2026-07-28
+  * (ext-skills `specification/beta/skills.mdx`; the first stable page prescribed none) and describe
+  * the freshness of the listing, not of the entries; the router strips them for pre-2026 sessions,
+  * like every other list.
   */
 final case class ReadResourceDirectoryResult(
     resources: List[Resource],
     nextCursor: Option[Cursor] = None,
-    _meta: Option[Map[String, Json]] = None
-)
+    _meta: Option[Map[String, Json]] = None,
+    ttlMs: Long = CacheHints.TtlMs,
+    cacheScope: CacheScope = CacheHints.Scope
+):
+
+  // Binary compatibility with 1.1.0 and 1.2.0: the 3-field constructor.
+  private[fastmcp] def this(
+      resources: List[Resource],
+      nextCursor: Option[Cursor],
+      _meta: Option[Map[String, Json]]
+  ) =
+    this(resources, nextCursor, _meta, CacheHints.TtlMs, CacheHints.Scope)
+
+  // Binary compatibility with 1.1.0 and 1.2.0: the 3-field `copy`; the cache fields keep their
+  // values.
+  private[fastmcp] def copy(
+      resources: List[Resource],
+      nextCursor: Option[Cursor],
+      _meta: Option[Map[String, Json]]
+  ): ReadResourceDirectoryResult =
+    copy(resources, nextCursor, _meta, ttlMs, cacheScope)
 
 object ReadResourceDirectoryResult:
+
+  // Binary compatibility with 1.1.0 and 1.2.0: the 3-field `apply`.
+  private[fastmcp] def apply(
+      resources: List[Resource],
+      nextCursor: Option[Cursor],
+      _meta: Option[Map[String, Json]]
+  ): ReadResourceDirectoryResult =
+    new ReadResourceDirectoryResult(
+      resources,
+      nextCursor,
+      _meta,
+      CacheHints.TtlMs,
+      CacheHints.Scope
+    )
+
   given JsonCodec[ReadResourceDirectoryResult] = DeriveJsonCodec.gen[ReadResourceDirectoryResult]

@@ -30,6 +30,12 @@ MethodNoLongerCheckedProblem com.tjclp.fastmcp.codec.DefaultDecodeContext.this #
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.manager.ToolManager.this # the no-argument constructor of 1.0.x; validateInput takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.Builtins.this     # the 12-parameter constructor of 1.0.x, from before the Skills extension
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.RouterBuilder.build # the 11-parameter build of 1.0.x, from before the Skills extension
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.Skill.this  # the 3-field constructor of 1.1.0 to 1.2.0; `_meta` takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.Skill.apply # the 3-field apply of 1.1.0 to 1.2.0; `_meta` takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.Skill.copy  # the 3-field copy of 1.1.0 to 1.2.0; `_meta` keeps its value
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.ReadResourceDirectoryResult.this  # the 3-field constructor of 1.1.0 to 1.2.0; the cache fields take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.ReadResourceDirectoryResult.apply # the 3-field apply of 1.1.0 to 1.2.0; the cache fields take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.ReadResourceDirectoryResult.copy  # the 3-field copy of 1.1.0 to 1.2.0; the cache fields keep their values
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ToolDefinition.this        # the 12-field constructor of 1.0.0 to 1.2.0; meta takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ToolDefinition.apply       # the 12-field apply of 1.0.0 to 1.2.0, called by code the 1.x @Tool macro expanded; meta takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ToolDefinition.copy        # the 12-field copy of 1.0.0 to 1.2.0; meta keeps its value

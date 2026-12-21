@@ -12,11 +12,11 @@ limitations found. It is the evidence behind the ✅ in [spec-coverage.md](./spe
 | Source | Revision used | Notes |
 |---|---|---|
 | Target repository starting point | `TJC-LP/fast-mcp-scala` commit `60e02e2` (merge of #122, `1.0.1-SNAPSHOT`) | the `main` this branch was cut from |
-| **Current normative extension spec** — `modelcontextprotocol/ext-skills`, `specification/stable/skills.mdx` | repository commit **`167da6c0d42c247a8f8470228a10ca711e3f6c45`** (2026-09-29, `main` head on 2026-10-10); Git blob SHA of the file **`824c66badb3c07635eb34d7619e75d7c2a26c6b0`** | re-read in full on 2026-10-10 from a clone of the repository. First implemented against commit `d866efdb` / blob `e65b881c` (2026-09-10, retrieved 2026-09-15); every edit to the page between the two revisions is listed under [Spec changes since the first pin](#spec-changes-since-the-first-pin) with what was done about it |
+| **Current normative extension spec** — `modelcontextprotocol/ext-skills`, `specification/beta/skills.mdx` (the page moved from `specification/stable/` on 2026-10-29, when SEP-3392 classified the extension as Beta; identifier and wire unchanged) | repository commit **`1556add740cef9fb4322ee084f6ecaa4574fdece`** (`main` head on 2026-12-21); the file was last changed by `ff224337b01f0c9b18b81dcf99eefe66e9a52b5c` (2026-10-29); Git blob SHA of the file **`9c71c420d846efd963c084039f1ff1c5ce66bf11`** | re-read and diffed against the previous pin on 2026-12-21. Earlier pins: `specification/stable/skills.mdx` at commit `167da6c0` / blob `824c66ba` (2026-10-10), and the first implementation against commit `d866efdb` / blob `e65b881c` (2026-09-15); every edit between the revisions is listed under [Spec changes since the first pin](#spec-changes-since-the-first-pin) with what was done about it |
 | Historical SEP (design rationale) — `modelcontextprotocol/modelcontextprotocol`, `docs/seps/2640-skills-extension.mdx` | `main` as of 2026-10-10 (`c518f7a9`); the only change since 2026-09-15 repairs links after the ext-skills archive move (#3366) | consulted for rationale only; where it differs from the stable page the stable page wins (see [Differences](#differences-between-sources)) |
 | Agent Skills specification — `agentskills.io/specification` | `agentskills/agentskills` `docs/specification.mdx` at `69ef37e9` (2026-08-09, still `main` head on 2026-10-10; `agentskills.io` itself was not reachable through the development session's egress proxy, so the page was read from the source repository) | `name` 1–64 `[a-z0-9-]`, no leading/trailing/consecutive hyphen, matches parent directory; `description` 1–1024; `compatibility` ≤ 500; `metadata` string → string; `allowed-tools` string (experimental) |
 | Base protocol — MCP 2026-07-28 | as already implemented by this repository (`core/wire`, `WireMapping.completeResult`) | `Result.resultType`, `CacheableResult.ttlMs/cacheScope`, `PaginatedResult.nextCursor`, `Resource`, `Cursor` |
-| Upstream conformance — `modelcontextprotocol/conformance` | `main` commit **`c37eec888e1c6ff140af79987a40008548b7cc5f`** (2026-10-01, "chore: bump version to 0.2.0-alpha.12 (#503)"); the skills scenarios `src/scenarios/server/skills/{enumeration,manifest,directory,helpers}.ts` and `src/seps/sep-2640.yaml` are byte-identical to the revision first run (`7169291e`, 2026-09-11, PR #330) | the published npm **`0.2.0-alpha.12`** (2026-10-01) is the first release that bundles the skills scenarios, and it is the version `conformance/package.json` pins. The repository's gate runs them on every platform (see [Upstream conformance scenarios](#upstream-conformance-scenarios)) |
+| Upstream conformance — `modelcontextprotocol/conformance` | tag **`v0.2.0`**, commit **`42652fa94e5797dab97380c765564ecb2d4ccbbe`**; npm `0.2.0` (2026-12-17) | the version `conformance/package.json` pins. The skills scenarios first shipped in `0.2.0-alpha.12` (2026-10-01, commit `c37eec88`), the previous pin. The repository's gate runs them on every platform (see [Upstream conformance scenarios](#upstream-conformance-scenarios)) |
 | Threat model — `ext-skills/docs/archive/threat-model.md` (moved from `docs/threat-model.md` in #146) | same repository commit `167da6c` (content unchanged apart from the move) | host-side; informs the "host responsibilities" section of `docs/skills.md` and the security tests |
 | scala-yaml | `org.virtuslab::scala-yaml:0.3.3` (JVM `_3`, `_sjs1_3`, `_native0.5_3`) | new production dependency, see [Dependencies](#dependencies) |
 
@@ -52,6 +52,18 @@ experimental-findings entries on VS Code) introduce no requirement. One finding 
 an `io.modelcontextprotocol/` frontmatter `metadata` key) notes that "ignore unrecognized reserved
 keys" must mean *do not act on them*, not *do not compare them*: `SkillVerifier` compares every
 frontmatter field, reserved or not, which is the behaviour the finding asks for.
+
+### Changes between the second pin and `specification/beta` (re-checked 2026-12-21)
+
+`git diff 167da6c..1556add` over the page (blob `824c66ba` → `9c71c420`; the content change is
+#157 of 2026-10-15, "Align skills spec types and examples with the 2026-07-28 base schema", and
+#161 only moved the file). One server requirement and one optional field are new:
+
+| Change | Effect on this implementation |
+|---|---|
+| §Reading a directory: `ReadResourceDirectoryResult extends PaginatedResult, CacheableResult`, so `ttlMs` and `cacheScope` are **REQUIRED** on `resources/directory/read` and describe the freshness of the listing | **implemented in 1.3.0**: the result carries `SkillSettings.ttlMs` / `cacheScope` on 2026-07-28 requests and neither on a legacy session (`SkillsRouterTest` "resources/directory/read: roots, nested, …", `SkillsWireCodecTest`). 1.1.0 to 1.2.0 sent neither field |
+| `Skill._meta?: MetaObject`, keys of the extension under the `io.modelcontextprotocol.skills/` prefix | `Skill` has the optional field (absent on the wire when unset); the static snapshot sets none, a `SkillProvider` may |
+| Request types named (`GetSkillRequestParams`, `ReadResourceDirectoryRequestParams extends PaginatedRequestParams`), `…ResultResponse` types added, the request examples now show `params._meta` | no wire change: the router already requires the 2026-07-28 request metadata on every method |
 
 ## Requirement → test matrix
 
@@ -114,7 +126,7 @@ approve anything.
 | Scala.js / Bun | production Node stdin callbacks (`JsTransportBackend.wireStdin`) | 2025-11-25 | `SkillsJsTest` |
 | Scala.js / Bun | `Bun.serve` stateless HTTP | 2026-07-28 | `SkillsJsTest` |
 | Scala Native | real `StdioLoop` on the Native runtime | 2025-11-25 | `SkillsNativeTest` |
-| JVM (ZIO HTTP), Scala.js / Bun (`Bun.serve`), Scala Native (socket backend) and the GraalVM image ⇐ **upstream conformance scenarios** `sep-2640-skills-*` (pinned `0.2.0-alpha.12`) | HTTP | as negotiated by the harness (2026-07-28) | `scripts/conformance.sh <platform> <port> skills`, see next section |
+| JVM (ZIO HTTP), Scala.js / Bun (`Bun.serve`), Scala Native (socket backend) and the GraalVM image ⇐ **upstream conformance scenarios** `sep-2640-skills-*` (pinned `0.2.0`) | HTTP | as negotiated by the harness (2026-07-28) | `scripts/conformance.sh <platform> <port> skills`, see next section |
 
 Commands (this checkout, Mill 1.1.8; the JVM launcher was used because the native Mill launcher
 cannot trust the session's egress proxy CA):
@@ -133,7 +145,7 @@ this feature.
 
 ## Upstream conformance scenarios
 
-The pinned harness (`conformance/package.json`, `0.2.0-alpha.12`) ships three server scenarios for
+The pinned harness (`conformance/package.json`, `0.2.0`) ships three server scenarios for
 this extension. They are part of the repository's conformance gate on every platform.
 
 The harness tags them `[extension]`. Its active suite and its `--requirements 2026-07-28` set do
@@ -198,7 +210,8 @@ History. The scenarios were first run by hand against `SkillsHttpServer` on 2026
 source checkout of `modelcontextprotocol/conformance` (`7169291`), and again on 2026-10-10 from
 the published `0.2.0-alpha.12` and from `main` at `c37eec8`, with the same three outcomes. At
 that time the repository pinned `0.2.0-alpha.11`, which has no skills scenarios. The pin moved to
-alpha.12 with the tasks extension fixtures (TJC-2367), and the `skills` mode followed.
+alpha.12 with the tasks extension fixtures (TJC-2367), and the `skills` mode followed. It moved to the
+released `0.2.0` on 2026-12-21 (TJC-7017), with the same three outcomes on the JVM.
 
 Where a check is a SHOULD, the fixture is designed to satisfy it (`skill://` scheme, unique names,
 `text/markdown`, no `_meta`). The scenario code's own expectation of `-32602` for unknown skills and
@@ -238,7 +251,7 @@ stable page; no check had to be weakened and no fixture assumption contradicted 
 - **Re-check cadence.** The stable page moved once between 2026-09-15 and 2026-10-10 without any
   normative change (see [Spec changes since the first pin](#spec-changes-since-the-first-pin)). The
   procedure that produced that table — clone `ext-skills`, `git diff <pinned> HEAD --
-  specification/stable/skills.mdx`, re-run the three scenarios — is what to repeat before a release.
+  specification/beta/skills.mdx`, re-run the three scenarios — is what to repeat before a release.
 
 ## Dependencies
 

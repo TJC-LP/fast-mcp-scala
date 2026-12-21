@@ -318,7 +318,14 @@ final class Builtins[R](
           result <- ZIO
             .fromOption(page)
             .orElseFail(McpError.invalidParams(s"${req.uri} is not a directory resource"))
-          json <- ok(ReadResourceDirectoryResult(resources = result._1, nextCursor = result._2))
+          json <- ok(
+            ReadResourceDirectoryResult(
+              resources = result._1,
+              nextCursor = result._2,
+              ttlMs = skillSettings.ttlMs,
+              cacheScope = skillSettings.cacheScope
+            )
+          )
         yield json
 
   /** `resources/subscribe` — record the client's interest in a URI (returns an empty result).

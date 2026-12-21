@@ -23,6 +23,9 @@ use serde_json::Value;
 /// The revision whose requirement set the second suite runs.
 pub const REVISION: &str = "2026-07-28";
 
+/// The revision the active suite is run at: the newest one the legacy adapter serves.
+pub const LEGACY_REVISION: &str = "2025-11-25";
+
 /// The whole harness run may take this long. Each scenario has the harness's own 30 s timeout;
 /// this bounds a run in which many of them hang. `scripts/local.sh` waits this long for every
 /// run the driver plans.
@@ -36,7 +39,8 @@ pub const SKILLS_SCENARIOS: [&str; 3] = ["sep-2640-skills-enumeration", "sep-264
 /// What the harness runs. These are the modes of `scripts/conformance.sh`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Suite {
-    /// `--suite active --expected-failures <baseline>`: every scenario at the 2025-11-25 wire.
+    /// `--suite active --spec-version 2025-11-25 --expected-failures <baseline>`: every scenario at
+    /// the 2025-11-25 wire.
     Active,
     /// `--requirements 2026-07-28`: the scenarios that revision requires, at its own wire.
     Requirements,
@@ -171,8 +175,8 @@ impl Judgement {
     }
 }
 
-/// Decides which scenarios failed, by the harness's own rules (read from the pinned version,
-/// 0.2.0-alpha.12; `the driver's reading ... agrees with the harness's exit code` checks the
+/// Decides which scenarios failed, by the harness's own rules (read from 0.2.0-alpha.12; the pin
+/// is now 0.2.0, and `the driver's reading ... agrees with the harness's exit code` checks the
 /// result against the real exit code on every run).
 ///
 /// Active suite, with an expected-failures baseline. A check fails when its status is `FAILURE`
@@ -371,7 +375,15 @@ pub fn run(suite: Suite, home: &Path, node: &str, upstream: &str, baseline: Opti
     // deadline.
     let invocations: Vec<Vec<String>> = match suite {
         Suite::Active => {
-            let mut args = vec!["--suite".to_owned(), "active".to_owned()];
+            // Harness 0.2.0 runs a suite at the latest release (2026-07-28) unless told
+            // otherwise, which leaves out the 11 scenarios that exist only at the 2025-11-25 wire.
+            // `scripts/conformance.sh` passes the same flag.
+            let mut args = vec![
+                "--suite".to_owned(),
+                "active".to_owned(),
+                "--spec-version".to_owned(),
+                LEGACY_REVISION.to_owned(),
+            ];
             if let Some(baseline) = baseline {
                 args.push("--expected-failures".to_owned());
                 args.push(baseline.display().to_string());

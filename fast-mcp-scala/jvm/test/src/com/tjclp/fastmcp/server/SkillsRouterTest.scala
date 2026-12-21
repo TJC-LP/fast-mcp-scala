@@ -172,6 +172,10 @@ class SkillsRouterTest extends AnyFunSuite with Matchers:
     (root / "resources").strings("uri") should not contain "skill://acme/billing/refunds/templates/email.md" // not recursive
     val templates = h.send(modern(3, "resources/directory/read", """"uri":"skill://acme/billing/refunds/templates"""")) / "result"
     (templates / "resultType").str shouldBe "complete"
+    // CacheableResult: REQUIRED at 2026-07-28 (ext-skills `specification/beta`), absent for the
+    // legacy session above.
+    (templates / "ttlMs").num shouldBe 0L
+    (templates / "cacheScope").str shouldBe "private"
     (templates / "resources").strings("uri") shouldBe List(
       "skill://acme/billing/refunds/templates/drafts",
       "skill://acme/billing/refunds/templates/email.md",

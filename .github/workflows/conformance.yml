@@ -5,8 +5,8 @@ name: Conformance
 # streamable HTTP, on all three platforms — the JVM (ZIO HTTP), Scala.js on Bun (Bun.serve), and
 # Scala Native (the java.net.ServerSocket backend, as a linked LLVM binary) — and in all three
 # scripts/conformance.sh modes:
-#   * active — the harness's active suite: 31 scenarios / 73 checks, every one at the 2025-11-25
-#     wire, checked against conformance/baseline-<platform>.yml (every baseline is empty;
+#   * active — the harness's active suite at `--spec-version 2025-11-25`: 31 scenarios / 73
+#     checks, every one at the 2025-11-25 wire, checked against conformance/baseline-<platform>.yml (every baseline is empty;
 #     scala-native reuses baseline-jvm.yml);
 #   * 2026   — `--requirements 2026-07-28`: the scenarios that revision requires (37 scored, 118
 #     checks), the only lane that sends 2026-07-28 requests. No baseline file: the harness's own
