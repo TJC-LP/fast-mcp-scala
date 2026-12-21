@@ -180,6 +180,14 @@ final class McpServer[R](
         case None => ZIO.succeed(this)
     }
 
+  // The Events extension's event types; consulted by the router at each request.
+  private val eventRegistry = new router.EventRegistry[R](decodeContext)
+
+  override def event(event: McpEvent[?, ?, R]): ZIO[Any, Throwable, McpServerCore[R]] =
+    ZIO
+      .suspendSucceed(ZIO.fromEither(eventRegistry.register(event)))
+      .mapBoth(new IllegalArgumentException(_), _ => this)
+
   override def toolInputValidation: Map[String, ToolInputValidation] =
     toolManager.inputValidationReport
 
@@ -266,7 +274,8 @@ final class McpServer[R](
         hooks = ServerHooks.noop[R],
         skillRegistry = Some(skillRegistry),
         extensions = extensionsRef.get().toList,
-        changeHub = Some(changeHub)
+        changeHub = Some(changeHub),
+        eventRegistry = Some(eventRegistry)
       )
       (router, tm)
     }

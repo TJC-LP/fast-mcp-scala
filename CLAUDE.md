@@ -74,7 +74,8 @@ fast-mcp-scala/
 │   │       │                            #   JsonSchemaMacro + MacroUtils (schema derivation)
 │   │       ├── runtime/                 # RefResolver
 │   │       ├── examples/                # cross-platform examples (HelloWorld, AnnotatedServer,
-│   │       │                            #   ContractServer, ContextEchoServer, AppsServer, ConformanceServer)
+│   │       │                            #   ContractServer, ContextEchoServer, AppsServer, EventsServer,
+│   │       │                            #   ConformanceServer)
 │   │       └── server/
 │   │           ├── McpServer.scala      # THE server class (all platforms)
 │   │           ├── McpServerCore.scala  # abstract API the macros target
@@ -311,6 +312,23 @@ client's declaration, the server's follows the extensions overview), and its id 
 deprecated flat `ui/resourceUri` key is not written. Reference: `docs/apps.md`, pins + matrix
 `docs/apps-conformance.md`.
 
+### Events (`io.modelcontextprotocol/events`, SEP-3415, Beta)
+
+Poll delivery only (TJC-7022; `ext-events@537c03d0`, blob `a9550a57`); push is TJC-7023, webhooks
+TJC-7024. `McpEvent[Args, Payload, R]` (`core/Events.scala`, final class + builders, root-exported)
+gets a source with `.poll(start)(fetch)`: `start` answers a null cursor ("from now", never events),
+`fetch` an `EventPoll`. Payloads go through `EventPayloadEncoder` (`JsonEncoder` or derived), never
+`McpEncoder`, whose structured form is optional. `server.event(e)` / `McpServerApp.events` → `EventRegistry`
+(`server/router/EventsSupport.scala`: registration checks, `events/list` pages of 100 with
+`SkillCursor`, `events/poll`), read at each request. Rules, do not regress: 2026-07-28 only
+(declared through `toModernCapabilities(..., events)`, never in `initialize`; `events/*` are in
+`McpRouter.modernOnlyMethods`), declared only with an event type registered; arguments are always
+validated against `inputSchema`; a batch larger than `maxEvents` is `-32603`, never cut (its cursor
+is the position after all of it); events older than `maxAgeMs` are dropped with `truncated: true`;
+`HttpHeaderValidation` applies the `tools/call` header rules to the `events/*` methods that name an
+event. The id and all five method names are reserved in `ExtensionSupport`. Reference:
+`docs/events.md`, pins + matrix `docs/events-conformance.md`.
+
 ### Tasks (experimental, off by default)
 
 MCP Tasks are the official **`io.modelcontextprotocol/tasks` extension** (MCP 2026-07-28). A client declares the extension in its per-request capabilities; the server may return a flat `resultType: "task"` bearer handle, and the client polls `tasks/get`, cancels with `tasks/cancel`, and uses `tasks/update` only when a task waits for input. `tasks/list` and `tasks/result` belong to the 2025-11-25 compatibility adapter and are rejected (`-32601`) on modern requests; a 2025-11-25 `params.task` on a modern `tools/call` is ignored (SEP-2663: never an opt-in, never an error). Modern `tasks/get|update|cancel` need the extension in the request's capabilities (`-32021` without it), take `Mcp-Name: <taskId>` over HTTP (`-32020`), and `tasks/cancel` / `tasks/update` are acknowledgements (an error only for an unknown id). Full reference: `docs/tasks.md`.
@@ -524,6 +542,7 @@ Key test classes:
 - `OverloadBindingTest` / `OverloadNegativeTest` (JVM) and `OverloadBindingJsTest` (JS) - exact-overload binding, duplicate-registration and non-literal diagnostics
 - `JsonSchemaValidatorTest` / `ToolInputValidationTest` (JVM), `ToolInputValidationJsTest` (JS), `ToolInputValidationNativeTest` (Native) - the `inputSchema` validator (keywords, unenforced reporting, cost bounds) and its enforcement on `tools/call` (both registration paths, wire shape, opt-outs)
 - `McpAppsSpec` (`shared/test/src`, all three platforms; fixtures `downstream/AppsFixtures.scala`) - MCP Apps: the UI resource and tool `_meta.ui` on the wire (both eras), unlisted, both merge orders of `withUi` / `withMeta`, the reference check (tool first, resource first, `McpServerApp`, dangling, wrong MIME), the reserved id, the declaration and its absence, `clientSupportsUi`; `AppsRootImportTest` (the `docs/apps.md` snippets), `AppsServerExampleTest`
+- `EventsSpec` (`shared/test/src`, all three platforms) - the Events extension at the router: declaration, `events/list` paging, `events/poll` (cursors, `maxEvents`, `maxAgeMs`), errors, refused registrations; `EventsHttpHandlerTest` (`jvm-native/test`, JVM + Native) and `JsEventsHttpTest` (Bun) - `Mcp-Name` / `Mcp-Param-*`; `EventsRootImportTest` (JVM) - the `docs/events.md` snippet
 - `McpExtensionSpec` (`shared/test/src`, all three platforms) - registered extensions: declaration in `server/discover` and `initialize`, dispatch on both paths, `-32601` when unregistered, the `-32021` gate, the revision rule, `McpContext.clientExtension` from a tool, registration refusals, unchanged capabilities with none registered (literals from before the registry); `ExtensionHttpHandlerTest` (`jvm-native/test`, JVM + Native) and `JsExtensionHttpTest` (Bun) - an extension method behind `Mcp-Method` on a 2026-07-28 POST, 400 for `-32021`, 404 unregistered; `ExtensionsRootImportTest` (JVM) - the `docs/extensions.md` snippets with the root import, the environment check
 - `JsServerLimitsTest` / `FromJsonAstDecodeTest` (JS), `JsonLimitsNativeTest` (Native) - limits and decode path on the other platforms
 - Skills extension: `SkillUriTest` / `Sha256AndUtf8Test` / `SkillFrontmatterReaderTest` / `SkillsWireCodecTest` / `McpSkillSnapshotTest` / `SkillVerifierTest` (core), `SkillRegistryTest` / `SkillsRouterTest` / `SkillDirectoryLoaderTest` (server), `SkillsStdioTranscriptTest` / `SkillsHttpTransportTest` (transports), `SkillsRootImportTest`, `SkillsServerExampleTest`; `SkillsConformanceTest` + `SkillsJsTest` (JS: TS SDK client over stdio, Bun stdio callbacks, Bun HTTP), `SkillsNativeTest` (Native stdio transcript)

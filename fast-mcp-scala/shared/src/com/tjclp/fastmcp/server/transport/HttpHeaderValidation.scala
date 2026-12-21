@@ -8,6 +8,7 @@ import scala.util.Try
 import zio.json.ast.Json
 
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError}
+import com.tjclp.fastmcp.server.router.EventRegistry
 
 /** 2026-07-28 Streamable HTTP header/body consistency checks. Header lookup is supplied by the
   * platform backend so the security-sensitive comparison logic is identical on JVM and Bun.
@@ -88,16 +89,24 @@ private[fastmcp] object HttpHeaderValidation:
     validateWith(request, header, toolInputSchemas.get)
 
   /** [[validate]] with the tool schemas as a lookup, for a server whose tools change while it runs.
+    * `eventInputSchemas` are those of the Events extension: its requests name an event type and
+    * carry `arguments` the way `tools/call` names a tool, and the same rules apply to them.
     */
   private[fastmcp] def validateWith(
       request: JsonRpcMessage.Request,
       header: String => Option[String],
-      toolInputSchemas: String => Option[Json]
+      toolInputSchemas: String => Option[Json],
+      eventInputSchemas: String => Option[Json] = _ => None
   ): Either[McpError, Unit] =
     for
       _ <- matchRequired(header("mcp-method"), request.method, "Mcp-Method", decode = false)
       _ <- validateName(request, header)
-      _ <- validateToolHeaders(request, header, toolInputSchemas)
+      _ <-
+        if request.method == "tools/call" then
+          validateParamHeaders(request, header, toolInputSchemas)
+        else if EventRegistry.isNamedMethod(request.method) then
+          validateParamHeaders(request, header, eventInputSchemas)
+        else Right(())
     yield ()
 
   /** Validate the standard method header for a JSON-RPC notification. Notifications do not carry
@@ -116,6 +125,7 @@ private[fastmcp] object HttpHeaderValidation:
     val sourceField = request.method match
       case "tools/call" | "prompts/get" => "name"
       case "resources/read" => "uri"
+      case method if EventRegistry.isNamedMethod(method) => "name"
       case _ => ""
     if isTaskMethod(request.method) then validateTaskName(request, header)
     else if sourceField.isEmpty then Right(())
@@ -147,27 +157,29 @@ private[fastmcp] object HttpHeaderValidation:
       case None => Right(())
       case Some(taskId) => matchRequired(header("mcp-name"), taskId, "Mcp-Name", decode = true)
 
-  private def validateToolHeaders(
+  /** What is wrong with a schema's `x-mcp-header` annotations, if anything. */
+  def annotationProblem(schema: Json): Option[String] =
+    collectHeaderProperties(schema).left.toOption.map(_.message)
+
+  private def validateParamHeaders(
       request: JsonRpcMessage.Request,
       header: String => Option[String],
       schemas: String => Option[Json]
   ): Either[McpError, Unit] =
-    if request.method != "tools/call" then Right(())
-    else
-      val name = request.params
-        .flatMap(JsonFields.get(_, "name"))
-        .collect { case Json.Str(value) => value }
-      val args = request.params
-        .flatMap(JsonFields.get(_, "arguments"))
-        .collect { case Json.Obj(fields) => Json.Obj(fields*) }
-      name.flatMap(schemas) match
-        case None => Right(()) // unknown tool is classified by the router as Invalid Params
-        case Some(schema) =>
-          collectHeaderProperties(schema).flatMap { annotations =>
-            annotations.foldLeft[Either[McpError, Unit]](Right(())) { case (acc, annotation) =>
-              acc.flatMap(_ => validateToolHeader(annotation, args, header))
-            }
+    val name = request.params
+      .flatMap(JsonFields.get(_, "name"))
+      .collect { case Json.Str(value) => value }
+    val args = request.params
+      .flatMap(JsonFields.get(_, "arguments"))
+      .collect { case Json.Obj(fields) => Json.Obj(fields*) }
+    name.flatMap(schemas) match
+      case None => Right(()) // an unknown tool or event is classified by its handler
+      case Some(schema) =>
+        collectHeaderProperties(schema).flatMap { annotations =>
+          annotations.foldLeft[Either[McpError, Unit]](Right(())) { case (acc, annotation) =>
+            acc.flatMap(_ => validateToolHeader(annotation, args, header))
           }
+        }
 
   private final case class HeaderProperty(name: String, path: List[String], kind: String)
 

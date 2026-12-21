@@ -88,6 +88,9 @@ trait McpServerApp[T <: Transport, Self <: Singleton](using
     */
   def extensions: List[McpExtension[Any]] = Nil
 
+  /** Event types to register (Events extension, [[core.McpEvent]]). */
+  def events: List[McpEvent[?, ?, Any]] = Nil
+
   /** Skills to publish (Skills extension). Published as one atomic batch after the resources, so a
     * skill file colliding with a static resource fails startup instead of shadowing it.
     */
@@ -111,6 +114,7 @@ trait McpServerApp[T <: Transport, Self <: Singleton](using
       _ <- ZIO.foreachDiscard(templateResources)(core.resource(_))
       _ <- ZIO.foreachDiscard(completion)(core.completion(_))
       _ <- ZIO.foreachDiscard(extensions)(core.extension(_))
+      _ <- ZIO.foreachDiscard(events)(core.event(_))
       _ <- ZIO.when(skills.nonEmpty)(core.skills(skills))
       _ <- ZIO.foreachDiscard(skillProviders)(core.skillProvider(_))
     yield core

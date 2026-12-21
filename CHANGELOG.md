@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Events extension, polling** (`io.modelcontextprotocol/events`, SEP-3415, Beta; TJC-7022).
+  `McpEvent[Args, Payload](name, description).poll(start)(fetch)` describes an event type;
+  `server.event(...)` or `McpServerApp.events` registers it. The server then declares the extension
+  in `server/discover` and serves `events/list` and `events/poll` on MCP 2026-07-28, on the JVM,
+  Scala.js/Bun and Scala Native. Over HTTP, `Mcp-Name` and `x-mcp-header` arguments are checked as
+  for `tools/call`. Push and webhook delivery are not implemented. See `docs/events.md`.
+- `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
+  `unsupported` (`-32026`), and their `ErrorCodes`.
+
+### Compatibility
+
+- `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
+  named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
+  the library owns them now.
+- `McpServerApp` has a new member `events`. An application object that already defines a member of
+  that name must rename it.
+
 ## [1.3.0] - 2026-12-21
 
 ### Compatibility

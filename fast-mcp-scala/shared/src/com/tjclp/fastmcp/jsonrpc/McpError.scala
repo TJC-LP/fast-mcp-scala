@@ -63,6 +63,42 @@ object McpError:
       Some(Json.Obj("uri" -> Json.Str(uri)))
     )
 
+  /** `-32023`: something the request refers to does not exist. `kind` names what ("event"). */
+  def notFound(message: String, kind: Option[String] = None): McpError =
+    McpError(ErrorCodes.NotFound, message, kind.map(k => Json.Obj("kind" -> Json.Str(k))))
+
+  /** `-32024`: the caller may not do this, or its access was revoked. An event source fails with it
+    * to refuse a subscription, or to end one on a later poll.
+    */
+  def forbidden(message: String): McpError = McpError(ErrorCodes.Forbidden, message)
+
+  /** `-32025`: a limit or quota of the server was reached; `limit` names it. */
+  def resourceExhausted(message: String, limit: String, max: Option[Long] = None): McpError =
+    McpError(
+      ErrorCodes.ResourceExhausted,
+      message,
+      Some(
+        Json.Obj(
+          zio.Chunk[(String, Json)]("limit" -> Json.Str(limit)) ++
+            max.map(m => "max" -> Json.Num(java.math.BigDecimal.valueOf(m)))
+        )
+      )
+    )
+
+  /** `-32026`: the request is well formed and asks for something that is not supported here;
+    * `feature` names it.
+    */
+  def unsupported(message: String, feature: String, value: Option[Json] = None): McpError =
+    McpError(
+      ErrorCodes.Unsupported,
+      message,
+      Some(
+        Json.Obj(
+          zio.Chunk[(String, Json)]("feature" -> Json.Str(feature)) ++ value.map("value" -> _)
+        )
+      )
+    )
+
   def headerMismatch(message: String): McpError =
     McpError(ErrorCodes.HeaderMismatch, message)
 

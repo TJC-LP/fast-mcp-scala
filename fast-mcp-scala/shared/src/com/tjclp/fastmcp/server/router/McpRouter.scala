@@ -90,7 +90,9 @@ final class McpRouter[R] private[fastmcp] (
     /** The input schema of a tool by name, read at each request, for a server whose tool list
       * changes after the router is built; `None` reads `toolInputSchemas`.
       */
-    toolInputSchemaOf: Option[String => Option[Json]]
+    toolInputSchemaOf: Option[String => Option[Json]],
+    /** The Events extension, when the server has event types: declared on 2026-07-28 only. */
+    events: Option[EventRegistry[R]]
 ):
 
   /** The public constructor: a router on the system clock. */
@@ -120,6 +122,7 @@ final class McpRouter[R] private[fastmcp] (
       ServerClock.system,
       Nil,
       ChangeNotificationSettings(),
+      None,
       None
     )
 
@@ -139,7 +142,12 @@ final class McpRouter[R] private[fastmcp] (
     * legacy initialize adapter continues to expose the former top-level field to old clients.
     */
   val modernCapabilities: ServerCapabilities =
-    McpRouter.toModernCapabilities(capabilities, tasksEnabled, changes.resourceSubscriptions)
+    McpRouter.toModernCapabilities(
+      capabilities,
+      tasksEnabled,
+      changes.resourceSubscriptions,
+      events.isDefined
+    )
 
   def hasModernMethod(method: String): Boolean =
     requestHandlers.contains(method) && !removedFromStateless.contains(method)
@@ -151,7 +159,8 @@ final class McpRouter[R] private[fastmcp] (
     HttpHeaderValidation.validateWith(
       request,
       header,
-      toolInputSchemaOf.getOrElse(toolInputSchemas.get)
+      toolInputSchemaOf.getOrElse(toolInputSchemas.get),
+      name => events.flatMap(_.inputSchemaOf(name))
     )
 
   def validateHttpMethod(
@@ -229,7 +238,7 @@ final class McpRouter[R] private[fastmcp] (
     Methods.ServerDiscover,
     Methods.SubscriptionsListen,
     Tasks.MethodTasksUpdate
-  )
+  ) ++ EventRegistry.Methods
 
   private val mrtrMethods: Set[String] = Set(
     Methods.ToolsCall,
@@ -433,9 +442,10 @@ object McpRouter:
   private[fastmcp] def toModernCapabilities(
       capabilities: ServerCapabilities,
       tasksEnabled: Boolean,
-      resourceSubscriptions: Boolean
+      resourceSubscriptions: Boolean,
+      events: Boolean = false
   ): ServerCapabilities =
-    capabilities.copy(
+    val declared = capabilities.copy(
       tasks = None,
       resources =
         capabilities.resources.map(_.copy(subscribe = Option.when(resourceSubscriptions)(true))),
@@ -444,6 +454,13 @@ object McpRouter:
           ExtensionSupport.declare(capabilities, Tasks.ExtensionId, Json.Obj()).extensions
         else capabilities.extensions
     )
+    if events then
+      ExtensionSupport.declare(
+        declared,
+        EventRegistry.declaration._1,
+        EventRegistry.declaration._2
+      )
+    else declared
 
   /** The `io.modelcontextprotocol/skills` extension settings object: `{}` declares the extension
     * with no optional features; `{"directoryRead": true}` additionally commits the server to

@@ -102,8 +102,11 @@ object RouterBuilder:
       extensions: List[McpExtension[R]] = Nil,
       // The server's change notifications (`McpServer` owns the hub). Without one nothing is
       // delivered, so nothing is advertised either, whatever the settings say.
-      changeHub: Option[ChangeHub] = None
+      changeHub: Option[ChangeHub] = None,
+      eventRegistry: Option[EventRegistry[R]] = None
   ): McpRouter[R] =
+    // Events extension: declared and routed when the server has an event type.
+    val events = eventRegistry.filter(_.nonEmpty)
     val tasksOn = settings.tasks.enabled && taskManager.isDefined
     val changes =
       if changeHub.isDefined then settings.changeNotifications
@@ -182,7 +185,12 @@ object RouterBuilder:
         extensionDeclarations
       )
     val modernCapabilities =
-      McpRouter.toModernCapabilities(capabilities, tasksOn, changes.resourceSubscriptions)
+      McpRouter.toModernCapabilities(
+        capabilities,
+        tasksOn,
+        changes.resourceSubscriptions,
+        events.isDefined
+      )
 
     val builtins = new Builtins[R](
       serverInfo = serverInfo,
@@ -214,12 +222,13 @@ object RouterBuilder:
     // Map each registered method to its built-in handler.
     // Extension methods first: a built-in of the same name, which registration refuses, would win.
     val requestHandlers: Map[String, RequestHandler[R]] =
-      ExtensionSupport.requestHandlers(extensions, changeHub) ++ Map(
-        Methods.ServerDiscover -> builtins.discover,
-        Methods.SubscriptionsListen -> builtins.subscriptionsListen,
-        Methods.Ping -> builtins.ping,
-        Methods.Initialize -> builtins.initialize
-      ) ++
+      ExtensionSupport.requestHandlers(extensions, changeHub) ++
+        events.fold(Map.empty)(EventRegistry.requestHandlers(_, changeHub)) ++ Map(
+          Methods.ServerDiscover -> builtins.discover,
+          Methods.SubscriptionsListen -> builtins.subscriptionsListen,
+          Methods.Ping -> builtins.ping,
+          Methods.Initialize -> builtins.initialize
+        ) ++
         (if hasTools then
            Map(Methods.ToolsList -> builtins.toolsList, Methods.ToolsCall -> builtins.toolsCall)
          else Map.empty) ++
@@ -295,5 +304,6 @@ object RouterBuilder:
       // asked at each call instead, so a tool registered later has its header rules checked.
       toolInputSchemaOf = Option.when(changes.tools)((name: String) =>
         toolManager.getToolDefinition(name).map(_.inputSchema.toAst)
-      )
+      ),
+      events = events
     )

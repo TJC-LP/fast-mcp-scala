@@ -3,20 +3,21 @@ package com.tjclp.fastmcp.server.router
 import zio.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.{McpApps, Tasks}
+import com.tjclp.fastmcp.core.{McpApps, McpEvents, Tasks}
 import com.tjclp.fastmcp.core.wire.{ClientCapabilities, ServerCapabilities, Skills}
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
 import com.tjclp.fastmcp.server.{McpContext, McpExtension}
 
-/** What every extension shares, the built-in ones (Tasks, Skills, Apps) and the registered ones
-  * ([[com.tjclp.fastmcp.server.McpExtension]]): the declaration under `capabilities.extensions`,
-  * the "did the client declare it" check, the `-32021` refusal, and the checks a registration must
-  * pass.
+/** What every extension shares, the built-in ones (Tasks, Skills, Apps, Events) and the registered
+  * ones ([[com.tjclp.fastmcp.server.McpExtension]]): the declaration under
+  * `capabilities.extensions`, the "did the client declare it" check, the `-32021` refusal, and the
+  * checks a registration must pass.
   */
 private[fastmcp] object ExtensionSupport:
 
   /** Identifiers the library declares itself; a registered extension cannot take them. */
-  val BuiltinIds: Set[String] = Set(Tasks.ExtensionId, Skills.ExtensionId, McpApps.ExtensionId)
+  val BuiltinIds: Set[String] =
+    Set(Tasks.ExtensionId, Skills.ExtensionId, McpApps.ExtensionId, McpEvents.ExtensionId)
 
   /** Every request method the library can serve, whether or not this server registers it: a
     * built-in is wired only when its content exists (`tools/list` appears with the first tool), and
@@ -46,7 +47,7 @@ private[fastmcp] object ExtensionSupport:
     Tasks.MethodTasksList,
     Tasks.MethodTasksCancel,
     Tasks.MethodTasksResult
-  )
+  ) ++ EventRegistry.Methods
 
   // ---- identifiers and method names (character scans: no regex on Scala Native / Scala.js) ----
 
@@ -212,20 +213,26 @@ private[fastmcp] object ExtensionSupport:
               !enabled(Some(context.clientCapabilities), extension.id, extension.revision)
             )
           )
-        legacyInfo <- session.clientInfo
-        legacyCapabilities <- session.clientCapabilities
-        headers <- RequestHeaders.current
-        legacyMeta =
-          if modern.isDefined then None
-          else JsonFields.get(params, "_meta").collect { case Json.Obj(fields) => fields.toMap }
-        context = McpContext.forRequest(
-          session,
-          modern.flatMap(_.clientInfo).orElse(legacyInfo),
-          modern.map(_.clientCapabilities).orElse(legacyCapabilities),
-          modern.map(_.meta).orElse(legacyMeta),
-          modern.flatMap(_.requestState),
-          headers,
-          changeHub
-        )
+        context <- contextFor(session, params, changeHub)
         result <- handler(params, context).mapError(McpError.fromThrowable)
       yield result
+
+  /** The [[McpContext]] an extension's handler gets for the current request, on either path. */
+  def contextFor(session: Session, params: Json, changeHub: Option[ChangeHub]): UIO[McpContext] =
+    for
+      modern <- session.currentRequestContext
+      legacyInfo <- session.clientInfo
+      legacyCapabilities <- session.clientCapabilities
+      headers <- RequestHeaders.current
+      legacyMeta =
+        if modern.isDefined then None
+        else JsonFields.get(params, "_meta").collect { case Json.Obj(fields) => fields.toMap }
+    yield McpContext.forRequest(
+      session,
+      modern.flatMap(_.clientInfo).orElse(legacyInfo),
+      modern.map(_.clientCapabilities).orElse(legacyCapabilities),
+      modern.map(_.meta).orElse(legacyMeta),
+      modern.flatMap(_.requestState),
+      headers,
+      changeHub
+    )

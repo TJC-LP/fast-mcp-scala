@@ -278,6 +278,24 @@ the extension when it has a UI resource. Enforcing visibility, the sandbox and t
 host's. Full guide: [docs/apps.md](docs/apps.md); pinned spec revision and the requirement-to-test
 matrix: [docs/apps-conformance.md](docs/apps-conformance.md).
 
+## Events (`io.modelcontextprotocol/events`)
+
+Let a client subscribe to what happens on your side (SEP-3415, Beta). This release serves polling:
+
+```scala 3 raw
+val incidentCreated =
+  McpEvent[IncidentFilter, Incident]("incident.created", "Fires when an incident is created")
+    .poll((_, _) => log.position) { (request, _) =>      // a new subscriber starts from now
+      log.after(request.cursor, request.arguments, request.maxEvents)   // Task[EventBatch[Incident]]
+    }
+
+server.event(incidentCreated) *> server.runHttp()
+```
+
+The client keeps the cursor and the server keeps nothing. Push and webhook delivery are not
+implemented yet. Full guide: [docs/events.md](docs/events.md); pinned spec revision and the
+requirement-to-test matrix: [docs/events-conformance.md](docs/events-conformance.md).
+
 ## Skills (`io.modelcontextprotocol/skills`)
 
 Publish [Agent Skills](https://agentskills.io/specification) alongside tools, resources and prompts.
@@ -444,6 +462,8 @@ The official MCP conformance suite runs in CI against the JVM, Bun and Scala Nat
 - [docs/skills-conformance.md](docs/skills-conformance.md) — pinned spec revisions, requirement-to-test matrix, upstream conformance run
 - [docs/apps.md](docs/apps.md) — MCP Apps (`io.modelcontextprotocol/ui`, SEP-1865): UI resources, `withUi`, visibility, the text fallback, the declaration
 - [docs/apps-conformance.md](docs/apps-conformance.md) — pinned spec revision and requirement-to-test matrix for MCP Apps
+- [docs/events.md](docs/events.md) — the Events extension (`io.modelcontextprotocol/events`, SEP-3415): event types, cursors, polling
+- [docs/events-conformance.md](docs/events-conformance.md) — pinned spec revision and requirement-to-test matrix for Events
 - [docs/extensions.md](docs/extensions.md) — registering your own MCP extension (`McpExtension`): declaration, methods, the client-capability gate, revisions
 - [docs/custom-types.md](docs/custom-types.md) — `McpInputCodec`, `McpSchema`, `@Param(schema = ...)`, `McpTool.withSchema`
 - [docs/platforms.md](docs/platforms.md) — parity matrix, running on Bun and Scala Native
