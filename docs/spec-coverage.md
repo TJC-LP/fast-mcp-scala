@@ -55,7 +55,7 @@ specification's rule for a missing header).
 | Deprecated Roots, Sampling, Logging legacy surfaces | ✅ (compatibility only) |
 | Cancellation (`notifications/cancelled`) | ✅ |
 | Tasks extension | ✅ (opt-in). Tasks wait for input in `input_required` and resume on `tasks/update`; `tasks/get`/`update`/`cancel` require the `io.modelcontextprotocol/tasks` client capability (`-32021`) and a matching `Mcp-Name: <taskId>` over HTTP; a legacy `params.task` on a 2026-07-28 request is ignored; `tasks/cancel` and `tasks/update` are acknowledgements; `tasks/cancel` waits at most `TaskSettings.cancelGraceMs` for a body that does not stop. A typed contract can gather input over MRTR on the creating request and then return a task (SEP-2663 "Composition with Multi Round-Trip Requests": `McpTool.withDeferredTask` + `McpContext.continueAsTask`). The 2025-11-25 `tasks` capability declares `list`, `cancel` and `requests.tools.call`. Open: `notifications/tasks` on `subscriptions/listen` is not emitted. Reference: [tasks.md](./tasks.md). |
-| Skills extension (`io.modelcontextprotocol/skills`, SEP-2640: `skills/list`, `skills/get`, `resources/directory/read`, skill files as resources) | ✅ (declared when a skill/provider is registered or `SkillSettings.enabled`); stable page `ext-skills@d866efdb`; both protocol eras; pinned sources and requirement-to-test matrix in [skills-conformance.md](./skills-conformance.md) |
+| Skills extension (`io.modelcontextprotocol/skills`, SEP-2640: `skills/list`, `skills/get`, `resources/directory/read`, skill files as resources) | ✅ (declared when a skill/provider is registered or `SkillSettings.enabled`); `specification/beta/skills.mdx` at `ext-skills@1556add7` (blob `9c71c420`); both protocol eras; pinned sources and requirement-to-test matrix in [skills-conformance.md](./skills-conformance.md) |
 | DNS-rebinding / browser-origin protection (`allowedHosts`, `allowedOrigins`) | ✅ (on by default for a loopback bind; a non-loopback bind needs `allowedHosts` and warns at startup without it; opt-out `dnsRebindingProtection = false`) |
 | Input limits (`limits: LimitSettings`) + HTTP body / session caps (`maxRequestBodyBytes`, `maxSessions`) | ✅ (on by default) |
 | Legacy session idle eviction + SSE keepalives | ✅ |
@@ -70,7 +70,8 @@ guide's [Deliberate boundaries](./2026-07-28-upgrade.md#deliberate-boundaries).
 
 - **Official MCP conformance suite.** [`scripts/conformance.sh`](../scripts/conformance.sh) boots
   the cross-platform `ConformanceServer` over streamable HTTP and drives it with
-  `@modelcontextprotocol/conformance`. The `active` mode runs the harness's active suite — 31
+  `@modelcontextprotocol/conformance`. The `active` mode runs the harness's active suite at
+  `--spec-version 2025-11-25` (without it, harness 0.2.0 targets 2026-07-28 only) — 31
   scenarios, 73 checks, every one at the 2025-11-25 wire — against the per-platform
   expected-failure baseline; the `2026` mode runs `--requirements 2026-07-28`, exactly the
   scenarios that revision requires (37 scored, 118 checks; the harness reports but never scores
@@ -88,7 +89,7 @@ guide's [Deliberate boundaries](./2026-07-28-upgrade.md#deliberate-boundaries).
   baseline, the 2026-07-28 run as a scenario-by-scenario parity diff against the JVM, and the
   skills mode.
 - **Harness pin.** The suite version is pinned in [`conformance/package.json`](../conformance/package.json)
-  (currently `0.2.0-alpha.12`) and frozen
+  (currently `0.2.0`) and frozen
   by the integrity-hashed [`conformance/bun.lock`](../conformance/bun.lock); the script installs it
   with `bun install --frozen-lockfile` (Bun ≥ 1.4) and runs the installed binary, never `bunx`.
   Bumps are deliberate and recorded in the upgrade guide's gate ledger.

@@ -132,7 +132,7 @@ lists both `io.modelcontextprotocol/tasks` and `io.modelcontextprotocol/skills`.
 
 | Base revision | Declared | `skills/list` / `skills/get` | Cache attributes | `resources/read` miss |
 |---|---|---|---|---|
-| 2026-07-28 (stateless requests, `server/discover`) | `capabilities.extensions` in `server/discover` | yes | `resultType: "complete"`, `ttlMs`, `cacheScope` on both (REQUIRED by the stable spec) | `-32602` |
+| 2026-07-28 (stateless requests, `server/discover`) | `capabilities.extensions` in `server/discover` | yes | `resultType: "complete"`, `ttlMs`, `cacheScope` on both, and since 1.3.0 on `resources/directory/read` (REQUIRED by the spec) | `-32602` |
 | 2025-11-25 and earlier (initialize/session adapter) | `capabilities.extensions` in the `initialize` result | yes | none (they do not exist in those schemas; the router strips them as for every list) | `-32002` (the reserved legacy code) |
 
 `skills/get` unknown → `-32602`, `resources/directory/read` unknown/not-a-directory → `-32602`, in
