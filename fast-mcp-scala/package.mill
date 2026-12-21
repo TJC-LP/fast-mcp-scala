@@ -344,8 +344,12 @@ object `package` extends Module {
     // (CrossPlatformTests) — running them inside the linked native test binary is what proves the
     // socket layer on SN's threads.
     object test extends ScalaNativeTests with TestModule.ScalaTest with CrossPlatformTests {
+      // test-interface is pinned to the toolchain version: scalatest brings 0.5.1, and its runner
+      // protocol no longer matches the JVM-side test-runner (resolved at scalaNativeVersion) from
+      // 0.5.14 on, which fails every run with an EOFException before the first test.
       override def mvnDeps = Seq(
-        mvn"org.scalatest::scalatest::${Versions.scalaTest}"
+        mvn"org.scalatest::scalatest::${Versions.scalaTest}",
+        mvn"org.scala-native::test-interface::${Versions.scalaNative}"
       )
     }
   }

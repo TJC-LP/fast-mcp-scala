@@ -170,7 +170,7 @@ Pinned in `build.mill`:
   (JVM HTTP transport; netty 4.2.17.Final arrives only through it — the JVM module imports
   `io.netty:netty-bom` at `Versions.netty` but declares no `io.netty` dependency)
 - **Native Scala 3 macros** for JSON Schema derivation, emitted as `zio-json` ASTs
-- **mill-bun-plugin** 0.3.1 (Scala.js + Bun integration)
+- **mill-bun-plugin** 0.4.0 (Scala.js + Bun integration)
 - **WartRemover** 3.6.1 (linting)
 - Test-time only: **`@modelcontextprotocol/sdk` 1.29.0** (conformance client), **ScalaTest** 3.2.19
 

@@ -27,14 +27,16 @@ import com.tjclp.fastmcp.server.transport.http.SocketHttpServer
   * EXPERIMENTAL, and marked `@experimental` so that using it is a deliberate choice: a program that
   * serves HTTP on Scala Native — `McpServerApp[Http]`, or `runHttp()` — compiles only with the
   * `-experimental` compiler flag (or from a definition that is itself `@experimental`). Stdio
-  * programs never reference this object and are unaffected. The reason is a Scala Native runtime
-  * defect, not this code: in 0.5.12 the large-object allocator can hand a racing thread a null
-  * pointer, so concurrent requests or replies of 8 KiB and up can abort the process
-  * (scala-native#4916, fixed on its main branch by #4935 but not yet released). See
+  * programs never reference this object and are unaffected. The two Scala Native 0.5.12 runtime
+  * defects that introduced the marker (an allocator race that aborted the process under concurrent
+  * payloads of 8 KiB and up, scala-native#4916, and unreclaimed weak references) are fixed in
+  * 0.5.13, and this library builds against 0.5.14. The marker stays because the server is not yet
+  * production-ready: plaintext only, no orderly shutdown on SIGTERM (ZIO's signal handlers are
+  * no-ops on Scala Native), and no long-running or fault-injection testing on this platform. See
   * docs/transports.md, "The socket backend".
   */
 @experimental(
-  "HTTP on Scala Native is experimental: Scala Native 0.5.12 can abort the process under concurrent payloads of 8 KiB and up (see docs/transports.md, \"The socket backend\"). Compile with -experimental to use it."
+  "HTTP on Scala Native is experimental: it is plaintext only, SIGTERM ends the process without draining requests, and it has not had long-running or fault-injection testing (see docs/transports.md, \"The socket backend\"). Compile with -experimental to use it."
 )
 object NativeHttpBackend extends SocketHttpBackend(NativeTransportBackend, trackFiberRoots = false):
 
