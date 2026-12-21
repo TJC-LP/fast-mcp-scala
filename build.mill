@@ -172,7 +172,7 @@ trait FastMCPPublishingBase extends PublishModule {
     * running daemon never serves the version of an earlier invocation.
     */
   override def publishVersion: T[String] = Task.Input {
-    Task.env.getOrElse("PUBLISH_VERSION", "1.2.1-SNAPSHOT")
+    Task.env.getOrElse("PUBLISH_VERSION", "1.3.0")
   }
 
   override def pomSettings: T[PomSettings] = PomSettings(
