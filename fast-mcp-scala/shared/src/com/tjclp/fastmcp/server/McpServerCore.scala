@@ -316,8 +316,9 @@ trait McpServerCore[R]:
     * extension is not defined for earlier revisions. Register before the server runs.
     *
     * Fails with an `IllegalArgumentException`, and registers nothing, when the name is taken, the
-    * name or the description is empty, no delivery mode is attached, or the `inputSchema` is not an
-    * object schema or has an invalid `x-mcp-header` annotation.
+    * name or the description is empty, no delivery mode is attached, the `inputSchema` is not an
+    * object schema or has an invalid `x-mcp-header` annotation, or the `payloadSchema` is not an
+    * object schema.
     *
     * Added after 1.3.0. The default, for implementations that do not override it, fails with an
     * `UnsupportedOperationException`. [[McpServer]] implements it.

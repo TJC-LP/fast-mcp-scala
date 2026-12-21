@@ -32,6 +32,13 @@ object EvRenamed:
   given JsonEncoder[EvRenamed] =
     JsonEncoder[Json].contramap(v => Json.Obj("identifier" -> Json.Str(v.id)))
 
+/** A scalar with a hand-written schema, which the compile-time check trusts. */
+final class EvCode(val value: String)
+
+object EvCode:
+  given McpSchema[EvCode] = McpSchema.instance("""{"type":"string"}""")
+  given JsonEncoder[EvCode] = JsonEncoder.string.contramap(_.value)
+
 object EventsApp extends McpServerApp[Stdio, EventsApp.type]:
   override def events: List[McpEvent[?, ?, Any]] = List(EventsSpec.incidents)
 
@@ -382,6 +389,12 @@ class EventsSpec extends AsyncFunSuite:
       assert(first == List("""{"id":"a"}"""))
       assert(second == List("""{"identifier":"a"}"""))
       assert(third == List("{}")))
+  }
+
+  test("a payload with a hand-written schema that is not an object is refused at registration") {
+    val code = McpEvent[Unit, EvCode]("code", "An event")
+      .poll((_, _) => ZIO.succeed("0"))((_, _) => ZIO.succeed(EventBatch(Nil, "0")))
+    run(failure(routerOf(code)).map(error => assert(error.getMessage.contains("JSON object"))))
   }
 
   test("the general-purpose errors carry their typed data") {

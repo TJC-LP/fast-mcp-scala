@@ -61,3 +61,16 @@ class EventsRootImportTest extends AnyFunSuite:
       without.map(_.message)
     )
   }
+
+  test("a payload that is not a JSON object does not compile") {
+    val tuple = typeCheckErrors("""
+      import com.tjclp.fastmcp.{*, given}
+      McpEvent[Unit, (String, Int)]("e", "An event")
+    """)
+    val list = typeCheckErrors("""
+      import com.tjclp.fastmcp.{*, given}
+      McpEvent[Unit, List[Int]]("e", "An event")
+    """)
+    assert(tuple.exists(_.message.contains("A tuple cannot be the payload")), tuple.map(_.message))
+    assert(list.exists(_.message.contains("always a JSON object")), list.map(_.message))
+  }

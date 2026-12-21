@@ -191,6 +191,9 @@ private[fastmcp] object EventRegistry:
       Some(s"event '${event.name}' has no delivery mode: attach a source with `poll`")
     else if !JsonFields.get(schema, "type").contains(Json.Str("object")) then
       Some(s"event '${event.name}': the root of inputSchema must have the type \"object\"")
+    // The macro refuses these at compile time; a hand-written `McpSchema` is trusted there.
+    else if JsonFields.get(event.payloadSchema, "type").exists(_ != Json.Str("object")) then
+      Some(s"event '${event.name}': the payload must be a JSON object, as a case class is")
     else
       HttpHeaderValidation
         .annotationProblem(schema)

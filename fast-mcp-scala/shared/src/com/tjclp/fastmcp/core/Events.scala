@@ -136,6 +136,13 @@ object EventPayloadEncoder extends EventPayloadEncoderLowPriority:
 
   given unit: EventPayloadEncoder[Unit] = instance(_ => Right(Json.Obj()))
 
+  /** zio-json writes a tuple as an array, and an event's payload is an object. */
+  inline given tuple[A <: Tuple]: EventPayloadEncoder[A] =
+    scala.compiletime.error(
+      "A tuple cannot be the payload of an event: it is written as a JSON array, and a payload is a " +
+        "JSON object. Use a case class."
+    )
+
 /** Typed contract for an event type (Events extension, `io.modelcontextprotocol/events`).
   *
   * {{{
