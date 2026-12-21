@@ -41,6 +41,23 @@ private[fastmcp] object TaskHandoff:
   /** Run a task body. */
   def inTask[R, E, A](zio: ZIO[R, E, A]): ZIO[R, E, A] = ref.locally(Phase.InTask)(zio)
 
+  /** Set on the body of a 2026-07-28 bearer task only. [[Phase.InTask]] cannot serve: a legacy
+    * (2025-11-25) task body runs in that phase too, and its notifications are part of that
+    * revision.
+    */
+  private val bearerBody: FiberRef[Boolean] =
+    Unsafe.unsafe(implicit u => FiberRef.unsafe.make(false))
+
+  /** Run the body of a 2026-07-28 bearer task: [[inTask]], and [[isBearerTaskBody]] holds. */
+  def inBearerTask[R, E, A](zio: ZIO[R, E, A]): ZIO[R, E, A] =
+    bearerBody.locally(true)(inTask(zio))
+
+  /** Whether the current fiber is the body of a 2026-07-28 bearer task. The Tasks extension does
+    * not support `notifications/progress` or `notifications/message` on tasks, so `McpContext`
+    * drops them there, on every transport.
+    */
+  val isBearerTaskBody: UIO[Boolean] = bearerBody.get
+
   /** What `McpContext.continueAsTask` does on the current fiber. */
   val continue: IO[McpError, Boolean] =
     ref.get.flatMap {

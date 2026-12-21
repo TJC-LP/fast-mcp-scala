@@ -7,19 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Compatibility
+
+- Binary compatible with 1.0.0 to 1.2.0. `Skill` and `ReadResourceDirectoryResult` keep their
+  3-field constructor, `apply` and `copy` as hidden forwarders.
+- **Scala.js 1.22.0 → 1.23.0** (TJC-6972). Scala.js 1.23 is not forward binary compatible with
+  1.22, and the published `fast-mcp-scala_sjs1_3` POM depends on `scalajs-library` at this
+  version, so **Scala.js consumers of this release must link with Scala.js 1.23.0 or newer**
+  (`def scalaJSVersion = "1.23.0"` in Mill, `//> using jsVersion 1.23.0` in scala-cli,
+  `sbt-scalajs` 1.23.0 in sbt). A 1.23 linker still links 1.0.0–1.2.0, so the docs' snippets move
+  to 1.23.0. The JVM artifact is unaffected.
+- **Scala Native 0.5.12 → 0.5.14** (TJC-6972). The published `fast-mcp-scala_native0.5_3` POM
+  depends on `nativelib`, `javalib`, `auxlib` and `scala3lib` at this version, so **Scala Native
+  consumers of this release should link with Scala Native 0.5.14 or newer**
+  (`def scalaNativeVersion = "0.5.14"` in Mill, `//> using nativeVersion 0.5.14` in scala-cli).
+  0.5.14 needs LLVM/Clang 15 or newer (17+ recommended).
+
 ### Fixed
 
+- **Tasks: a 2026-07-28 task body no longer emits log or progress notifications.** The extension
+  says `notifications/progress` and `notifications/message` "are not supported on tasks in
+  general". Over stdio, 1.0.0 to 1.2.0 delivered what a bearer task's body sent with
+  `McpContext.sendProgress` / `sendLogMessage` after the task handle was returned; over HTTP they
+  were already discarded. Both calls are now no-ops inside such a body on every transport.
+  **Behaviour change for stdio clients** that read those messages: poll `tasks/get` instead.
+  2025-11-25 tasks and ordinary requests are unchanged.
 - **Skills: `resources/directory/read` carries `ttlMs` and `cacheScope`.** The extension's page
   (ext-skills `specification/beta/skills.mdx`, since its 2026-10-15 revision) makes
   `ReadResourceDirectoryResult` a `CacheableResult`, so both fields are required on a 2026-07-28
   request. They take `SkillSettings.ttlMs` / `cacheScope`, as on `skills/list` and `skills/get`;
   a legacy session gets neither, like every other list. 1.1.0 to 1.2.0 sent neither field.
+- **Scala Native HTTP no longer crashes under concurrent large payloads or leaks memory under
+  sustained load** (TJC-6972), both runtime defects fixed in Scala Native 0.5.13: the
+  large-object allocator race (scala-native#4916, fixed by #4935) and the unreclaimed
+  weak references. Measured on the release-fast `BenchServerNative`, same code, macOS arm64:
+  16 KiB requests and replies on 16 connections for 20 s crashed 0.5.12 in 10 of 10 runs (in
+  `scalanative_GC_alloc_array`) and 0.5.14 in 0 of 10, with no request errors; under
+  `GC_MAXIMUM_HEAP_SIZE=128m`, 0.5.12 ran out of heap after about 80 s while 0.5.14 served
+  8.5 million 2026-07-28 requests over four minutes at a flat 139 MB resident.
+  `NativeHttpBackend` stays `@experimental`; its message and the docs now give the reasons that
+  remain (plaintext only, no orderly SIGTERM shutdown, no long-running or fault-injection testing on
+  Scala Native) instead of the fixed defects.
+- **Scala Native tests pin `test-interface` to the toolchain version.** scalatest brings
+  `test-interface` 0.5.1, whose runner protocol no longer matches the 0.5.14 test runner (every
+  run failed with an `EOFException` before its first test). Build only.
 
 ### Added
 
 - **`Skill._meta`** (optional, same revision of the page): a `SkillProvider` can attach metadata
   to an entry; keys of the extension use the `io.modelcontextprotocol.skills/` prefix. Absent on
   the wire when unset.
+
 - **A registry for MCP extensions: `McpExtension`** (SEP-2133). Until now the two extensions the
   library supports, Tasks and Skills, were wired in, and a server could not add one. An
   `McpExtension` holds an identifier (`vendor-prefix/name`, validated), the settings object
@@ -68,11 +106,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Conformance harness `0.2.0` (was `0.2.0-alpha.12`). Its active suite now targets 2026-07-28
   unless told otherwise, so the `active` mode of `scripts/conformance.sh` passes
   `--spec-version 2025-11-25` and still runs the same 31 scenarios / 73 checks at the legacy wire.
+- **mill-bun-plugin 0.3.1 → 0.4.0** (TJC-6972): the plugin-managed Bun that runs `js.test` and
+  `scripts/conformance.sh` moves from 1.4.1 to 1.5.0. The plugin's TypeScript 7 changes do not
+  apply (this build has no TypeScript modules); `js/bun.lock` and `conformance/bun.lock` are
+  unchanged and still pass frozen installs. Build tooling only: nothing in the published
+  artifacts changes apart from the Scala.js version above.
 
-### Compatibility
-
-- Binary compatible with 1.0.0 to 1.2.0. `Skill` and `ReadResourceDirectoryResult` keep their
-  3-field constructor, `apply` and `copy` as hidden forwarders.
 - Binary compatible with 1.0.0 - 1.2.0. `McpServerCore.extension` is a new member with a default
   implementation, so an implementation compiled against an earlier release still links; the
   default fails with an `UnsupportedOperationException` naming the implementation, and `McpServer`
