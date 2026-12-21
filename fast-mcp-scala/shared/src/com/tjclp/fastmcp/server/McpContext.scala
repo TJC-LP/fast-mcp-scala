@@ -108,7 +108,8 @@ open class McpContext private[fastmcp] (
 
   /** Emit a `notifications/message` log to the client, honoring the request's modern `_meta` log
     * level or the legacy `logging/setLevel` threshold. Modern requests without an explicit level
-    * never receive log notifications.
+    * never receive log notifications. Inside a 2026-07-28 task body this is a no-op on every
+    * transport: the Tasks extension does not support log notifications on tasks.
     */
   def sendLogMessage(
       level: LoggingLevel,
@@ -118,7 +119,7 @@ open class McpContext private[fastmcp] (
     session match
       case None => ZIO.unit
       case Some(s) =>
-        s.currentRequestContext.flatMap {
+        ZIO.unlessZIODiscard(TaskHandoff.isBearerTaskBody)(s.currentRequestContext.flatMap {
           case Some(context) =>
             context.logLevel match
               case None => ZIO.unit
@@ -129,7 +130,7 @@ open class McpContext private[fastmcp] (
               case Some(min) if level.severity < min.severity => ZIO.unit
               case _ => emitLog(s, level, data, logger)
             }
-        }
+        })
 
   private def emitLog(
       session: Session,
@@ -142,7 +143,9 @@ open class McpContext private[fastmcp] (
       JsonRpcMessage.Notification(NotificationMethods.Message, params.toJsonAST.toOption)
     )
 
-  /** Emit a `notifications/progress` update for the given progress token. No-op without a session.
+  /** Emit a `notifications/progress` update for the given progress token. No-op without a session,
+    * and inside a 2026-07-28 task body on every transport: the Tasks extension does not support
+    * progress notifications on tasks.
     */
   def sendProgress(
       progressToken: ProgressToken,
@@ -154,7 +157,11 @@ open class McpContext private[fastmcp] (
       case None => ZIO.unit
       case Some(s) =>
         val params = ProgressNotificationParams(progressToken, progress, total, message)
-        s.send(JsonRpcMessage.Notification(NotificationMethods.Progress, params.toJsonAST.toOption))
+        ZIO.unlessZIODiscard(TaskHandoff.isBearerTaskBody)(
+          s.send(
+            JsonRpcMessage.Notification(NotificationMethods.Progress, params.toJsonAST.toOption)
+          )
+        )
 
   // --- additional client input: modern MRTR, with legacy server-request fallback ---
 

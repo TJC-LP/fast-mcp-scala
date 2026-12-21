@@ -334,13 +334,18 @@ still fill a pool, so pair the peer-address key with edge rate limiting.
   for the `taskIds` a client names. That is optional and this server does not: a client that
   declares the extension is acknowledged without any task id and keeps polling, and one that
   does not declare it gets `-32021`, as the extension requires.
-- A task outlives the request that created it, so what it emits afterwards — that status
-  notification, and any log, progress or server-to-client request message of its body — travels
-  on the session's out-of-request channel, which is bounded by `limits.maxOutboundMessages`
-  (default 256). Over stdio it is always delivered (a full buffer makes the task wait for the
-  stdout writer). On a legacy JVM HTTP session it is delivered on the standalone GET stream; a
-  client that does not read that stream keeps only the newest 256 messages. On a Bun HTTP session
-  and on any 2026-07-28 HTTP request there is no such stream and the message is discarded — poll
+- The body of a 2026-07-28 task emits no `notifications/progress` and no `notifications/message`,
+  on any transport: `McpContext.sendProgress` and `sendLogMessage` are no-ops there. The extension
+  says both "are not supported on tasks in general"; a client follows a task with `tasks/get`.
+  (1.0.0 to 1.2.0 delivered them over stdio.) The same tool called as an ordinary request emits
+  them as before.
+- A legacy (2025-11-25) task outlives the request that created it, so what it emits afterwards —
+  that status notification, and any log, progress or server-to-client request message of its
+  body — travels on the session's out-of-request channel, which is bounded by
+  `limits.maxOutboundMessages` (default 256). Over stdio it is always delivered (a full buffer
+  makes the task wait for the stdout writer). On a legacy JVM HTTP session it is delivered on the
+  standalone GET stream; a client that does not read that stream keeps only the newest 256
+  messages. On a Bun HTTP session there is no such stream and the message is discarded — poll
   `tasks/get`. See [transports](./transports.md#messages-outside-a-request).
 
 ## Cancelling a task

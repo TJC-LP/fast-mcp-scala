@@ -109,7 +109,7 @@ class TaskMemoryBoundsTest extends AnyFunSuite with Matchers:
       // `true`: build the manager the way `McpServer` does (`TaskManager.make`).
       viaMake: Boolean = false
   ): (McpRouter[Any], TaskManager[Any]) =
-    val server = McpServer.typed[Any]("MemServer", "0.1.0", McpServerSettings(tasks = settings))
+    val server = McpServer.typed[Any]("MemServer", "0.1.0", McpServerSettings(tasks = settings, loggingEnabled = true))
     runUnsafe(
       server.tool(
         McpTool[NoArgs, String](name = "quick")(_ => ZIO.succeed("done"))
@@ -128,7 +128,10 @@ class TaskMemoryBoundsTest extends AnyFunSuite with Matchers:
             .contextual { (_, ctx) =>
               ZIO
                 .foreachDiscard(1 to chatter)(i =>
-                  ctx.fold(ZIO.unit)(_.sendProgress(ProgressToken.StringToken("t"), i.toDouble))
+                  ctx.fold(ZIO.unit)(c =>
+                    c.sendProgress(ProgressToken.StringToken("t"), i.toDouble) *>
+                      c.sendLogMessage(LoggingLevel.Error, Json.Str("chatter"))
+                  )
                 )
                 .as("chatty")
             }
@@ -519,6 +522,54 @@ class TaskMemoryBoundsTest extends AnyFunSuite with Matchers:
       val task = runUnsafe(tm.get(created.task.taskId, None)).getOrElse(fail("entry missing"))
       task.status.toString shouldBe "Failed"
       task.statusMessage.getOrElse("").length should be <= 1100
+    finally runUnsafe(tm.shutdown)
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // (f) The Tasks extension does not support progress or log notifications on tasks: a 2026-07-28
+  //     task body emits none, even on a session whose channel is read (stdio).
+  // ---------------------------------------------------------------------------------------------
+
+  test("a modern task body emits no progress or log notification on a drained session") {
+    val gate = runUnsafe(Promise.make[Nothing, Unit])
+    val (router, tm) = build(TaskSettings(enabled = true), gate, chatter = 3)
+    try
+      val session = runUnsafe(Session.makeDrained("stdio", outboundCapacity = 64))
+      val logging = "io.modelcontextprotocol/logLevel" -> Json.Str("debug")
+      val taskId = taskIdOf(call(router, session, 1, modernParams("chatty", logging)))
+      val _ = awaitStats(tm)(s => s.total == 1 && s.running == 0)
+      runUnsafe(tm.get(taskId, None)).map(_.status.toString) shouldBe Some("Completed")
+      runUnsafe(session.outbound.size) shouldBe 0
+      // Control: the same tool as an ordinary request (no tasks extension declared) does emit on
+      // this session, so the silence above is the task rule and not the session.
+      val plain = Json.Obj(
+        "name" -> Json.Str("chatty"),
+        "arguments" -> Json.Obj(),
+        "_meta" -> Json.Obj(
+          "io.modelcontextprotocol/protocolVersion" -> Json.Str("2026-07-28"),
+          "io.modelcontextprotocol/clientCapabilities" -> Json.Obj(),
+          logging
+        )
+      )
+      call(router, session, 2, plain) should include("chatty")
+      val emitted = runUnsafe(session.outbound.takeAll).map(_.toJson)
+      withClue(emitted.mkString("\n")) {
+        emitted.count(_.contains("notifications/progress")) shouldBe 3
+        emitted.count(_.contains("notifications/message")) shouldBe 3
+      }
+    finally runUnsafe(tm.shutdown)
+  }
+
+  test("a legacy task body still emits its progress on the session's channel") {
+    val gate = runUnsafe(Promise.make[Nothing, Unit])
+    val (router, tm) = build(TaskSettings(enabled = true), gate, chatter = 3)
+    try
+      val session = runUnsafe(Session.makeDrained("stdio", outboundCapacity = 64))
+      frame(router, session, initFrame) should include(""""tasks"""")
+      call(router, session, 2, legacyParams("chatty")) should include(""""taskId"""")
+      val _ = awaitStats(tm)(s => s.total == 1 && s.running == 0)
+      val sent = runUnsafe(session.outbound.takeAll).map(_.toJson)
+      withClue(sent.mkString("\n"))(sent.count(_.contains("notifications/progress")) shouldBe 3)
     finally runUnsafe(tm.shutdown)
   }
 

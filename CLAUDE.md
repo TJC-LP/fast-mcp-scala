@@ -348,7 +348,9 @@ val tool = McpTool[Args, Result](name = "expensive-op")(args => work(args))
   request; `maxBytesPerOwner` 16 MiB / `maxBytesTotal` 128 MiB per pool evict stale results in the
   stored-cap order, else `-32003` (create) or a discarded result (finish). The sweeper fiber runs
   with the manager's own `FiberRefs`, never a request's.
-- Out-of-request messages (`Session.outbound`: legacy task status, a task body's log/progress) are
+- A 2026-07-28 bearer task body emits no log or progress notification on any transport
+  (`TaskHandoff.inBearerTask`; the extension does not support them on tasks). Legacy tasks do.
+- Out-of-request messages (`Session.outbound`: legacy task status, a legacy task body's log/progress) are
   bounded by `limits.maxOutboundMessages` (256): stdio back-pressures (`Session.makeDrained`),
   legacy JVM HTTP sessions drop the oldest (`makeProtocolSession`), sessions with no reader — Bun
   HTTP, 2026-07-28 HTTP requests, legacy stateless (`makeRequestScoped`) — buffer nothing.

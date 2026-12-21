@@ -208,7 +208,9 @@ final class TaskMiddleware[R](
     // runWithoutSink for the same reason as the legacy branch: an offer to this POST's
     // sink queue after it shut down would interrupt the task. Over HTTP the request's
     // own session has no reader for its outbound channel, so what the task sends from
-    // then on is discarded, not buffered; on stdio it reaches the client.
+    // then on is discarded, not buffered. A bearer task body emits no log or progress
+    // notification on any transport (`TaskHandoff.inBearerTask`): the extension does not
+    // support them on tasks.
     (taskManager.ownerKeyFor(ownerContext) <*> session.currentRequestId
       <*> RequestHeaders.current)
       .mapError(McpError.fromThrowable)
@@ -270,23 +272,24 @@ final class TaskMiddleware[R](
       )
       // `inTask`: the handler is running as a task, whether the task was created before it
       // first ran or by its own `McpContext.continueAsTask` on the request.
-      session.rebindRequest(attempt)(TaskHandoff.inTask(next(session, params))).flatMap { result =>
-        TaskMiddleware.inputRequired(result) match
-          case None => ZIO.succeed(result)
-          case Some((requests, nextState)) =>
-            val unanswered =
-              requests.filterNot(request => attempt.inputResponses.contains(request._1))
-            if unanswered.isEmpty then
-              ZIO.fail(
-                McpError.internalError(
-                  "The tool asked again for input it was already given; a task asks each " +
-                    "input request once"
+      session.rebindRequest(attempt)(TaskHandoff.inBearerTask(next(session, params))).flatMap {
+        result =>
+          TaskMiddleware.inputRequired(result) match
+            case None => ZIO.succeed(result)
+            case Some((requests, nextState)) =>
+              val unanswered =
+                requests.filterNot(request => attempt.inputResponses.contains(request._1))
+              if unanswered.isEmpty then
+                ZIO.fail(
+                  McpError.internalError(
+                    "The tool asked again for input it was already given; a task asks each " +
+                      "input request once"
+                  )
                 )
-              )
-            else
-              input
-                .await(unanswered)
-                .flatMap(answers => loop(gathered ++ answers, nextState.orElse(state)))
+              else
+                input
+                  .await(unanswered)
+                  .flatMap(answers => loop(gathered ++ answers, nextState.orElse(state)))
       }
     loop(Map.empty, context.requestState)
 

@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tasks: a 2026-07-28 task body no longer emits log or progress notifications.** The extension
+  says `notifications/progress` and `notifications/message` "are not supported on tasks in
+  general". Over stdio, 1.0.0 to 1.2.0 delivered what a bearer task's body sent with
+  `McpContext.sendProgress` / `sendLogMessage` after the task handle was returned; over HTTP they
+  were already discarded. Both calls are now no-ops inside such a body on every transport.
+  **Behaviour change for stdio clients** that read those messages: poll `tasks/get` instead.
+  2025-11-25 tasks and ordinary requests are unchanged.
 - **Skills: `resources/directory/read` carries `ttlMs` and `cacheScope`.** The extension's page
   (ext-skills `specification/beta/skills.mdx`, since its 2026-10-15 revision) makes
   `ReadResourceDirectoryResult` a `CacheableResult`, so both fields are required on a 2026-07-28
