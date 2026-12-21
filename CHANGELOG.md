@@ -14,7 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version, so **Scala.js consumers of this release must link with Scala.js 1.23.0 or newer**
   (`def scalaJSVersion = "1.23.0"` in Mill, `//> using jsVersion 1.23.0` in scala-cli,
   `sbt-scalajs` 1.23.0 in sbt). A 1.23 linker still links 1.0.0–1.2.0, so the docs' snippets move
-  to 1.23.0. JVM and Scala Native artifacts are unaffected.
+  to 1.23.0. The JVM artifact is unaffected.
+- **Scala Native 0.5.12 → 0.5.14** (TJC-6972). The published `fast-mcp-scala_native0.5_3` POM
+  depends on `nativelib`, `javalib`, `auxlib` and `scala3lib` at this version, so **Scala Native
+  consumers of this release should link with Scala Native 0.5.14 or newer**
+  (`def scalaNativeVersion = "0.5.14"` in Mill, `//> using nativeVersion 0.5.14` in scala-cli).
+  0.5.14 needs LLVM/Clang 15 or newer (17+ recommended).
+
+### Fixed
+
+- **Scala Native HTTP no longer crashes under concurrent large payloads or leaks memory under
+  sustained load** (TJC-6972), both runtime defects fixed in Scala Native 0.5.13: the
+  large-object allocator race (scala-native#4916, fixed by #4935) and the unreclaimed
+  weak references. Measured on the release-fast `BenchServerNative`, same code, macOS arm64:
+  16 KiB requests and replies on 16 connections for 20 s crashed 0.5.12 in 10 of 10 runs (in
+  `scalanative_GC_alloc_array`) and 0.5.14 in 0 of 10, with no request errors; under
+  `GC_MAXIMUM_HEAP_SIZE=128m`, 0.5.12 ran out of heap after about 80 s while 0.5.14 served
+  8.5 million 2026-07-28 requests over four minutes at a flat 139 MB resident.
+- **Scala Native tests pin `test-interface` to the toolchain version.** scalatest brings
+  `test-interface` 0.5.1, whose runner protocol no longer matches the 0.5.14 test runner (every
+  run failed with an `EOFException` before its first test). Build only.
 
 ### Changed
 
