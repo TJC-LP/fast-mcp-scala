@@ -318,10 +318,14 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
               settings,
               store,
               req,
-              // The peer address buckets bearer tasks: skip the per-request lookup when tasks are
-              // off. The one other reader — a header-less legacy `initialize`, which records who
-              // opens a session — looks it up itself from `server`.
-              if settings.tasks.enabled then clientKeyOf(server, req) else None,
+              // The peer address buckets bearer tasks and counts `subscriptions/listen` streams
+              // per client (`maxListenersPerClient`): skip the per-request lookup only when
+              // neither is on. The one other reader — a header-less legacy `initialize`, which
+              // records who opens a session — looks it up itself from `server`.
+              if settings.tasks.enabled || settings.changeNotifications.anyListChanged ||
+                settings.changeNotifications.resourceSubscriptions
+              then clientKeyOf(server, req)
+              else None,
               server
             )
           )
