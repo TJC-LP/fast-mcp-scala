@@ -242,9 +242,12 @@ stable page; no check had to be weakened and no fixture assumption contradicted 
   agree (same URIs and kinds) or publication fails.
 - **Legacy `resources/read` miss** stays `-32002` on pre-2026 sessions (the base protocol's reserved
   code), `-32602` on 2026-07-28; `skills/get` and directory misses are `-32602` in both.
-- **Not implemented.** `notifications/resources/list_changed` for skill changes (the server has no
-  list-changed publisher yet, see spec-coverage); the pre-stable `skill://index.json`; archives
-  (deferred by the SEP); any client/host runtime.
+- **Catalog changes.** The extension defines no notification. Since 1.3.0 a change of the catalog
+  publishes `notifications/resources/list_changed` when
+  `changeNotifications.resources` is on (off by default; `docs/skills.md`, "Telling clients the
+  catalog changed"). The three conformance scenarios run with it off.
+- **Not implemented.** The pre-stable `skill://index.json`; archives (deferred by the SEP); any
+  client/host runtime.
 - **Environment.** The conformance runs and the Bun IPv6 failure are recorded in the PR; the
   `agentskills.io` host was not reachable from the development session's egress proxy, so the
   Agent Skills page was read from its source repository.

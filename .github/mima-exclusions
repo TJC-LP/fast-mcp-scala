@@ -17,9 +17,9 @@
 # forwarder being removed. Two things do notice: 1.0.0 and 1.0.1 stay in `binaryCompatBaselines`,
 # where the signatures are public, and `BinaryCompatibilityTest` calls every one of them by its old
 # signature.
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.this   # the 16-field (1.0.0) and 17-field (1.0.1) constructors; later fields take their defaults
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.apply  # the 16-field (1.0.0) and 17-field (1.0.1) apply; later fields take their defaults
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.copy   # the 16-field (1.0.0) and 17-field (1.0.1) copy; later fields keep their values
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.this   # the 16-field (1.0.0), 17-field (1.0.1) and 24-field (1.1.0 to 1.2.0) constructors; later fields take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.apply  # the 16-field (1.0.0), 17-field (1.0.1) and 24-field (1.1.0 to 1.2.0) apply; later fields take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.copy   # the 16-field (1.0.0), 17-field (1.0.1) and 24-field (1.1.0 to 1.2.0) copy; later fields keep their values
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.TaskSettings.this        # the 11-field constructor of 1.0.x; the 1.1.0 fields take their defaults
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.TaskSettings.apply       # the 11-field apply of 1.0.x; the 1.1.0 fields take their defaults
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.TaskSettings.copy        # the 11-field copy of 1.0.x; the 1.1.0 fields keep their values
@@ -28,7 +28,7 @@ MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.apply      #
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.copy       # the 5-field copy of 1.0.x; the 1.1.0 fields keep their values
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.codec.DefaultDecodeContext.this # the (maxDepth, maxObjectFields) constructor of 1.0.x; the 1.1.0 bounds take their defaults
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.manager.ToolManager.this # the no-argument constructor of 1.0.x; validateInput takes its default
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.Builtins.this     # the 12-parameter constructor of 1.0.x, from before the Skills extension
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.Builtins.this     # the 12-parameter constructor of 1.0.x, from before the Skills extension, and the 14-parameter one of 1.1.0 to 1.2.0, from before the change publishers
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.RouterBuilder.build # the 11-parameter build of 1.0.x, from before the Skills extension
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.Skill.this  # the 3-field constructor of 1.1.0 to 1.2.0; `_meta` takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.wire.Skill.apply # the 3-field apply of 1.1.0 to 1.2.0; `_meta` takes its default

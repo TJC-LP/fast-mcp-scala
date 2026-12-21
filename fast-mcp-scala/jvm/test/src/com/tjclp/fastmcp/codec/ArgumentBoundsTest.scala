@@ -37,6 +37,16 @@ class ArgumentBoundsTest extends AnyFunSuite with Matchers:
     val result = body
     (result, (java.lang.System.nanoTime() - start) / 1_000_000L)
 
+  /** [[timed]] in CPU time of the calling thread, for work that runs on it: what the work costs,
+    * whatever else the machine is doing. A wall-clock ceiling on seconds of computation fails when
+    * other suites share the cores (5006 ms against 5000 on CI).
+    */
+  private def cpuTimed[A](body: => A): (A, Long) =
+    val threads = java.lang.management.ManagementFactory.getThreadMXBean
+    val start = threads.getCurrentThreadCpuTime
+    val result = body
+    (result, (threads.getCurrentThreadCpuTime - start) / 1_000_000L)
+
   private def num(text: String): Json = Json.Num(new java.math.BigDecimal(text))
 
   /** Exponents far outside the limits. The first two are large enough to show the hazard and small
@@ -674,11 +684,13 @@ class ArgumentBoundsTest extends AnyFunSuite with Matchers:
       case Right(Request(_, _, Some(Json.Obj(params)))) =>
         JsonFields.get(params, "arguments").getOrElse(fail("arguments"))
       case other => fail(s"unexpected $other")
-    val (sets, decodeMs) = timed(JsonDecoder[Map[String, Set[String]]].fromJsonAST(arguments))
+    // CPU time: the decode is seconds of single-threaded work, and its budget is about that work.
+    val (sets, decodeMs) =
+      cpuTimed(JsonDecoder[Map[String, Set[String]]].fromJsonAST(arguments))
     sets.map(_.size) shouldBe Right(arrays)
     sets.map(_.values.map(_.size).toSet) shouldBe Right(Set(perArray))
     info(
-      s"$arrays arrays x $perArray colliding strings (${frame.length} chars): parse $parseMs ms, Set decode $decodeMs ms"
+      s"$arrays arrays x $perArray colliding strings (${frame.length} chars): parse $parseMs ms, Set decode $decodeMs ms of CPU"
     )
     // About half a second on an idle JVM core (the documented per-frame budget); the ceiling
     // leaves an order of magnitude for a loaded CI machine.

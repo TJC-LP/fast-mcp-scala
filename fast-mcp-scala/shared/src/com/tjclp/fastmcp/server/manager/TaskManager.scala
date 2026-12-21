@@ -726,6 +726,23 @@ class TaskManager[R] private[manager] (
       .forkDaemon
       .flatMap(f => sweeperRef.set(Some(f)))
 
+  // ------- status-change hook -------
+
+  private val statusChangedHook =
+    new java.util.concurrent.atomic.AtomicReference[String => UIO[Unit]](_ => ZIO.unit)
+
+  /** Call `hook` with a task's id each time that task's status changes after its creation: when it
+    * starts to wait for input, when an answer is recorded (whether or not the task resumes), and
+    * when it becomes terminal. The id only: whoever is told reads the task when it needs it
+    * ([[snapshot]]), so nothing of the task is retained on its behalf. The hook runs on the fiber
+    * that made the change, after the store was updated; it must not wait. One hook per manager.
+    */
+  private[fastmcp] def onStatusChanged(hook: String => UIO[Unit]): Unit =
+    statusChangedHook.set(hook)
+
+  private def statusChanged(taskId: String): UIO[Unit] =
+    ZIO.suspendSucceed(statusChangedHook.get()(taskId)).ignore
+
   // ------- queries -------
 
   /** Look up a task by ID, returning `None` if the ID is unknown or owned by a different session
@@ -894,6 +911,7 @@ class TaskManager[R] private[manager] (
             case _ => (Left(new TaskNotFoundError(taskId)), s)
         }
         _ <- ZIO.fromEither(parked)
+        _ <- statusChanged(taskId)
         answers <- waiter.await
       yield answers
 
@@ -961,7 +979,10 @@ class TaskManager[R] private[manager] (
                     ((Right(()), wake), fitted.recharge(entry, next))
       }
       .flatMap { case (outcome, wake) =>
-        ZIO.foreachDiscard(wake)((waiter, answers) => waiter.succeed(answers)).as(outcome)
+        ZIO.foreachDiscard(wake)((waiter, answers) => waiter.succeed(answers)) *>
+          // Told on every accepted update, including one that changed nothing: a listener reads
+          // the task when it is told, and is told at most once per unread change.
+          statusChanged(taskId).when(outcome.isRight).as(outcome)
       }
 
   // ------- lifecycle -------
@@ -1140,6 +1161,8 @@ class TaskManager[R] private[manager] (
       _ <- checkpoint("recorded")
       _ <- ZIO.foreachDiscard(outcome)(promise.done)
       _ <- ZIO.foreachDiscard(updated)(e => onStatusChange(e.toTask).ignore)
+      // After the promise is done: a listener that reads the task now finds its result.
+      _ <- statusChanged(taskId).when(updated.isDefined)
       _ <- checkpoint("settled")
     yield ()
 

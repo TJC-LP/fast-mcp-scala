@@ -281,6 +281,75 @@ case class SkillSettings(
   require(maxResourcesPerSkill >= 1, "SkillSettings.maxResourcesPerSkill must be >= 1")
   require(maxTotalBytesPerSkill >= 1L, "SkillSettings.maxTotalBytesPerSkill must be >= 1")
 
+/** Change notifications: which ones this server publishes, and how many listeners it serves.
+  *
+  * A server that sets nothing here advertises exactly what it did before the publishers existed, a
+  * `subscriptions/listen` request is acknowledged with every filter declined, and the publishers
+  * (`McpServer.notifyToolsListChanged` and friends) do nothing.
+  *
+  * Each flag is a statement by the server author that the server will tell its clients about that
+  * kind of change, which is what the capability means ("servers that declared the `listChanged`
+  * capability SHOULD send a notification"). A flag therefore does three things together:
+  *   - it advertises the capability: `tools.listChanged`, `prompts.listChanged`,
+  *     `resources.listChanged`, `resources.subscribe`. A list flag also declares its capability and
+  *     routes its list method when nothing of that kind is registered at startup, so a server can
+  *     start empty and register later;
+  *   - it makes registration publish: `server.tool(...)` / `prompt(...)` / `resource(...)`, and for
+  *     `resources` also `skills(...)` / `removeSkills(...)` / `skillProvider(...)`, send the
+  *     list-changed notification of their kind once they succeed (before any client is connected
+  *     that reaches nobody and costs nothing);
+  *   - it lets `subscriptions/listen` acknowledge that filter, and a legacy session receive the
+  *     notification.
+  *
+  * @param tools
+  *   `notifications/tools/list_changed`
+  * @param prompts
+  *   `notifications/prompts/list_changed`
+  * @param resources
+  *   `notifications/resources/list_changed` (skill files are resources: a change of the skill
+  *   catalog is a change of this list)
+  * @param resourceSubscriptions
+  *   `notifications/resources/updated`: MCP 2026-07-28 clients name URIs in `subscriptions/listen`
+  *   (`resources.subscribe` is advertised to them), and the legacy `resources/subscribe` /
+  *   `resources/unsubscribe` methods are wired as with `McpServerSettings.resourcesSubscribe`.
+  * @param maxListeners
+  *   Open `subscriptions/listen` streams that hold at least one acknowledged filter, per server. A
+  *   request beyond it is refused with `-32003`.
+  * @param maxListenersPerClient
+  *   The same, per client: the peer address on HTTP (requests whose transport reports none share
+  *   one bucket), the one connection on stdio. A request beyond it is refused with `-32003`.
+  * @param maxSubscribedChars
+  *   Total length of the resource URIs and task ids one `subscriptions/listen` request may be
+  *   acknowledged for; entries beyond it (and beyond `limits.maxSubscriptionsPerSession` entries of
+  *   either kind) are left out of the acknowledgement, which tells the client so.
+  */
+case class ChangeNotificationSettings(
+    tools: Boolean = false,
+    prompts: Boolean = false,
+    resources: Boolean = false,
+    resourceSubscriptions: Boolean = false,
+    maxListeners: Int = 1024,
+    maxListenersPerClient: Int = 64,
+    maxSubscribedChars: Int = 64 * 1024
+):
+  require(maxListeners >= 1, "changeNotifications.maxListeners must be >= 1")
+  require(maxListenersPerClient >= 1, "changeNotifications.maxListenersPerClient must be >= 1")
+  require(maxSubscribedChars >= 1, "changeNotifications.maxSubscribedChars must be >= 1")
+
+  /** True when any list-changed notification is published. */
+  private[fastmcp] def anyListChanged: Boolean = tools || prompts || resources
+
+object ChangeNotificationSettings:
+
+  /** Every notification on: the three list-changed kinds and resource updates. */
+  val all: ChangeNotificationSettings =
+    ChangeNotificationSettings(
+      tools = true,
+      prompts = true,
+      resources = true,
+      resourceSubscriptions = true
+    )
+
 /** Settings for an MCP server. HTTP-specific fields (`host`, `port`, `httpEndpoint`, `stateless`,
   * `keepAliveInterval`, `sessionIdleTimeout`, `disallowDelete`, `allowedHosts`, `allowedOrigins`,
   * `maxRequestBodyBytes`, `maxSessions`, `contextHeaders`, `dnsRebindingProtection`,
@@ -448,7 +517,13 @@ case class McpServerSettings(
     // type, `Accept`, body and input limits, sessions) do not apply to it, and nothing
     // authenticates it. A path that is the endpoint, is listed twice or that no request can name
     // fails `runHttp()` at startup. See [[HttpRoute]].
-    httpRoutes: List[HttpRoute] = Nil
+    httpRoutes: List[HttpRoute] = Nil,
+    // Change notifications: `notifications/tools|prompts|resources/list_changed` and
+    // `notifications/resources/updated`, published with `McpServer.notify...` and delivered on
+    // `subscriptions/listen` streams (MCP 2026-07-28) and to legacy sessions. Everything is off by
+    // default: nothing is advertised, `subscriptions/listen` declines every filter and the
+    // publishers do nothing. See [[ChangeNotificationSettings]].
+    changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings()
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger
@@ -472,6 +547,118 @@ case class McpServerSettings(
     */
   private[fastmcp] lazy val hostGuardPolicy: transport.HostGuard.Policy =
     transport.HostGuard.policy(this)
+
+  // Binary compatibility with 1.1.0 to 1.2.0: the 24-field constructor, from before
+  // `changeNotifications`, which takes its default.
+  private[fastmcp] def this(
+      host: String,
+      port: Int,
+      httpEndpoint: String,
+      exposeTemplatesEndpoint: Boolean,
+      stateless: Boolean,
+      keepAliveInterval: Option[java.time.Duration],
+      sessionIdleTimeout: Option[java.time.Duration],
+      disallowDelete: Boolean,
+      loggingEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      allowedHosts: Option[Set[String]],
+      allowedOrigins: Option[Set[String]],
+      maxRequestBodyBytes: Int,
+      maxSessions: Option[Int],
+      tasks: TaskSettings,
+      limits: LimitSettings,
+      instructions: Option[String],
+      skills: SkillSettings,
+      contextHeaders: Set[String],
+      validateToolInput: Boolean,
+      dnsRebindingProtection: Boolean,
+      stdioDrainTimeout: java.time.Duration,
+      sseRetryInterval: Option[java.time.Duration],
+      httpRoutes: List[HttpRoute]
+  ) =
+    this(
+      host,
+      port,
+      httpEndpoint,
+      exposeTemplatesEndpoint,
+      stateless,
+      keepAliveInterval,
+      sessionIdleTimeout,
+      disallowDelete,
+      loggingEnabled,
+      resourcesSubscribe,
+      allowedHosts,
+      allowedOrigins,
+      maxRequestBodyBytes,
+      maxSessions,
+      tasks,
+      limits,
+      instructions,
+      skills,
+      contextHeaders,
+      validateToolInput,
+      dnsRebindingProtection,
+      stdioDrainTimeout,
+      sseRetryInterval,
+      httpRoutes,
+      changeNotifications = ChangeNotificationSettings()
+    )
+
+  // Binary compatibility with 1.1.0 to 1.2.0: the 24-field `copy`. `changeNotifications` keeps its
+  // value.
+  private[fastmcp] def copy(
+      host: String,
+      port: Int,
+      httpEndpoint: String,
+      exposeTemplatesEndpoint: Boolean,
+      stateless: Boolean,
+      keepAliveInterval: Option[java.time.Duration],
+      sessionIdleTimeout: Option[java.time.Duration],
+      disallowDelete: Boolean,
+      loggingEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      allowedHosts: Option[Set[String]],
+      allowedOrigins: Option[Set[String]],
+      maxRequestBodyBytes: Int,
+      maxSessions: Option[Int],
+      tasks: TaskSettings,
+      limits: LimitSettings,
+      instructions: Option[String],
+      skills: SkillSettings,
+      contextHeaders: Set[String],
+      validateToolInput: Boolean,
+      dnsRebindingProtection: Boolean,
+      stdioDrainTimeout: java.time.Duration,
+      sseRetryInterval: Option[java.time.Duration],
+      httpRoutes: List[HttpRoute]
+  ): McpServerSettings =
+    copy(
+      host,
+      port,
+      httpEndpoint,
+      exposeTemplatesEndpoint,
+      stateless,
+      keepAliveInterval,
+      sessionIdleTimeout,
+      disallowDelete,
+      loggingEnabled,
+      resourcesSubscribe,
+      allowedHosts,
+      allowedOrigins,
+      maxRequestBodyBytes,
+      maxSessions,
+      tasks,
+      limits,
+      instructions,
+      skills,
+      contextHeaders,
+      validateToolInput,
+      dnsRebindingProtection,
+      stdioDrainTimeout,
+      sseRetryInterval,
+      httpRoutes,
+      changeNotifications = changeNotifications
+    )
 
   // Binary compatibility with 1.0.1: the 17-field constructor. Later fields take their defaults; the
   // one repeated below is checked against the primary constructor's by BinaryCompatibilityTest.
@@ -641,6 +828,61 @@ object McpServerSettings:
 
   /** Default of [[McpServerSettings.stdioDrainTimeout]]: five seconds. */
   val DefaultStdioDrainTimeout: java.time.Duration = java.time.Duration.ofSeconds(5)
+
+  // Binary compatibility with 1.1.0 to 1.2.0: the 24-field `apply`, from before
+  // `changeNotifications`.
+  private[fastmcp] def apply(
+      host: String,
+      port: Int,
+      httpEndpoint: String,
+      exposeTemplatesEndpoint: Boolean,
+      stateless: Boolean,
+      keepAliveInterval: Option[java.time.Duration],
+      sessionIdleTimeout: Option[java.time.Duration],
+      disallowDelete: Boolean,
+      loggingEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      allowedHosts: Option[Set[String]],
+      allowedOrigins: Option[Set[String]],
+      maxRequestBodyBytes: Int,
+      maxSessions: Option[Int],
+      tasks: TaskSettings,
+      limits: LimitSettings,
+      instructions: Option[String],
+      skills: SkillSettings,
+      contextHeaders: Set[String],
+      validateToolInput: Boolean,
+      dnsRebindingProtection: Boolean,
+      stdioDrainTimeout: java.time.Duration,
+      sseRetryInterval: Option[java.time.Duration],
+      httpRoutes: List[HttpRoute]
+  ): McpServerSettings =
+    new McpServerSettings(
+      host,
+      port,
+      httpEndpoint,
+      exposeTemplatesEndpoint,
+      stateless,
+      keepAliveInterval,
+      sessionIdleTimeout,
+      disallowDelete,
+      loggingEnabled,
+      resourcesSubscribe,
+      allowedHosts,
+      allowedOrigins,
+      maxRequestBodyBytes,
+      maxSessions,
+      tasks,
+      limits,
+      instructions,
+      skills,
+      contextHeaders,
+      validateToolInput,
+      dnsRebindingProtection,
+      stdioDrainTimeout,
+      sseRetryInterval,
+      httpRoutes
+    )
 
   // Binary compatibility with 1.0.1: the 17-field `apply`.
   private[fastmcp] def apply(

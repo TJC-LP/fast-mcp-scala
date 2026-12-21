@@ -249,7 +249,53 @@ final class Session private (
     * task that outlives the read loop would wait for a writer that no longer exists. Idempotent.
     */
   private[fastmcp] def closeOutbound: UIO[Unit] =
-    ZIO.succeed { outboundClosed = true } *> outbound.shutdown
+    ZIO.succeed { outboundClosed = true } *>
+      ZIO.suspendSucceed {
+        ZIO.foreachDiscard(outboundClosedHooks.getAndSet(None).getOrElse(Nil))(_.ignore)
+      } *> outbound.shutdown
+
+  // `Some(hooks)` until [[closeOutbound]] has run.
+  private val outboundClosedHooks =
+    new java.util.concurrent.atomic.AtomicReference(Option(List.empty[UIO[Unit]]))
+
+  /** Run `f` once when [[closeOutbound]] runs, or at once if it already has. For state that lives
+    * outside the session and exists only to reach its out-of-request channel (its entry among the
+    * change listeners): a stdio session is never [[terminate]]d, so a finalizer alone would keep
+    * such state for the life of the server.
+    */
+  private[fastmcp] def onOutboundClosed(f: UIO[Unit]): UIO[Unit] =
+    ZIO.suspendSucceed {
+      @scala.annotation.tailrec
+      def register(): Boolean =
+        outboundClosedHooks.get() match
+          case None => false
+          case current @ Some(hooks) =>
+            if outboundClosedHooks.compareAndSet(current, Some(f :: hooks)) then true
+            else register()
+      if register() then ZIO.unit else f.ignore
+    }
+
+  /** Hooks waiting for [[closeOutbound]] (test seam). */
+  private[fastmcp] def outboundClosedHookCount: Int =
+    outboundClosedHooks.get().fold(0)(_.size)
+
+  /** [[send]] on the shared outbound channel, whatever per-request sink the calling fiber sits in:
+    * for a message that belongs to no request (a change notification on a legacy session), which
+    * must not ride the reply of whichever request happened to cause it.
+    */
+  private[fastmcp] def sendOutOfRequest(message: JsonRpcMessage): UIO[Unit] =
+    sinkRef.locally(None)(send(message))
+
+  /** How many messages the current request's own reply stream holds that its transport has not
+    * taken yet; `0` outside a per-request sink (stdio, where [[outbound]] applies back-pressure
+    * instead). A long-lived request that keeps sending (`subscriptions/listen`) reads it to notice
+    * a client that has stopped reading: the per-request queue itself is unbounded.
+    */
+  private[fastmcp] def sinkBacklog: UIO[Int] =
+    sinkRef.get.flatMap {
+      case Some(q) => q.size
+      case None => ZIO.succeed(0)
+    }
 
   /** Route server→client messages emitted by `zio` (and its forked children) to `q` instead of the
     * shared outbound channel. Lets the streamable POST handler stream a request's notifications and

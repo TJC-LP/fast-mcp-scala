@@ -508,7 +508,18 @@ final class TaskHandlers[R](taskManager: TaskManager[R]):
         case other => Json.Str(other.toString)
     yield json
 
-  private def renderSnapshot(snapshot: TaskSnapshot): Json =
+  private def renderSnapshot(snapshot: TaskSnapshot): Json = TaskHandlers.renderSnapshot(snapshot)
+
+private[fastmcp] object TaskHandlers:
+
+  /** The `tasks/get` view of a 2026-07-28 (bearer) task by id, `None` for an id that names none:
+    * what a `notifications/tasks` notification carries ("a complete `DetailedTask` for the current
+    * status, identical to what `tasks/get` would have returned at that moment", SEP-2663).
+    */
+  def snapshotOf[R](taskManager: TaskManager[R]): String => UIO[Option[Json]] =
+    taskId => taskManager.snapshot(taskId, None).map(_.map(renderSnapshot))
+
+  private[router] def renderSnapshot(snapshot: TaskSnapshot): Json =
     val task = snapshot.task
     val handle = ExtensionTaskHandle.fromLegacy(task)
     val base = List(

@@ -233,6 +233,20 @@ files). Conflicts detected before commit:
   (`ResourceManager` refuses the reverse registrations too, instead of silently overwriting).
 
 Re-publishing a skill root replaces it; `removeSkills(roots)` withdraws every URI of those skills.
+
+**Telling clients the catalog changed.** The Skills extension defines no notification of its own.
+Skill files are ordinary resources, so a change of the catalog is a change of the resource list:
+with `McpServerSettings(changeNotifications = ChangeNotificationSettings(resources = true))`,
+`server.skills(...)`, `skill(...)`, `removeSkills(...)` and `skillProvider(...)` each send
+`notifications/resources/list_changed` once they succeed — to the 2026-07-28 clients listening
+for it on `subscriptions/listen` and to legacy sessions
+([transports.md](./transports.md#change-notifications)). It is off by default. A provider's
+catalog changes where the server cannot see it: call `server.notifyResourcesListChanged` when
+yours does. A server that has no skill and no provider when it starts must declare the extension
+up front (`SkillSettings(enabled = true)`) for skills published later to be served: `skills/list`
+and `skills/get` are routed at startup or not at all, with or without `changeNotifications`. A
+host that receives the notification lists again (`skills/list`) and refreshes the
+entries it holds with `skills/get`; the verification rules for a changed skill are unchanged.
 Publishing is incremental in cost: the pairwise nesting check and the static-resource/template
 lookups run only for the roots a call adds or replaces (everything already installed passed them
 when it was installed), so loading a large catalog one `server.skill(s)` at a time costs linear

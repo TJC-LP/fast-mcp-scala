@@ -428,6 +428,8 @@ One core, three targets. The protocol layer is shared; each platform contributes
 | Streamable HTTP, MCP 2026-07-28 | ✅ ZIO HTTP | ✅ `Bun.serve` | ✅ built-in socket server¹ |
 | Legacy HTTP session adapter | ✅ | ✅ | ✅¹ |
 | Tasks extension | ✅ | ✅ | ✅ |
+| Change notifications (`list_changed`, `resources/updated`) on `subscriptions/listen` | ✅ | ✅ | ✅ |
+| Change notifications on a legacy HTTP session | ✅ GET stream | — (no GET stream) | ✅¹ GET stream |
 | Standalone binary | GraalVM native image | — | LLVM via Scala Native |
 
 ¹ zio-http has no Scala Native artifacts, so Scala Native serves HTTP through a built-in HTTP/1.1 + SSE server over `java.net.ServerSocket` (plaintext; terminate TLS at a proxy). It is new in 1.1.0 and **experimental**: the backend is marked `@experimental`, so an HTTP server on Scala Native compiles only with the `-experimental` compiler flag (stdio servers need nothing). It is not yet production-ready: plaintext only, no orderly shutdown on SIGTERM, and not yet soak- or fault-tested; link it with Scala Native 0.5.14 or newer, which fixes the 0.5.12 crash under concurrent payloads of 8 KiB and up and its memory leak — see [the socket backend](docs/transports.md#the-socket-backend). The same server is an opt-in, netty-free HTTP backend on the JVM.
@@ -436,7 +438,7 @@ The official MCP conformance suite runs in CI against the JVM, Bun and Scala Nat
 
 ## Documentation
 
-- [docs/transports.md](docs/transports.md) — stdio, modern Streamable HTTP, the legacy adapter, every `McpServerSettings` field
+- [docs/transports.md](docs/transports.md) — stdio, modern Streamable HTTP, the legacy adapter, change notifications (`notifyResourceUpdated`, `list_changed`), every `McpServerSettings` field
 - [docs/tasks.md](docs/tasks.md) — the experimental MCP Tasks extension
 - [docs/skills.md](docs/skills.md) — the Skills extension (`io.modelcontextprotocol/skills`, SEP-2640): authoring, URIs, digests, providers, directory reads, host responsibilities
 - [docs/skills-conformance.md](docs/skills-conformance.md) — pinned spec revisions, requirement-to-test matrix, upstream conformance run

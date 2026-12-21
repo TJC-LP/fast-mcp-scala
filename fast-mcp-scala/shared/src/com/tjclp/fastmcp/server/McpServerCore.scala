@@ -358,6 +358,45 @@ trait McpServerCore[R]:
   ): ZIO[Any, Throwable, McpServerCore[R]] =
     ZIO.fail(McpServerCore.skillsUnsupported(this, "skillProvider"))
 
+  // --- Change notifications ---
+  //
+  // Publishers: each one tells the clients that are listening for it, on whichever transport is
+  // running, and returns at once. None of them waits for a client or fails, so they are safe to
+  // call from anywhere that holds the server: a tool, a file watcher, a timer.
+  //
+  // They do something only on a server whose settings turned the notification on
+  // (`McpServerSettings.changeNotifications`): a client is sent only what the server advertised
+  // and the client asked for. Full reference: docs/transports.md, "Change notifications".
+
+  /** Tell clients that the resource `uri` changed: `notifications/resources/updated`.
+    *
+    * It reaches the 2026-07-28 `subscriptions/listen` streams acknowledged for exactly this URI
+    * (`changeNotifications.resourceSubscriptions`) and the legacy sessions that hold it through
+    * `resources/subscribe`. The URI is compared as a string, as the client sent it.
+    *
+    * The default is for an implementation that has no listeners (a core from a custom
+    * `McpServerCoreFactory`): it logs a warning and sends nothing. [[McpServer]] publishes.
+    */
+  def notifyResourceUpdated(@unused uri: String): UIO[Unit] =
+    McpServerCore.publisherUnsupported(this, "notifyResourceUpdated")
+
+  /** Tell clients that the tool list changed: `notifications/tools/list_changed`. With
+    * `changeNotifications.tools` on, `tool(...)` already sends it after each registration; call
+    * this for a change the server cannot see, such as a tool whose description is computed.
+    */
+  def notifyToolsListChanged: UIO[Unit] =
+    McpServerCore.publisherUnsupported(this, "notifyToolsListChanged")
+
+  /** Tell clients that the prompt list changed: `notifications/prompts/list_changed`. */
+  def notifyPromptsListChanged: UIO[Unit] =
+    McpServerCore.publisherUnsupported(this, "notifyPromptsListChanged")
+
+  /** Tell clients that the resource list changed: `notifications/resources/list_changed`. A skill
+    * provider's catalog changes outside the server's sight: its author calls this.
+    */
+  def notifyResourcesListChanged: UIO[Unit] =
+    McpServerCore.publisherUnsupported(this, "notifyResourcesListChanged")
+
   // --- Server lifecycle ---
 
   def runStdio(): ZIO[R, Throwable, Unit]
@@ -493,6 +532,12 @@ object McpServerCore:
       s"${server.getClass.getName} does not implement McpServerCore.extension: it cannot " +
         "register an MCP extension. The method was added to the trait after fast-mcp-scala 1.2.0; " +
         "McpServer implements it."
+    )
+
+  private[server] def publisherUnsupported(core: McpServerCore[?], method: String): UIO[Unit] =
+    ZIO.logWarning(
+      s"${core.getClass.getName} does not publish change notifications: $method sent nothing. " +
+        "Use an McpServer, or override the notify methods."
     )
 
   private[server] def skillsUnsupported(

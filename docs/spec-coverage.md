@@ -50,7 +50,8 @@ specification's rule for a missing header).
 | Progress notifications | ✅ |
 | MRTR for Roots, Sampling, and Elicitation | ✅ |
 | Completion (`completion/complete`) | ✅ |
-| `subscriptions/listen` handshake and stream lifecycle | ✅; no dynamic change publishers yet |
+| `subscriptions/listen` handshake and stream lifecycle | ✅ |
+| Change notifications: `notifications/tools|prompts|resources/list_changed`, `notifications/resources/updated` | ✅ (opt-in, `McpServerSettings.changeNotifications`): `server.notifyToolsListChanged` / `notifyPromptsListChanged` / `notifyResourcesListChanged` / `notifyResourceUpdated(uri)`, and registration publishes by itself. Delivered on `subscriptions/listen` streams (stdio and every HTTP backend) and to legacy sessions (stdio; the GET stream on the JVM and Scala Native backends). Not delivered to a legacy session on Bun HTTP or on the legacy stateless adapter, which have no out-of-request channel; `listChanged` is not advertised there. No graceful-closure result at server shutdown. [transports.md](./transports.md#change-notifications) |
 | Per-request log level | ✅ (opt-in) |
 | Deprecated Roots, Sampling, Logging legacy surfaces | ✅ (compatibility only) |
 | Cancellation (`notifications/cancelled`) | ✅ |

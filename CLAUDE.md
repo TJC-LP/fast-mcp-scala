@@ -82,7 +82,8 @@ fast-mcp-scala/
 │   │           ├── McpServerSettings.scala
 │   │           ├── manager/             # Tool/Prompt/Resource/Task managers
 │   │           │   └── ResourceTemplatePattern.scala  # regex-free, linear-time URI template matcher
-│   │           ├── router/              # McpRouter, Builtins, Session, middleware
+│   │           ├── router/              # McpRouter, Builtins, Session, middleware,
+│   │           │                        #   ListenerRegistry + ChangeHub (change notifications)
 │   │           └── transport/           # TransportBackend seam, StdioLoop, MessageLoop, HostGuard,
 │   │                                    #   BoundedLines (bounded stdio lines), HttpRequestGuards (HTTP gates)
 │   ├── jvm/
@@ -401,7 +402,47 @@ val tool = McpTool[Args, Result](name = "expensive-op")(args => work(args))
   sessions.
 - `notifications/tasks/status` is emitted on legacy (2025-11-25) sessions only, when a task's
   entry becomes terminal (`completed` / `failed` / `cancelled`); a running task removed by its TTL
-  or with its session emits none. Never for modern bearer tasks, which are polled via `tasks/get`.
+  or with its session emits none. Never for modern bearer tasks, which are polled via `tasks/get`
+  or followed with `notifications/tasks` on a `subscriptions/listen` stream that names their
+  `taskIds` (1.3.0: `TaskManager.onStatusChanged` marks the task for its listeners; the notification
+  is the `tasks/get` snapshot read when it is written, so a stream never holds a result).
+
+### Change notifications (off by default)
+
+`notifications/tools|prompts|resources/list_changed` and `notifications/resources/updated`, since
+1.3.0 (TJC-7021). Full reference: `docs/transports.md` § "Change notifications".
+
+- **Opt-in**: `McpServerSettings(changeNotifications = ChangeNotificationSettings(tools, prompts,
+  resources, resourceSubscriptions, maxListeners = 1024, maxListenersPerClient = 64,
+  maxSubscribedChars = 64 KiB))`, `ChangeNotificationSettings.all`. A flag advertises its capability
+  (`listChanged`, `resources.subscribe`, both eras), routes its list method even when the kind is
+  empty at startup, makes registration publish (`McpServer.tool` / `prompt` / `resource` /
+  `resourceTemplate`, and for `resources` also `skills` / `removeSkills` / `skillProvider`: the
+  Skills extension defines no notification of its own), and lets `subscriptions/listen` acknowledge
+  the filter. With everything off the capabilities are byte-identical to 1.2.0
+  (`CapabilityBytesTest`, goldens recorded before the feature existed).
+- **Publishers** (`UIO[Unit]`, never wait, never fail): `McpServer.notifyResourceUpdated(uri)`,
+  `notifyToolsListChanged`, `notifyPromptsListChanged`, `notifyResourcesListChanged`; the same four
+  on `McpContext`. The `McpServerCore` defaults log a warning.
+- **Machinery** (`server/router/`): `ListenerRegistry` is generic (a `Topic(kind, key)`, counted
+  `Listener`s opened by a streamed request, uncounted `attach`ed receivers; reusable by another
+  streamed method) and `ChangeHub` is the MCP part, owned by `McpServer` and handed to every router
+  it builds. `PendingTopics` holds a topic ONCE however often it is published: bounded by the
+  receiver's own topics, nothing dropped.
+- **2026-07-28**: `Builtins.subscriptionsListen` registers before it sends the acknowledgement
+  (first message), then its own fiber forwards each pending topic with the request id in
+  `_meta["io.modelcontextprotocol/subscriptionId"]`. Open/close are one `acquireReleaseWith`. Stdio
+  back-pressures on `Session.outbound`; on HTTP the request's reply queue is unbounded, so the
+  handler reads `Session.sinkBacklog` and at `limits.maxOutboundMessages` unread messages ends the
+  subscription with the graceful-closure result. `-32003` at the listener caps.
+- **Legacy**: attached at `notifications/initialized` (never before), only on a session with an
+  out-of-request channel (`outboundCapacity > 0`: stdio, JVM / Native legacy HTTP); delivered with
+  `Session.sendOutOfRequest`, never on a POST's reply. Detached by `Session.terminate` and
+  `closeOutbound` (`onOutboundClosed`). A session without a channel (Bun HTTP, legacy stateless)
+  gets no `listChanged` in `initialize`; `resources.subscribe` there only from the older
+  `resourcesSubscribe`.
+- **Not done**: no graceful-closure result at server shutdown; no removal API for tools, prompts
+  or resources.
 
 ### Cross-Platform Architecture
 
@@ -475,6 +516,7 @@ Key test classes:
 - `TaskExtensionDispatchTest` (JVM), `TaskInputRequiredJsTest` (JS), `TaskInputRequiredNativeTest` (Native) - the 2026-07-28 Tasks extension at the router: `-32021` gate, ignored `params.task`, acknowledgement-only cancel/update, `input_required` (partial answers, several rounds, byte bounds)
 - `TaskMrtrCompositionTest` (JVM), `TaskMrtrCompositionJsTest` (JS), `TaskMrtrCompositionNativeTest` (Native) - `withDeferredTask` + `continueAsTask`: `input_required` on the request with no task, the hand-off, `requestState` kept off the handle, a question after the hand-off, no hand-off, the capability gate, a store refusal, legacy sessions
 - `TaskManagerSpec` / `TaskTransportGuardTest` / `LifecycleSoakTest` - task store bounds, sweeper hygiene, `Session.terminate`, interruption atomicity, per-client buckets
+- `ChangeNotificationsSpec` (`shared/test/src`, all three platforms: capabilities per flag, the acknowledgement, delivery by filter and URI, registration publishing, `McpContext` publishers, coalescing, the slow-stream end, listener caps, cleanup on cancel / EOF / terminate, legacy sessions, `notifications/tasks`), `ChangeNotificationsHandlerTest` + `ChangeNotificationsStdioTest` + the "change notifications on the wire" case of `SocketHttpBackendTest` (`jvm-native/test`, JVM + Native), `JvmHttpChangeNotificationsTest` (zio-http), `JsChangeNotificationsTest` (Bun HTTP + stdio), `CapabilityBytesTest` (JVM: capabilities unchanged with the feature off)
 - `TaskMemoryBoundsTest` / `RetainedBytesTest` / `SessionOutboundBoundTest` (JVM), `JsSessionOutboundTest` (JS) - task store byte budgets and what a terminal entry keeps reachable, the size estimator, the bounded out-of-request channel per transport
 - `UserMetaSpec` (`shared/test/src`, all three platforms; fixtures in `downstream/UserMetaFixtures.scala`) and `MetaAnnotationDiagnosticsTest` (JVM) - user `_meta` on both registration paths at the router: `tools/list` per revision, resource and template list entries, `resources/read` contents (static / templated, text / binary), tool result meta, the frames without meta pinned to the 1.2.0 bytes; the compile-time errors of the annotation literals
 - `MacroSchemaDxSpec` (`shared/test/src/downstream`, all three platforms) with `TypedCodecGapsTest` / `SchemaDecoderConsistencyTest` / `McpContextParameterTest` / `ParamSchemaAndDocTest` / `ResourceDxTest` / `DiagnosticsPolishTest` (JVM) - the GH #116 macro and schema DX rows: codecs for `Unit` / enum / `List` / tuple / Java enum, `McpContext` by type, `@Param(schema)` merge and validation, Scaladoc descriptions, template mime type and compile-time template validation, diagnostics wording and positions

@@ -4,9 +4,9 @@ import zio.*
 import zio.json.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.{Protocol, SetLevelRequestParams}
+import com.tjclp.fastmcp.core.{Protocol, SetLevelRequestParams, Tasks}
 import com.tjclp.fastmcp.core.wire.*
-import com.tjclp.fastmcp.jsonrpc.McpError
+import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError}
 import com.tjclp.fastmcp.server.{CompletionHandler, LimitSettings, McpContext, SkillSettings}
 import com.tjclp.fastmcp.server.manager.{
   PromptManager,
@@ -41,8 +41,52 @@ final class Builtins[R](
     hooks: ServerHooks[R] = ServerHooks.noop[R],
     limits: LimitSettings = LimitSettings(),
     skills: Option[SkillRegistry[R]] = None,
-    skillSettings: SkillSettings = SkillSettings()
+    skillSettings: SkillSettings = SkillSettings(),
+    /** The server's change notifications: who listens and what is published. `None` (a `Builtins`
+      * built without one) declines every `subscriptions/listen` filter, as before 1.3.0.
+      */
+    changeHub: Option[ChangeHub] = None,
+    /** The `tasks/get` view of a 2026-07-28 task, for `notifications/tasks` on a
+      * `subscriptions/listen` stream; `None` when tasks are off.
+      */
+    taskSnapshot: Option[String => UIO[Option[Json]]] = None
 ):
+
+  // Binary compatibility with 1.1.0 to 1.2.0: the 14-parameter constructor, from before the change
+  // publishers. `changeHub` and `taskSnapshot` take their defaults.
+  private[fastmcp] def this(
+      serverInfo: Implementation,
+      instructions: Option[String],
+      capabilities: ServerCapabilities,
+      modernCapabilities: ServerCapabilities,
+      toolManager: ToolManager[R],
+      promptManager: PromptManager[R],
+      resourceManager: ResourceManager[R],
+      tasksEnabled: Boolean,
+      exposeTemplates: Boolean,
+      completionHandler: Option[CompletionHandler[R]],
+      hooks: ServerHooks[R],
+      limits: LimitSettings,
+      skills: Option[SkillRegistry[R]],
+      skillSettings: SkillSettings
+  ) =
+    this(
+      serverInfo,
+      instructions,
+      capabilities,
+      modernCapabilities,
+      toolManager,
+      promptManager,
+      resourceManager,
+      tasksEnabled,
+      exposeTemplates,
+      completionHandler,
+      hooks,
+      limits,
+      skills,
+      skillSettings,
+      changeHub = None
+    )
 
   // Binary compatibility with 1.0.x: the 12-parameter constructor, from before the Skills
   // extension. `skills` and `skillSettings` take their defaults.
@@ -133,16 +177,29 @@ final class Builtins[R](
         protocolVersion = negotiated,
         // The legacy task surface needs a session that outlives one request. A session without it
         // (the stateless adapter) is refused every legacy task method, so it is not told of them.
-        capabilities =
-          if session.supportsTasks then capabilities else capabilities.copy(tasks = None),
+        capabilities = advertisedTo(
+          session,
+          if session.supportsTasks then capabilities else capabilities.copy(tasks = None)
+        ),
         serverInfo = serverInfo,
         instructions = instructions
       )
       json <- ok(result)
     yield json
 
+  /** Change notifications are advertised to a legacy session only when it can be sent one. */
+  private def advertisedTo(session: Session, capabilities: ServerCapabilities): ServerCapabilities =
+    changeHub.fold(capabilities)(_.legacyCapabilities(capabilities, session))
+
   // markInitialized is a UIO (cannot fail); it widens to ZIO[R, McpError, Unit] directly.
-  val initialized: NotificationHandler[R] = (session, _) => session.markInitialized
+  //
+  // This is also where a legacy session starts to receive change notifications: before
+  // `notifications/initialized` a server sends nothing but pings and logging (lifecycle rules of
+  // the pre-2026-07-28 revisions), and a notification written ahead of the `initialize` result
+  // would be exactly that. A 2026-07-28 request never comes this way: it listens with
+  // `subscriptions/listen`.
+  val initialized: NotificationHandler[R] = (session, _) =>
+    session.markInitialized *> ZIO.foreachDiscard(changeHub)(_.attachLegacy(session))
 
   /** Pick the protocol version to respond with: echo the client's if we support it, else our
     * latest. (The client disconnects if it can't accept our choice.)
@@ -333,7 +390,8 @@ final class Builtins[R](
 
   /** `resources/subscribe` — record the client's interest in a URI (returns an empty result).
     * Registered only when `settings.resourcesSubscribe` is on, so the `resources.subscribe`
-    * capability stays honest. The core does not yet push `notifications/resources/updated`.
+    * capability stays honest. `McpServer.notifyResourceUpdated(uri)` sends
+    * `notifications/resources/updated` to the sessions subscribed to `uri` ([[ChangeHub]]).
     */
   val resourcesSubscribe: RequestHandler[R] = (session, params) =>
     for
@@ -370,13 +428,41 @@ final class Builtins[R](
 
   // ---- subscriptions ----
 
+  /** `subscriptions/listen` (MCP 2026-07-28, "Subscriptions"): acknowledge the filters this server
+    * honours, then stay open and write the notifications they ask for.
+    *
+    * What is acknowledged — "the subset the server agreed to honor" — is what the server's
+    * `changeNotifications` settings turned on: a list-changed flag whose capability is declared;
+    * resource URIs that name a resource or match a template, when `resourceSubscriptions` is on;
+    * the ids of known tasks, when tasks are enabled and the client declared the extension. Entries
+    * beyond `limits.maxSubscriptionsPerSession` (per kind) or `maxSubscribedChars` are left out of
+    * the acknowledgement. Only what was acknowledged is ever sent ("The server MUST NOT send
+    * notification types the client has not explicitly requested").
+    *
+    * A request with nothing acknowledged is not a listener: it is acknowledged and parked, as every
+    * `subscriptions/listen` was before the publishers existed. Otherwise it is registered with the
+    * server's [[ListenerRegistry]] BEFORE the acknowledgement is sent — a change published from
+    * then on is pending for it — and the acknowledgement is the first message, so nothing precedes
+    * it on the subscription. Registration and removal are one acquire/release: the entry is gone
+    * however the request ends (the HTTP stream closing, `notifications/cancelled`, stdin EOF, the
+    * server ending it).
+    *
+    * Publishers never wait for this stream. They mark a topic as pending; this fiber writes one
+    * notification per pending topic, so a stream that is slow is told once about each thing that
+    * changed meanwhile. On stdio the write waits for the stdout writer (`Session.outbound` applies
+    * back-pressure). On HTTP the request's reply queue is unbounded, so its backlog is checked
+    * before each batch: when the transport has `limits.maxOutboundMessages` messages it has not
+    * taken, the client is not reading and the subscription is ended with its result (below).
+    *
+    * The request's result is the spec's graceful closure: `resultType: "complete"` with the
+    * subscription id in `_meta`. It is sent when the server ends the subscription itself. At stdin
+    * EOF there is nobody to read it, and the handler ends without a reply.
+    */
   val subscriptionsListen: RequestHandler[R] = (session, params) =>
     for
       req <- decodeParams[SubscriptionsListenRequestParams](params, "subscriptions/listen")
       // SEP-2663 ("Task Status Notifications"): a client that asks for task status notifications
-      // without declaring the Tasks extension on the request MUST get -32021. A declaring client
-      // is acknowledged with no task ids: pushing `notifications/tasks` is optional and this
-      // server does not, so tasks are polled with `tasks/get`.
+      // without declaring the Tasks extension on the request MUST get -32021.
       context <- session.currentRequestContext
       _ <- ZIO
         .fail(TaskMiddleware.missingTasksCapability)
@@ -389,39 +475,158 @@ final class Builtins[R](
       )
       subscriptionId = requestId.toJsonAST.getOrElse(Json.Null)
       requested = req.notifications
-      supportsResourceSubscriptions = modernCapabilities.resources
-        .flatMap(_.subscribe)
-        .contains(true)
+      enabled = changeHub.map(_.settings)
+      listFlag = (asked: Option[Boolean], on: Boolean) => asked.filter(wanted => wanted && on)
+      budget = new SubscriptionBudget(
+        limits.maxSubscriptionsPerSession,
+        enabled.fold(0)(_.maxSubscribedChars)
+      )
       agreed = SubscriptionFilter(
-        toolsListChanged = requested.toolsListChanged.filter(_ => false),
-        promptsListChanged = requested.promptsListChanged.filter(_ => false),
-        resourcesListChanged = requested.resourcesListChanged.filter(_ => false),
+        toolsListChanged = listFlag(
+          requested.toolsListChanged,
+          enabled.exists(_.tools) && modernCapabilities.tools.isDefined
+        ),
+        promptsListChanged = listFlag(
+          requested.promptsListChanged,
+          enabled.exists(_.prompts) && modernCapabilities.prompts.isDefined
+        ),
+        resourcesListChanged = listFlag(
+          requested.resourcesListChanged,
+          enabled.exists(_.resources) && modernCapabilities.resources.isDefined
+        ),
         resourceSubscriptions = requested.resourceSubscriptions
-          .filter(_ => supportsResourceSubscriptions)
-          .map(
-            // Over-long URIs are silently not acknowledged — the matcher never sees them.
-            _.filter(uri =>
-              uri.length <= limits.maxUriChars &&
-                (resourceManager.getResourceDefinition(uri).isDefined ||
-                  resourceManager.findMatchingTemplate(uri).isDefined)
+          .filter(_ => modernCapabilities.resources.flatMap(_.subscribe).contains(true))
+          .map(uris =>
+            budget.admit(
+              // Over-long URIs are silently not acknowledged — the matcher never sees them.
+              uris.filter(uri =>
+                uri.length <= limits.maxUriChars &&
+                  (resourceManager.getResourceDefinition(uri).isDefined ||
+                    resourceManager.findMatchingTemplate(uri).isDefined)
+              )
             )
           )
           .filter(_.nonEmpty)
       )
-      notificationParams = SubscriptionsAcknowledgedNotificationParams(
-        notifications = agreed,
-        _meta = Some(Map("io.modelcontextprotocol/subscriptionId" -> subscriptionId))
+      // `notifications/tasks` (SEP-2663): optional, and offered for the ids that name a task now.
+      // The client declared the extension, or it was refused above.
+      taskIds <- (taskSnapshot.filter(_ => changeHub.isDefined), requestedTaskIds(params)) match
+        case (Some(snapshot), ids) if ids.nonEmpty =>
+          ZIO.filter(budget.admit(ids))(id => snapshot(id).map(_.isDefined))
+        case _ => ZIO.succeed(Nil)
+      acknowledgement = JsonRpcMessage.Notification(
+        NotificationMethods.SubscriptionsAcknowledged,
+        Some(acknowledged(agreed, taskIds, subscriptionId))
       )
-      _ <- session.send(
-        com.tjclp.fastmcp.jsonrpc.JsonRpcMessage.Notification(
-          NotificationMethods.SubscriptionsAcknowledged,
-          notificationParams.toJsonAST.toOption
-        )
-      )
-      // The subscription lasts as long as the request's transport. On stdio that ends at stdin
-      // EOF: the handler owes no reply, so it ends there instead of holding the EOF drain.
-      result <- session.awaitInboundClosed *> ZIO.interrupt
+      topics = Set
+        .newBuilder[Topic]
+        .addAll(agreed.toolsListChanged.map(_ => Topic.ToolsList))
+        .addAll(agreed.promptsListChanged.map(_ => Topic.PromptsList))
+        .addAll(agreed.resourcesListChanged.map(_ => Topic.ResourcesList))
+        .addAll(agreed.resourceSubscriptions.getOrElse(Nil).map(Topic.resource))
+        .addAll(taskIds.map(Topic.task))
+        .result()
+      result <- changeHub match
+        case Some(hub) if topics.nonEmpty =>
+          listen(hub, session, topics, taskIds, acknowledgement, subscriptionId)
+        case _ =>
+          // Nothing to deliver. The subscription lasts as long as the request's transport. On
+          // stdio that ends at stdin EOF: the handler owes no reply, so it ends there instead of
+          // holding the EOF drain.
+          session.send(acknowledgement) *> session.awaitInboundClosed *> ZIO.interrupt
     yield result
+
+  private def requestedTaskIds(params: Json): List[String] =
+    JsonFields
+      .get(params, "notifications")
+      .flatMap(JsonFields.get(_, "taskIds"))
+      .collect { case Json.Arr(ids) => ids.collect { case Json.Str(id) => id }.toList }
+      .getOrElse(Nil)
+
+  /** The acknowledgement's params: the agreed filter (plus `taskIds`, which is the extension's
+    * field and not part of the base filter type) and the subscription id.
+    */
+  private def acknowledged(agreed: SubscriptionFilter, taskIds: List[String], id: Json): Json =
+    val filter = agreed.toJsonAST.toOption.collect { case Json.Obj(fields) => fields }
+    val tasks =
+      if taskIds.isEmpty then Chunk.empty
+      else Chunk("taskIds" -> Json.Arr(taskIds.map(Json.Str(_))*))
+    Json.Obj(
+      "notifications" -> Json.Obj(filter.getOrElse(Chunk.empty) ++ tasks),
+      "_meta" -> ChangeHub.subscriptionMeta(id)
+    )
+
+  private def listen(
+      hub: ChangeHub,
+      session: Session,
+      topics: Set[Topic],
+      taskIds: List[String],
+      acknowledgement: JsonRpcMessage,
+      subscriptionId: Json
+  ): ZIO[R, McpError, Json] =
+    ZIO.acquireReleaseWith(hub.registry.open(session.clientKey, topics))(opened =>
+      ZIO.foreachDiscard(opened.toOption)(hub.registry.close)
+    ) {
+      case Left(refusal) => ZIO.fail(ChangeHub.listenerRefused(refusal))
+      case Right(listener) =>
+        // A task named in the filter is reported once at the start: its status as of now. A task
+        // that changed between its handle and this request would otherwise never be reported.
+        val initial = ZIO.foreachDiscard(taskIds)(id => listener.offer(Topic.task(id)))
+        // Stdin EOF: nothing more can be read, and no reply is owed. `forkDaemon`, like every
+        // fiber of a request (no weak reference to a parent); stopped with the request.
+        (session.awaitInboundClosed *> listener.end(Listener.End.Abrupt)).forkDaemon.flatMap {
+          watcher =>
+            (session.send(acknowledgement) *> initial *> forward(session, listener, subscriptionId))
+              // Signalled, not awaited: the watcher has nothing to finish.
+              .ensuring(ZIO.fiberIdWith(id => watcher.interruptAsFork(id)))
+        }
+    }
+
+  /** Write what becomes pending until the subscription ends. */
+  private def forward(session: Session, listener: Listener, subscriptionId: Json): UIO[Json] =
+    listener.take.flatMap {
+      case Left(Listener.End.Abrupt) => ZIO.interrupt
+      case Left(Listener.End.Graceful) => ZIO.succeed(ChangeHub.closure(subscriptionId))
+      case Right(batch) =>
+        session.sinkBacklog.flatMap { backlog =>
+          if backlog >= limits.maxOutboundMessages then
+            ZIO
+              .logWarning(
+                s"subscriptions/listen: the client has not read $backlog messages " +
+                  s"(limits.maxOutboundMessages = ${limits.maxOutboundMessages}); the subscription " +
+                  "is ended. The client learns of later changes when it listens again."
+              )
+              .as(ChangeHub.closure(subscriptionId))
+          else
+            ZIO.foreachDiscard(batch) { topic =>
+              rendered(topic, subscriptionId).flatMap(ZIO.foreachDiscard(_)(session.send))
+            } *> forward(session, listener, subscriptionId)
+        }
+    }
+
+  /** A pending topic as the notification that is true NOW: a task is read when it is written, so
+    * what is pending for a stream never holds a task's result, and a slow stream gets the latest
+    * status only. (A notification already written and not yet read by an HTTP client does hold its
+    * result, like any reply; the backlog bound in [[forward]] counts those messages.)
+    */
+  private def rendered(topic: Topic, subscriptionId: Json): UIO[Option[JsonRpcMessage]] =
+    Topic.taskId(topic) match
+      case None => ZIO.succeed(ChangeHub.notification(topic, Some(subscriptionId)))
+      case Some(taskId) =>
+        taskSnapshot.fold(ZIO.none)(_(taskId)).map {
+          // Swept (its TTL passed) or evicted: there is no status left to report.
+          case None => None
+          case Some(task) =>
+            val fields = task match
+              case Json.Obj(values) => values
+              case _ => Chunk.empty
+            Some(
+              JsonRpcMessage.Notification(
+                Tasks.NotificationTasks,
+                Some(Json.Obj(fields :+ ("_meta" -> ChangeHub.subscriptionMeta(subscriptionId))))
+              )
+            )
+        }
 
   val promptsGet: RequestHandler[R] = (session, params) =>
     for
@@ -484,5 +689,27 @@ final class Builtins[R](
       modern.map(_.clientCapabilities).orElse(legacyCaps),
       requestMeta.orElse(modern.map(_.meta)),
       modern.flatMap(_.requestState),
-      headers
+      headers,
+      changeHub
     )
+
+/** How many resource URIs or task ids one `subscriptions/listen` request is acknowledged for: at
+  * most `maxEntries` of each kind, and `maxChars` characters over both. What does not fit is left
+  * out, in the order the client listed it; duplicates count once.
+  */
+private final class SubscriptionBudget(maxEntries: Int, maxChars: Int):
+
+  @SuppressWarnings(Array("org.wartremover.warts.Var"))
+  private var chars: Long = 0L
+
+  def admit(entries: List[String]): List[String] =
+    val kept = List.newBuilder[String]
+    val seen = scala.collection.mutable.HashSet.empty[String]
+    val it = entries.iterator
+    while it.hasNext && seen.size < maxEntries do
+      val entry = it.next()
+      if !seen.contains(entry) && chars + entry.length <= maxChars then
+        chars += entry.length
+        seen += entry
+        kept += entry
+    kept.result()

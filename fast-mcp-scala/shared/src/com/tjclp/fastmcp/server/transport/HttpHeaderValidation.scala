@@ -85,6 +85,15 @@ private[fastmcp] object HttpHeaderValidation:
       header: String => Option[String],
       toolInputSchemas: Map[String, Json]
   ): Either[McpError, Unit] =
+    validateWith(request, header, toolInputSchemas.get)
+
+  /** [[validate]] with the tool schemas as a lookup, for a server whose tools change while it runs.
+    */
+  private[fastmcp] def validateWith(
+      request: JsonRpcMessage.Request,
+      header: String => Option[String],
+      toolInputSchemas: String => Option[Json]
+  ): Either[McpError, Unit] =
     for
       _ <- matchRequired(header("mcp-method"), request.method, "Mcp-Method", decode = false)
       _ <- validateName(request, header)
@@ -141,7 +150,7 @@ private[fastmcp] object HttpHeaderValidation:
   private def validateToolHeaders(
       request: JsonRpcMessage.Request,
       header: String => Option[String],
-      schemas: Map[String, Json]
+      schemas: String => Option[Json]
   ): Either[McpError, Unit] =
     if request.method != "tools/call" then Right(())
     else
@@ -151,7 +160,7 @@ private[fastmcp] object HttpHeaderValidation:
       val args = request.params
         .flatMap(JsonFields.get(_, "arguments"))
         .collect { case Json.Obj(fields) => Json.Obj(fields*) }
-      name.flatMap(schemas.get) match
+      name.flatMap(schemas) match
         case None => Right(()) // unknown tool is classified by the router as Invalid Params
         case Some(schema) =>
           collectHeaderProperties(schema).flatMap { annotations =>
