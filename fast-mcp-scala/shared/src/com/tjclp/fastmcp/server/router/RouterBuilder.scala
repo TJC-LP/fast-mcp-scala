@@ -2,7 +2,7 @@ package com.tjclp.fastmcp.server.router
 
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.core.wire.Implementation
-import com.tjclp.fastmcp.server.{CompletionHandler, McpServerSettings, ServerClock}
+import com.tjclp.fastmcp.server.{CompletionHandler, McpExtension, McpServerSettings, ServerClock}
 import com.tjclp.fastmcp.server.manager.{PromptManager, ResourceManager, TaskManager, ToolManager}
 import com.tjclp.fastmcp.server.skills.SkillRegistry
 
@@ -77,8 +77,13 @@ object RouterBuilder:
       skillRegistry
     )
 
-  /** [[build]] with the router's clock stated ([[McpRouter.clock]]). A `taskManager` passed here
-    * should have been built on the same clock.
+  /** [[build]] with the router's clock stated ([[McpRouter.clock]]) and the registered extensions.
+    * A `taskManager` passed here should have been built on the same clock; the caller has checked
+    * `extensions` with [[ExtensionSupport.registrationProblem]] (`McpServer.extension` does).
+    *
+    * The public [[build]] does not take extensions: `RouterBuilder.build[Any]` is used as a
+    * 12-argument function value by code compiled against 1.1.0 - 1.2.0
+    * (`downstream.SourceCompatibilityTest`), and a thirteenth parameter would not compile there.
     */
   private[fastmcp] def buildOn[R](
       clock: ServerClock,
@@ -93,7 +98,8 @@ object RouterBuilder:
       validator: SchemaValidator,
       extraMiddlewares: List[Middleware[R]],
       hooks: ServerHooks[R],
-      skillRegistry: Option[SkillRegistry[R]]
+      skillRegistry: Option[SkillRegistry[R]],
+      extensions: List[McpExtension[R]] = Nil
   ): McpRouter[R] =
     val tasksOn = settings.tasks.enabled && taskManager.isDefined
 
@@ -142,8 +148,16 @@ object RouterBuilder:
 
     val listChanged = false // dynamic list-change notifications not implemented yet
 
+    val extensionDeclarations = ExtensionSupport.declarations(extensions)
+
     val capabilities =
-      McpRouter.deriveCapabilities(methods, tasksOn, resourcesSubscribe, listChanged)
+      McpRouter.deriveCapabilities(
+        methods,
+        tasksOn,
+        resourcesSubscribe,
+        listChanged,
+        extensionDeclarations
+      )
     val modernCapabilities = McpRouter.toModernCapabilities(capabilities, tasksOn)
 
     val builtins = new Builtins[R](
@@ -166,8 +180,9 @@ object RouterBuilder:
     val taskHandlers = taskManager.map(tm => new TaskHandlers[R](tm))
 
     // Map each registered method to its built-in handler.
+    // Extension methods first: a built-in of the same name, which registration refuses, would win.
     val requestHandlers: Map[String, RequestHandler[R]] =
-      Map(
+      ExtensionSupport.requestHandlers(extensions) ++ Map(
         Methods.ServerDiscover -> builtins.discover,
         Methods.SubscriptionsListen -> builtins.subscriptionsListen,
         Methods.Ping -> builtins.ping,
@@ -241,5 +256,6 @@ object RouterBuilder:
       resourcesSubscribe = resourcesSubscribe,
       listChanged = listChanged,
       limits = settings.limits,
-      clock = clock
+      clock = clock,
+      extensionDeclarations = extensionDeclarations
     )

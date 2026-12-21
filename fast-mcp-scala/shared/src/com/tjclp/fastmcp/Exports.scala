@@ -102,6 +102,7 @@ export server.{
   HttpRouteResponse,
   LimitSettings,
   McpContext,
+  McpExtension,
   McpServer,
   McpServerApp,
   McpServerCore,

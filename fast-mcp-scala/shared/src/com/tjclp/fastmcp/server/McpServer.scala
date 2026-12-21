@@ -70,6 +70,10 @@ final class McpServer[R](
   private val completionRef =
     new java.util.concurrent.atomic.AtomicReference[Option[CompletionHandler[R]]](None)
 
+  // Registered extensions, in registration order; read when the router is built.
+  private val extensionsRef =
+    new java.util.concurrent.atomic.AtomicReference[Vector[McpExtension[R]]](Vector.empty)
+
   // --- Registration (the trait's overloads delegate to these four abstracts) ---
 
   override def tool[R1 >: R](
@@ -146,6 +150,25 @@ final class McpServer[R](
       this
     }
 
+  /** Register an extension: its declaration joins `capabilities.extensions` and its methods are
+    * routed. Check and insertion are one step, so two registrations cannot both take an identifier
+    * or a method name.
+    */
+  override def extension(extension: McpExtension[R]): ZIO[Any, Throwable, McpServerCore[R]] =
+    ZIO.suspendSucceed {
+      @scala.annotation.tailrec
+      def register(): Option[String] =
+        val current = extensionsRef.get()
+        router.ExtensionSupport.registrationProblem(current, extension) match
+          case Some(problem) => Some(problem)
+          case None =>
+            if extensionsRef.compareAndSet(current, current :+ extension) then None
+            else register()
+      register() match
+        case Some(problem) => ZIO.fail(new IllegalArgumentException(problem))
+        case None => ZIO.succeed(this)
+    }
+
   override def toolInputValidation: Map[String, ToolInputValidation] =
     toolManager.inputValidationReport
 
@@ -207,7 +230,8 @@ final class McpServer[R](
         validator = SchemaValidator.permissive,
         extraMiddlewares = Nil,
         hooks = ServerHooks.noop[R],
-        skillRegistry = Some(skillRegistry)
+        skillRegistry = Some(skillRegistry),
+        extensions = extensionsRef.get().toList
       )
       (router, tm)
     }

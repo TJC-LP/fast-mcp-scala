@@ -74,6 +74,20 @@ open class McpContext private[fastmcp] (
   /** The client's per-request capabilities, or the legacy initialized capabilities, if known. */
   def getClientCapabilities: Option[ClientCapabilities] = clientCapabilitiesSnapshot
 
+  /** The settings object the client declared for the extension `id`
+    * (`capabilities.extensions[id]`), exactly as it sent it: from the request's own capabilities on
+    * 2026-07-28, from the capabilities negotiated at `initialize` on a legacy session. `None` when
+    * the client did not declare the extension, or when nothing is known about the client.
+    *
+    * This reads the declaration only. Whether the client's `revision` is the one a registered
+    * extension implements is [[McpExtension.enabledFor]].
+    */
+  def clientExtension(id: String): Option[Json] =
+    clientCapabilitiesSnapshot.flatMap(_.extensions).flatMap(_.get(id))
+
+  /** Whether the client declared the extension `id`; see [[clientExtension]]. */
+  def clientDeclaresExtension(id: String): Boolean = clientExtension(id).isDefined
+
   /** The request's complete `_meta` object. This preserves extension fields and the W3C
     * `traceparent`, `tracestate`, and `baggage` propagation keys defined by MCP 2026-07-28.
     */
