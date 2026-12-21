@@ -228,21 +228,12 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
       uri: String,
       context: Option[McpContext]
   ): ZIO[R, Throwable, (Option[String], String | Array[Byte])] =
-    readResourceWithMeta(uri, context).map((mime, body, _) => (mime, body))
-
-  /** [[readResourceWithMime]] plus the `_meta` of the contents item: the `contentsMeta` of the
-    * static resource or template that served the body, `None` for a mounted tree.
-    */
-  def readResourceWithMeta(
-      uri: String,
-      context: Option[McpContext]
-  ): ZIO[R, Throwable, (Option[String], String | Array[Byte], Option[Map[String, Json]])] =
     Option(staticResources.get(uri)) match
       case Some((definition, handler)) =>
         handler()
           .mapBoth(
             e => new ResourceAccessError(s"Error accessing static resource '$uri'", Some(e)),
-            body => (definition.mimeType, body, definition.contentsMeta)
+            body => (definition.mimeType, body)
           )
       case None =>
         val fromSources: ZIO[R, Throwable, Option[(Option[String], String | Array[Byte])]] =
@@ -258,7 +249,7 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
               case (None, _) => ZIO.none
             }
         fromSources.flatMap {
-          case Some((mime, body)) => ZIO.succeed((mime, body, None))
+          case Some(found) => ZIO.succeed(found)
           case None =>
             findMatchingTemplate(uri) match
               case Some((_, definition, handler, params)) =>
@@ -278,11 +269,31 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
                       val declared = body match
                         case _: Array[Byte] => definition.mimeType.filterNot(_ == "text/plain")
                         case _ => definition.mimeType
-                      (declared, body, definition.contentsMeta)
+                      (declared, body)
                   )
               case None =>
                 ZIO.fail(new ResourceNotFoundError(uri))
         }
+
+  /** [[readResourceWithMime]] plus the `_meta` of the contents item ([[contentsMetaOf]]). The body
+    * is read through [[readResourceWithMime]], so a subclass that overrides that method is honoured
+    * here and on `resources/read`.
+    */
+  def readResourceWithMeta(
+      uri: String,
+      context: Option[McpContext]
+  ): ZIO[R, Throwable, (Option[String], String | Array[Byte], Option[Map[String, Json]])] =
+    readResourceWithMime(uri, context).map((mime, body) => (mime, body, contentsMetaOf(uri)))
+
+  /** The `contentsMeta` of what serves `uri`, in the resolution order of [[readResourceWithMime]]:
+    * the static resource's, `None` for a mounted tree, else the matching template's.
+    */
+  private[fastmcp] def contentsMetaOf(uri: String): Option[Map[String, Json]] =
+    Option(staticResources.get(uri)) match
+      case Some((definition, _)) => definition.contentsMeta
+      case None =>
+        if sources.get().exists(_.owns(uri)) then None
+        else findMatchingTemplate(uri).flatMap(_._2.contentsMeta)
 
 end ResourceManager
 

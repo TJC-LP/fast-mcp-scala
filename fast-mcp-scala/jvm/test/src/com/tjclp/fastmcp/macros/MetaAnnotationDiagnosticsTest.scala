@@ -98,6 +98,15 @@ class MetaAnnotationDiagnosticsTest extends AnyFunSuite:
     assert(server.toolManager.getToolDefinition("no_meta").exists(_.meta.isEmpty))
   }
 
+  test("withOutputSchema on a tool that returns StructuredToolResult is a compile-time error") {
+    val errs: List[Error] = typeCheckErrors(
+      """McpTool[downstream.MetaArgs, com.tjclp.fastmcp.core.StructuredToolResult](name = "t")(a =>
+           zio.ZIO.succeed(downstream.MetaContracts.built(a.q))
+         ).withOutputSchema"""
+    )
+    assertSomeMessageContains(errs, "returns StructuredToolResult", "withOutputSchemaOf[A]")
+  }
+
   test("metaLiteralProblem: only an object passes, everything else is named") {
     assert(MacroUtils.metaLiteralProblem("@Tool(meta)", """{"a":{"b":[1]}}""").isEmpty)
     assert(MacroUtils.metaLiteralProblem("@Tool(meta)", "{}").isEmpty)

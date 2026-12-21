@@ -7,6 +7,9 @@ import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.core.StructuredToolResult
 
 case class MetaArgs(q: String)
+
+/** What `MetaContracts.built` puts in `structured`. */
+case class MetaPayload(q: String)
 case class MetaItem(id: String)
 
 /** Registrations that state no `_meta`: what they put on the wire is pinned byte for byte by
@@ -115,6 +118,11 @@ object MetaContracts:
   val resultTool: McpTool[MetaArgs, StructuredToolResult] =
     McpTool[MetaArgs, StructuredToolResult](name = "meta_typed_result")(a => built(a.q))
 
+  /** Result `_meta` and an `outputSchema` together: the schema is the payload's. */
+  val schemaResultTool: McpTool[MetaArgs, StructuredToolResult] =
+    McpTool[MetaArgs, StructuredToolResult](name = "meta_typed_schema")(a => built(a.q))
+      .withOutputSchemaOf[MetaPayload]
+
   val static: McpStaticResource =
     McpStaticResource(uri = "metac://static")("typed meta text")
       .withMeta(str("com.example/kind" -> "static"))
@@ -144,5 +152,5 @@ object MetaContracts:
 
   def register(server: McpServer[Any]): Task[Unit] =
     (server.tool(tool) *> server.tool(envTool) *> server.tool(emptyMeta) *>
-      server.tool(resultTool) *> server.resource(static) *> server.resource(envStatic) *>
+      server.tool(resultTool) *> server.tool(schemaResultTool) *> server.resource(static) *> server.resource(envStatic) *>
       server.resource(template) *> server.resource(envTemplate)).unit

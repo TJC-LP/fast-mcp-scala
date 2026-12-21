@@ -235,7 +235,9 @@ val guide = McpStaticResource(uri = "docs://guide")("...")
 `withMeta` / `withContentsMeta` also exist on `McpTemplateResource` and on the environment-aware
 forms, and each call replaces what was set before. A typed tool sets a result's `_meta` by
 returning a `StructuredToolResult` (`McpTool[In, StructuredToolResult]`), which is sent as the
-handler built it. The same fields are on `ToolDefinition` (`meta`) and `ResourceDefinition`
+handler built it. Such a tool advertises an `outputSchema` with `.withOutputSchemaOf[A]`, where `A`
+is the type it encodes into `structured`; `.withOutputSchema` is a compile-time error there, because
+it would describe the wrapper and not the payload. The same fields are on `ToolDefinition` (`meta`) and `ResourceDefinition`
 (`meta`, `contentsMeta`) for the programmatic API.
 
 A literal that is not JSON, or is not a JSON object, is a compile-time error, and so is a

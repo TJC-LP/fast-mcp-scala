@@ -65,7 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Source: a pattern that names every field of one of the three case classes needs one more
   position, e.g. `case StructuredToolResult(content, structured, _)`.
 - A typed `McpTool` whose `Out` is `StructuredToolResult` is now passed through as the result,
-  whatever `McpEncoder[StructuredToolResult]` is in scope.
+  whatever `McpEncoder[StructuredToolResult]` is in scope. `.withOutputSchema` on such a tool is
+  now a compile-time error (its derived schema described the wrapper, which is no longer what is
+  sent); `.withOutputSchemaOf[A]` advertises the schema of the payload type `A` instead.
 
 
 ## [1.2.0] - 2026-12-11

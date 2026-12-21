@@ -275,6 +275,56 @@ class UserMetaSpec extends AsyncFunSuite:
     }
   }
 
+  test("withOutputSchemaOf: result _meta and an outputSchema of the payload, which structuredContent matches") {
+    val params = """"name":"meta_typed_schema","arguments":{"q":"x"}"""
+    run(
+      for
+        r <- metaRouter
+        listed <- modern(r, "tools/list", "")
+        called <- modern(r, "tools/call", params)
+      yield (listed, called)
+    ).map { (listed, called) =>
+      val schema = at(entry(listed, "tools", "name", "meta_typed_schema"), "outputSchema")
+      // The payload's schema, not the wrapper's (`content` / `structured` / `meta`).
+      assert(members(at(schema, "properties")).keySet == Set("q"), schema.toJson)
+      assert(at(result(called), "structuredContent") == Json.Obj("q" -> Json.Str("x")))
+      assert(members(at(result(called), "_meta")).get("com.example/trace") == Some(Json.Str("x")))
+    }
+  }
+
+  test("resources/read goes through an overridden ResourceManager.readResourceWithMime") {
+    val manager = new com.tjclp.fastmcp.server.manager.ResourceManager[Any]:
+      override def readResourceWithMime(uri: String, context: Option[McpContext]) =
+        super.readResourceWithMime(uri, context).map((mime, _) => (mime, "overridden"))
+    val server = McpServer("Meta", "0.1.0", settings)
+    run(
+      for
+        _ <- manager.addResource(
+          "metao://static",
+          () => ZIO.succeed("original"),
+          ResourceDefinition(
+            uri = "metao://static",
+            name = Some("o"),
+            description = None,
+            contentsMeta = Some(Map("com.example/csp" -> Json.Str("strict")))
+          )
+        )
+        router = RouterBuilder.build[Any](
+          serverInfo = core.wire.Implementation(name = "Meta", version = "0.1.0"),
+          instructions = None,
+          toolManager = server.toolManager,
+          promptManager = server.promptManager,
+          resourceManager = manager,
+          settings = settings
+        )
+        reply <- modern(router, "resources/read", """"uri":"metao://static"""")
+      yield reply
+    ).map { reply =>
+      assert(reply.contains(""""text":"overridden""""), reply)
+      assert(reply.contains("com.example/csp"), reply)
+    }
+  }
+
   test("McpTool[In, StructuredToolResult] passes the handler's result through: content, structured, meta") {
     run(
       for

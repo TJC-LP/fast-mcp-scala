@@ -567,6 +567,15 @@ final case class McpTool[In, Out] private (
   def withOutputSchema(using provider: ToolOutputSchemaProvider[Out]): McpTool[In, Out] =
     copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
 
+  /** Advertise the derived `outputSchema` of `A` for a handler whose `Out` is not the payload type:
+    * a tool that returns a [[StructuredToolResult]] to set the result's `_meta` puts an encoded `A`
+    * in `structured`, and this is the schema that payload conforms to. The handler is responsible
+    * for that; [[withOutputSchema]] is refused for such a tool because it would describe the
+    * wrapper.
+    */
+  def withOutputSchemaOf[A](using provider: ToolOutputSchemaProvider[A]): McpTool[In, Out] =
+    copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
+
   /** Set the tool's `_meta`, written on its `tools/list` entry for protocol revisions from
     * 2025-06-18 (older revisions have no `Tool._meta`). Replaces any meta set before.
     */
@@ -600,6 +609,10 @@ object McpTool:
       * [[McpTool.withOutputSchema]]).
       */
     def withOutputSchema(using provider: ToolOutputSchemaProvider[Out]): WithEnv[In, Out, R] =
+      copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
+
+    /** Advertise the derived `outputSchema` of `A` (see [[McpTool.withOutputSchemaOf]]). */
+    def withOutputSchemaOf[A](using provider: ToolOutputSchemaProvider[A]): WithEnv[In, Out, R] =
       copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
 
     /** Set the tool's `_meta` on its `tools/list` entry (see [[McpTool.withMeta]]). */

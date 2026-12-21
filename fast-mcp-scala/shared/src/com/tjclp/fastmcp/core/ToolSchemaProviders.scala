@@ -34,6 +34,17 @@ object ToolSchemaProviders:
     * a collection / an enum is a compile-time error (wrap it in a case class); `Unit` derives the
     * empty object and `McpEncoder[Unit]` emits the conforming `{}`.
     */
+  /** A handler that returns a [[StructuredToolResult]] is passed through as built, so the schema of
+    * that wrapper (`content`, `structured`, `meta`) would describe nothing the tool sends.
+    */
+  inline given structuredToolResultHasNoOutputSchema
+      : ToolOutputSchemaProvider[StructuredToolResult] =
+    scala.compiletime.error(
+      "withOutputSchema cannot derive a schema for a tool that returns StructuredToolResult: " +
+        "the result is sent as built, and `structuredContent` is its `structured` payload, not " +
+        "the wrapper. Use `.withOutputSchemaOf[A]`, where `A` is the type encoded into `structured`."
+    )
+
   inline given [A]: ToolOutputSchemaProvider[A] =
     ToolOutputSchemaProvider.instance(
       wire.ToolOutputSchema.unsafeFromJsonString(JsonSchemaMacro.schemaForToolOutput[A].toJson)
