@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Skills: `resources/directory/read` carries `ttlMs` and `cacheScope`.** The extension's page
+  (ext-skills `specification/beta/skills.mdx`, since its 2026-10-15 revision) makes
+  `ReadResourceDirectoryResult` a `CacheableResult`, so both fields are required on a 2026-07-28
+  request. They take `SkillSettings.ttlMs` / `cacheScope`, as on `skills/list` and `skills/get`;
+  a legacy session gets neither, like every other list. 1.1.0 to 1.2.0 sent neither field.
+
 ### Added
+
+- **`Skill._meta`** (optional, same revision of the page): a `SkillProvider` can attach metadata
+  to an entry; keys of the extension use the `io.modelcontextprotocol.skills/` prefix. Absent on
+  the wire when unset.
 
 - **A registry for MCP extensions: `McpExtension`** (SEP-2133). Until now the two extensions the
   library supports, Tasks and Skills, were wired in, and a server could not add one. An
@@ -27,7 +39,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client declared for an extension, from the request's capabilities on 2026-07-28 and from the
   negotiated capabilities on a legacy session. Any handler can call them, a tool included.
 
+### Changed
+
+- The Skills extension is pinned to `specification/beta/skills.mdx` (SEP-3392 classified it as
+  Beta; identifier and wire are unchanged). Pins and the diff since the last one:
+  `docs/skills-conformance.md`.
+- Conformance harness `0.2.0` (was `0.2.0-alpha.12`). Its active suite now targets 2026-07-28
+  unless told otherwise, so the `active` mode of `scripts/conformance.sh` passes
+  `--spec-version 2025-11-25` and still runs the same 31 scenarios / 73 checks at the legacy wire.
+
 ### Compatibility
+
+- Binary compatible with 1.0.0 to 1.2.0. `Skill` and `ReadResourceDirectoryResult` keep their
+  3-field constructor, `apply` and `copy` as hidden forwarders.
 
 - Binary compatible with 1.0.0 - 1.2.0. `McpServerCore.extension` is a new member with a default
   implementation, so an implementation compiled against an earlier release still links; the
@@ -36,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were.
 - A server that registers no extension sends the same capabilities as before, byte for byte, and
   the Tasks and Skills declarations and the Tasks `-32021` are unchanged.
+
 
 ## [1.2.0] - 2026-12-11
 
