@@ -22,6 +22,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consumers of this release should link with Scala Native 0.5.14 or newer**
   (`def scalaNativeVersion = "0.5.14"` in Mill, `//> using nativeVersion 0.5.14` in scala-cli).
   0.5.14 needs LLVM/Clang 15 or newer (17+ recommended).
+- Binary compatible with 1.0.0 - 1.2.0. `McpServerCore.extension` is a new member with a default
+  implementation, so an implementation compiled against an earlier release still links; the
+  default fails with an `UnsupportedOperationException` naming the implementation, and `McpServer`
+  implements it. No public signature changed: `RouterBuilder.build` and `Builtins` are as they
+  were.
+- A server that registers no extension sends the same capabilities as before, byte for byte, and
+  the Tasks and Skills declarations and the Tasks `-32021` are unchanged.
+- Binary compatible with 1.0.0 to 1.2.0. `ToolDefinition`, `ResourceDefinition` and
+  `StructuredToolResult` gained fields at the end, and `@Tool` / `@Resource` gained parameters at
+  the end; the previous constructors, `apply` and `copy` remain as hidden forwarders, so code
+  compiled against a release (macro expansions included) links unchanged.
+- Source: a pattern that names every field of one of the three case classes needs one more
+  position, e.g. `case StructuredToolResult(content, structured, _)`.
+- A typed `McpTool` whose `Out` is `StructuredToolResult` is now passed through as the result,
+  whatever `McpEncoder[StructuredToolResult]` is in scope. `.withOutputSchema` on such a tool is
+  now a compile-time error (its derived schema described the wrapper, which is no longer what is
+  sent); `.withOutputSchemaOf[A]` advertises the schema of the payload type `A` instead.
+- Binary compatible with 1.0.0 to 1.2.0 (MCP Apps). `ResourceDefinition` gained a last field,
+  `listed`; its 6-field constructor, `apply` and `copy` remain as the hidden forwarders listed
+  above, and a pattern that names every field of it needs a position for `listed`. Everything
+  else is new methods and new types.
+- A server with no UI resource and no tool with `_meta.ui.resourceUri` declares nothing new and
+  sends the same payloads as before, byte for byte.
 
 ### Fixed
 
@@ -53,6 +76,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run failed with an `EOFException` before its first test). Build only.
 
 ### Added
+
+- **MCP Apps: the server side of `io.modelcontextprotocol/ui`** (SEP-1865, stable revision
+  2026-01-26; TJC-7020). A tool can have an interactive view that a host renders in a sandboxed
+  iframe. On the JVM, Bun and Scala Native, over stdio and HTTP, on both protocol paths. Guide:
+  [docs/apps.md](docs/apps.md); pinned revision and requirement-to-test matrix:
+  [docs/apps-conformance.md](docs/apps-conformance.md).
+  - `McpUiResource(uri, name, description, ui)(html)` builds the view: an ordinary
+    `McpStaticResource` with a `ui://` URI (anything else throws), the MIME type
+    `text/html;profile=mcp-app`, and `_meta.ui` on the contents item `resources/read` returns.
+    `McpUiResourceMeta` types that metadata: `csp` (`McpUiResourceCsp`), `permissions`
+    (`McpUiResourcePermissions`), `domain`, `prefersBorder`. `McpUiResource.withEnv[R]` is the
+    environment-aware form.
+  - `McpTool#withUi(resourceUri, visibility*)`, also on `McpTool.WithEnv`, writes
+    `_meta.ui.resourceUri` and, when given, `_meta.ui.visibility` (`McpUiVisibility.Model` /
+    `App`) on the tool's `tools/list` entry; `withUi(McpUiToolMeta)` takes the whole value.
+    `McpStaticResource#withUi(McpUiResourceMeta)` does the same for a resource built by hand.
+    **`withUi` merges** into the `_meta` already set, where `withMeta` and `withContentsMeta`
+    replace it: call `withUi` last. The annotation path uses `@Tool(meta = ...)` and
+    `@Resource(mimeType = ..., contentsMeta = ...)`.
+  - A tool whose `_meta.ui.resourceUri` names no resource of the server, a resource of another
+    MIME type, or a URI outside `ui://` fails `runStdio()` / `runHttp()` with an
+    `IllegalArgumentException` ("Resource MUST exist on the server"). The check runs when the
+    router is built, so the tool and the resource may be registered in either order.
+  - `McpContext.clientSupportsUi` and `clientUiMimeTypes` read the client's declaration
+    (`mimeTypes`), so a tool can answer a client without views in text.
+  - The server declares `"io.modelcontextprotocol/ui": {}` under `capabilities.extensions`, in
+    `server/discover` and the legacy `initialize` result, when it has a UI resource or a tool
+    with `_meta.ui.resourceUri`. The identifier cannot be registered with `server.extension`.
+  - Not enforced by the server, by the specification's design: tool visibility, the sandbox and
+    the Content Security Policy are the host's. Draft-only fields (`entrypoints`, display modes)
+    and the deprecated flat `ui/resourceUri` key are not written.
+  - Example: `examples/AppsServer.scala` (shared, all three platforms).
+- **`McpStaticResource#unlisted`** (also on `WithEnv`) and **`ResourceDefinition.listed`**: a
+  resource or template with `listed = false` is left out of `resources/list` /
+  `resources/templates/list` and still served by `resources/read`. MCP Apps allows it for a view
+  that hosts find through its tool.
 
 - **`Skill._meta`** (optional, same revision of the page): a `SkillProvider` can attach metadata
   to an entry; keys of the extension use the `io.modelcontextprotocol.skills/` prefix. Absent on
@@ -111,24 +170,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apply (this build has no TypeScript modules); `js/bun.lock` and `conformance/bun.lock` are
   unchanged and still pass frozen installs. Build tooling only: nothing in the published
   artifacts changes apart from the Scala.js version above.
-
-- Binary compatible with 1.0.0 - 1.2.0. `McpServerCore.extension` is a new member with a default
-  implementation, so an implementation compiled against an earlier release still links; the
-  default fails with an `UnsupportedOperationException` naming the implementation, and `McpServer`
-  implements it. No public signature changed: `RouterBuilder.build` and `Builtins` are as they
-  were.
-- A server that registers no extension sends the same capabilities as before, byte for byte, and
-  the Tasks and Skills declarations and the Tasks `-32021` are unchanged.
-- Binary compatible with 1.0.0 to 1.2.0. `ToolDefinition`, `ResourceDefinition` and
-  `StructuredToolResult` gained fields at the end, and `@Tool` / `@Resource` gained parameters at
-  the end; the previous constructors, `apply` and `copy` remain as hidden forwarders, so code
-  compiled against a release (macro expansions included) links unchanged.
-- Source: a pattern that names every field of one of the three case classes needs one more
-  position, e.g. `case StructuredToolResult(content, structured, _)`.
-- A typed `McpTool` whose `Out` is `StructuredToolResult` is now passed through as the result,
-  whatever `McpEncoder[StructuredToolResult]` is in scope. `.withOutputSchema` on such a tool is
-  now a compile-time error (its derived schema described the wrapper, which is no longer what is
-  sent); `.withOutputSchemaOf[A]` advertises the schema of the payload type `A` instead.
 
 ## [1.2.0] - 2026-12-11
 

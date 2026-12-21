@@ -65,6 +65,7 @@ fast-mcp-scala/
 │   │       │   ├── Contracts.scala      # McpTool, McpPrompt, McpDecoder, McpEncoder
 │   │       │   ├── Protocol.scala       # protocol versions + JSON-RPC error codes
 │   │       │   ├── Tasks.scala          # Tasks extension (2026-07-28) + legacy task wire types
+│   │       │   ├── Apps.scala           # MCP Apps (io.modelcontextprotocol/ui): McpUiResource, _meta.ui types
 │   │       │   └── wire/                # 2026-07-28 wire shapes + compatibility-adapter shapes
 │   │       ├── jsonrpc/                 # JSON-RPC 2.0 envelope + McpError
 │   │       ├── codec/                   # DefaultDecodeContext + McpDecoders (zio-json)
@@ -73,7 +74,7 @@ fast-mcp-scala/
 │   │       │                            #   JsonSchemaMacro + MacroUtils (schema derivation)
 │   │       ├── runtime/                 # RefResolver
 │   │       ├── examples/                # cross-platform examples (HelloWorld, AnnotatedServer,
-│   │       │                            #   ContractServer, ContextEchoServer, ConformanceServer)
+│   │       │                            #   ContractServer, ContextEchoServer, AppsServer, ConformanceServer)
 │   │       └── server/
 │   │           ├── McpServer.scala      # THE server class (all platforms)
 │   │           ├── McpServerCore.scala  # abstract API the macros target
@@ -283,6 +284,32 @@ check; registration refuses duplicate ids, `ExtensionSupport.BuiltinIds`, and an
 reach the router through `RouterBuilder.buildOn` only: the public `build` is used as a 12-argument
 function value by `SourceCompatibilityTest`, so it takes no new parameter. Reference: `docs/extensions.md`.
 
+### MCP Apps (`io.modelcontextprotocol/ui`, SEP-1865)
+
+Server side of the STABLE revision 2026-01-26 (`ext-apps` commit `28501ce9`, blob `43fef209`; draft
+fields such as `entrypoints` and display modes stay out). No JSON-RPC method, no settings: a view is
+a static `ui://` resource with MIME `text/html;profile=mcp-app` and `_meta.ui` (`csp`, `permissions`,
+`domain`, `prefersBorder`) on the `resources/read` contents item ONLY; a tool links to it with
+`_meta.ui = {resourceUri, visibility}`. API in `core/Apps.scala` (root-exported): `McpApps`
+(constants), `McpUiResource(uri, name, description, ui)(html)` → an ordinary `McpStaticResource`,
+`McpUiResourceMeta` / `McpUiResourceCsp` / `McpUiResourcePermissions` / `McpUiToolMeta` /
+`McpUiVisibility`; `McpTool#withUi` and `McpStaticResource#withUi` (+ `WithEnv`);
+`McpStaticResource#unlisted` (`ResourceDefinition.listed = false`, filtered in
+`Builtins.resourcesList` / `resourcesTemplatesList`, never in `listDefinitions()`, which decides
+`hasResources`); `McpContext.clientUiMimeTypes` / `clientSupportsUi`. Rules, do not regress:
+`withUi` MERGES (`McpApps.mergeUi`: other `_meta` keys and other `ui` members kept, owned members
+replaced) while `withMeta` / `withContentsMeta` REPLACE, so `withUi` goes last; "Resource MUST
+exist" is checked in `McpServer.buildRouterWithTasksOn` (`AppsSupport.referenceProblems`, a typed
+`IllegalArgumentException` at `runStdio()` / `runHttp()`), not at registration, because
+registration order is free (`McpServerApp` registers tools first) — it reads `ToolDefinition.meta`,
+so `withMeta` and `@Tool(meta = ...)` (the annotation route; there is no `@Tool(ui = ...)`) are
+checked too; the extension is declared as `{}` on both eras only when a UI resource or a UI tool
+exists (`AppsSupport.declaration` in `RouterBuilder.buildOn`; the Apps page defines only the
+client's declaration, the server's follows the extensions overview), and its id is in
+`ExtensionSupport.BuiltinIds`; visibility is never enforced by the server (host duty); the
+deprecated flat `ui/resourceUri` key is not written. Reference: `docs/apps.md`, pins + matrix
+`docs/apps-conformance.md`.
+
 ### Tasks (experimental, off by default)
 
 MCP Tasks are the official **`io.modelcontextprotocol/tasks` extension** (MCP 2026-07-28). A client declares the extension in its per-request capabilities; the server may return a flat `resultType: "task"` bearer handle, and the client polls `tasks/get`, cancels with `tasks/cancel`, and uses `tasks/update` only when a task waits for input. `tasks/list` and `tasks/result` belong to the 2025-11-25 compatibility adapter and are rejected (`-32601`) on modern requests; a 2025-11-25 `params.task` on a modern `tools/call` is ignored (SEP-2663: never an opt-in, never an error). Modern `tasks/get|update|cancel` need the extension in the request's capabilities (`-32021` without it), take `Mcp-Name: <taskId>` over HTTP (`-32020`), and `tasks/cancel` / `tasks/update` are acknowledgements (an error only for an unknown id). Full reference: `docs/tasks.md`.
@@ -454,6 +481,7 @@ Key test classes:
 - `AnnotatedResultEncodingSpec` / `SealedHierarchySpec` (`shared/test/src/downstream`, all three platforms) / `AdtArgumentDiagnosticsTest` / `ResultRenderingTest` (JVM) - annotated results through a user-defined encoder vs the pinned 1.0 rendering, sealed-trait arguments (schema, decoding, `@jsonDiscriminator` / `@jsonHint`), the hierarchies that still need a codec
 - `OverloadBindingTest` / `OverloadNegativeTest` (JVM) and `OverloadBindingJsTest` (JS) - exact-overload binding, duplicate-registration and non-literal diagnostics
 - `JsonSchemaValidatorTest` / `ToolInputValidationTest` (JVM), `ToolInputValidationJsTest` (JS), `ToolInputValidationNativeTest` (Native) - the `inputSchema` validator (keywords, unenforced reporting, cost bounds) and its enforcement on `tools/call` (both registration paths, wire shape, opt-outs)
+- `McpAppsSpec` (`shared/test/src`, all three platforms; fixtures `downstream/AppsFixtures.scala`) - MCP Apps: the UI resource and tool `_meta.ui` on the wire (both eras), unlisted, both merge orders of `withUi` / `withMeta`, the reference check (tool first, resource first, `McpServerApp`, dangling, wrong MIME), the reserved id, the declaration and its absence, `clientSupportsUi`; `AppsRootImportTest` (the `docs/apps.md` snippets), `AppsServerExampleTest`
 - `McpExtensionSpec` (`shared/test/src`, all three platforms) - registered extensions: declaration in `server/discover` and `initialize`, dispatch on both paths, `-32601` when unregistered, the `-32021` gate, the revision rule, `McpContext.clientExtension` from a tool, registration refusals, unchanged capabilities with none registered (literals from before the registry); `ExtensionHttpHandlerTest` (`jvm-native/test`, JVM + Native) and `JsExtensionHttpTest` (Bun) - an extension method behind `Mcp-Method` on a 2026-07-28 POST, 400 for `-32021`, 404 unregistered; `ExtensionsRootImportTest` (JVM) - the `docs/extensions.md` snippets with the root import, the environment check
 - `JsServerLimitsTest` / `FromJsonAstDecodeTest` (JS), `JsonLimitsNativeTest` (Native) - limits and decode path on the other platforms
 - Skills extension: `SkillUriTest` / `Sha256AndUtf8Test` / `SkillFrontmatterReaderTest` / `SkillsWireCodecTest` / `McpSkillSnapshotTest` / `SkillVerifierTest` (core), `SkillRegistryTest` / `SkillsRouterTest` / `SkillDirectoryLoaderTest` (server), `SkillsStdioTranscriptTest` / `SkillsHttpTransportTest` (transports), `SkillsRootImportTest`, `SkillsServerExampleTest`; `SkillsConformanceTest` + `SkillsJsTest` (JS: TS SDK client over stdio, Bun stdio callbacks, Bun HTTP), `SkillsNativeTest` (Native stdio transcript)

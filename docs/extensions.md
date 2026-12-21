@@ -1,6 +1,6 @@
 # Extensions
 
-← [README](../README.md) · see also [Tasks](./tasks.md) · [Skills](./skills.md) · [Transports](./transports.md) · [Spec coverage](./spec-coverage.md)
+← [README](../README.md) · see also [Tasks](./tasks.md) · [Skills](./skills.md) · [MCP Apps](./apps.md) · [Transports](./transports.md) · [Spec coverage](./spec-coverage.md)
 
 An MCP extension (SEP-2133) is an optional addition to the protocol with an identifier of the form
 `vendor-prefix/name`, for example `com.example/echo`. A server that supports one declares it under
@@ -8,7 +8,7 @@ An MCP extension (SEP-2133) is an optional addition to the protocol with an iden
 capabilities. Extensions are off by default: nothing is declared, and none of an extension's methods
 exist, until the server registers it.
 
-fast-mcp-scala has two extensions built in ([below](#built-in-extensions)) and a registry for
+fast-mcp-scala has three extensions built in ([below](#built-in-extensions)) and a registry for
 others: `McpExtension`. It works the same on the JVM, Scala.js/Bun and Scala Native, over stdio and
 HTTP, on MCP 2026-07-28 and on legacy (`initialize`-based) sessions.
 
@@ -112,8 +112,8 @@ method cannot ask its client for input on 2026-07-28: `ctx.elicit` and its sibli
 `IllegalArgumentException`, and registers nothing, for:
 
 - an identifier that is already registered,
-- `io.modelcontextprotocol/tasks` or `io.modelcontextprotocol/skills`, which the library declares
-  itself,
+- `io.modelcontextprotocol/tasks`, `io.modelcontextprotocol/skills` or
+  `io.modelcontextprotocol/ui`, which the library declares itself,
 - a method that is a built-in MCP method (`tools/list`, `tasks/get`, ..., whether or not this
   server serves it) or that belongs to another registered extension.
 
@@ -176,8 +176,9 @@ without `requiringClient` and reads `ctx.clientExtension(id)` itself.
 | --- | --- | --- |
 | `io.modelcontextprotocol/tasks` | `TaskSettings(enabled = true)`; in `server/discover` only (legacy sessions get the 2025-11-25 `tasks` capability) | [tasks.md](./tasks.md) |
 | `io.modelcontextprotocol/skills` | a skill or provider is registered, or `SkillSettings(enabled = true)`; on both protocol paths | [skills.md](./skills.md) |
+| `io.modelcontextprotocol/ui` (MCP Apps) | the server has a UI resource or a tool with `_meta.ui.resourceUri`; on both protocol paths | [apps.md](./apps.md) |
 
-They are configured through their settings, not through `McpExtension`, and their identifiers cannot
-be registered. Their declaration and the Tasks `-32021` check go through the same internal helper as
-registered extensions (`server/router/ExtensionSupport.scala`). Neither states a `revision`, and
+They are configured through their settings or, for MCP Apps, by what is registered, not through
+`McpExtension`, and their identifiers cannot be registered. Their declaration and the Tasks `-32021` check go through the same internal helper as
+registered extensions (`server/router/ExtensionSupport.scala`). None states a `revision`, and
 Tasks accepts any declaration of its identifier, as before.
