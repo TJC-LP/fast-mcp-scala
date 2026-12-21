@@ -175,16 +175,26 @@ private[fastmcp] object ExtensionSupport:
     * list that skipped [[registrationProblem]] still cannot shadow one.
     */
   def requestHandlers[R](extensions: Iterable[McpExtension[R]]): Map[String, RequestHandler[R]] =
+    requestHandlers(extensions, None)
+
+  /** [[requestHandlers]] whose handlers can publish change notifications through their
+    * `McpContext`.
+    */
+  def requestHandlers[R](
+      extensions: Iterable[McpExtension[R]],
+      changeHub: Option[ChangeHub]
+  ): Map[String, RequestHandler[R]] =
     extensions.iterator.flatMap { extension =>
       extension.handlers.iterator.collect {
         case (name, handler) if !BuiltinMethods.contains(name) =>
-          name -> requestHandler(extension, handler)
+          name -> requestHandler(extension, handler, changeHub)
       }
     }.toMap
 
   private def requestHandler[R](
       extension: McpExtension[R],
-      handler: McpExtension.Handler[R]
+      handler: McpExtension.Handler[R],
+      changeHub: Option[ChangeHub]
   ): RequestHandler[R] =
     // What the client must send: the identifier, with the revision when the server has one.
     val required: Json = extension.revision match
@@ -214,7 +224,8 @@ private[fastmcp] object ExtensionSupport:
           modern.map(_.clientCapabilities).orElse(legacyCapabilities),
           modern.map(_.meta).orElse(legacyMeta),
           modern.flatMap(_.requestState),
-          headers
+          headers,
+          changeHub
         )
         result <- handler(params, context).mapError(McpError.fromThrowable)
       yield result

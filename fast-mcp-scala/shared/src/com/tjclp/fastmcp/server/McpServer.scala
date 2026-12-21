@@ -65,6 +65,12 @@ final class McpServer[R](
     SkillRegistry.make[R](settings.skills, backend.sha256, resourceManager.describeConflict)
   resourceManager.addSource(skillRegistry)
 
+  /** Who listens for change notifications, and which of them the settings turned on. Every router
+    * this server builds delivers through it, so a publisher reaches the clients of whichever
+    * transport is running.
+    */
+  private[fastmcp] val changeHub: router.ChangeHub = new router.ChangeHub(settings)
+
   // Optional argument-completion provider; when set, `completion/complete` is wired and the
   // `completions` capability is advertised. (Single handler, so a plain atomic holder, not a manager.)
   private val completionRef =
@@ -97,6 +103,7 @@ final class McpServer[R](
         options,
         deferTask
       )
+      .zipLeft(changeHub.toolsListChanged)
       .as(this)
 
   override def resource[R1 >: R](
@@ -105,6 +112,7 @@ final class McpServer[R](
   ): ZIO[Any, Throwable, McpServerCore[R]] =
     resourceManager
       .addStaticResource(definition.uri, handler.asInstanceOf[ResourceHandler[R]], definition)
+      .zipLeft(changeHub.resourcesListChanged)
       .as(this)
 
   override def resourceTemplate[R1 >: R](
@@ -117,6 +125,7 @@ final class McpServer[R](
         handler.asInstanceOf[ResourceTemplateHandler[R]],
         definition
       )
+      .zipLeft(changeHub.resourcesListChanged)
       .as(this)
 
   override def prompt[R1 >: R](
@@ -125,6 +134,7 @@ final class McpServer[R](
   ): ZIO[Any, Throwable, McpServerCore[R]] =
     promptManager
       .addPrompt(definition.name, handler.asInstanceOf[PromptHandler[R]], definition)
+      .zipLeft(changeHub.promptsListChanged)
       .as(this)
 
   override def promptContextual[R1 >: R](
@@ -137,6 +147,7 @@ final class McpServer[R](
         handler.asInstanceOf[ContextualPromptHandler[R]],
         definition
       )
+      .zipLeft(changeHub.promptsListChanged)
       .as(this)
 
   /** Register the `completion/complete` argument-completion provider. Advertises the `completions`
@@ -174,11 +185,17 @@ final class McpServer[R](
 
   // --- Skills (io.modelcontextprotocol/skills) ---
 
+  // Skill files are ordinary resources, and the Skills extension defines no notification of its
+  // own: a change of the catalog is a change of the resource list.
   override def skills(skills: List[McpSkill]): ZIO[Any, Throwable, McpServerCore[R]] =
-    skillRegistry.publish(skills).mapError(e => new SkillError.Exception(e)).as(this)
+    skillRegistry
+      .publish(skills)
+      .mapError(e => new SkillError.Exception(e))
+      .zipLeft(changeHub.resourcesListChanged)
+      .as(this)
 
   override def removeSkills(rootUris: List[String]): ZIO[Any, Throwable, McpServerCore[R]] =
-    skillRegistry.remove(rootUris).as(this)
+    skillRegistry.remove(rootUris).zipLeft(changeHub.resourcesListChanged).as(this)
 
   override def skillProvider[R1 >: R](
       provider: SkillProvider[R1]
@@ -186,7 +203,15 @@ final class McpServer[R](
     skillRegistry
       .addProvider(provider.asInstanceOf[SkillProvider[R]])
       .mapError(e => new SkillError.Exception(e))
+      .zipLeft(changeHub.resourcesListChanged)
       .as(this)
+
+  // --- Change notifications ---
+
+  override def notifyResourceUpdated(uri: String): UIO[Unit] = changeHub.resourceUpdated(uri)
+  override def notifyToolsListChanged: UIO[Unit] = changeHub.toolsListChanged
+  override def notifyPromptsListChanged: UIO[Unit] = changeHub.promptsListChanged
+  override def notifyResourcesListChanged: UIO[Unit] = changeHub.resourcesListChanged
 
   // --- Lifecycle ---
 
@@ -231,7 +256,8 @@ final class McpServer[R](
         extraMiddlewares = Nil,
         hooks = ServerHooks.noop[R],
         skillRegistry = Some(skillRegistry),
-        extensions = extensionsRef.get().toList
+        extensions = extensionsRef.get().toList,
+        changeHub = Some(changeHub)
       )
       (router, tm)
     }

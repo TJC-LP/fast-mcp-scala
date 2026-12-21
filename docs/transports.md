@@ -170,7 +170,8 @@ Deployments:
 JSON response or a request-scoped SSE stream carrying progress, logging, subscription events, and
 its final response. Protocol sessions, `Mcp-Session-Id`, the standalone GET stream, SSE replay,
 and HTTP DELETE are **not used** by the modern path. Closing a response stream interrupts its
-dispatch fiber; `subscriptions/listen` uses the same long-lived POST response.
+dispatch fiber; `subscriptions/listen` uses the same long-lived POST response
+(see [Change notifications](#change-notifications)).
 
 The shape of a reply is chosen from the request's first frame: an error that maps to an HTTP
 status is answered as plain JSON with that status (see the table below), anything else is answered
@@ -579,10 +580,11 @@ session as its own client, so only case 3 applies.
 #### Messages outside a request
 
 Most server→client messages ride the response stream of the request that caused them. A message
-emitted when no such stream exists goes to the session's out-of-request channel instead. Today
-that is what a **legacy task** emits once its creating POST has been answered — the
+emitted when no such stream exists goes to the session's out-of-request channel instead. That is
+what a **legacy task** emits once its creating POST has been answered — the
 `notifications/tasks/status` of a task that becomes terminal, and any log, progress or
-server→client request message of the task body — and, on stdio, every server-pushed message. The
+server→client request message of the task body — a [change notification](#change-notifications)
+on a legacy session, and, on stdio, every server-pushed message. The
 channel holds at most `limits.maxOutboundMessages` messages (default 256) per session, whether or
 not anything reads it:
 
@@ -617,7 +619,8 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `maxRequestBodyBytes` | `1 MiB` | Request body cap on every backend; larger bodies get 413 before decoding (empty 413 on the wire from netty/Bun, JSON-RPC `-32000` on first-party paths); must not exceed `limits.maxFrameChars`. This is the cap a large `sampling/createMessage` or elicitation *result* meets over HTTP (a legacy client then waits out its 60 s request timeout): raise it together with `limits.maxFrameChars` — see [Input limits](#input-limits). |
 | `maxSessions` | `Some(1000)` | Cap on stored legacy sessions. A session is stored only for an `initialize` that succeeded, and keeps at most 256 JSON values / 16 KiB of text from it, so the store's worst case is `maxSessions` × the per-session budget (about 100 MiB at the defaults). At the cap a client holding more sessions than the newcomer's gives one up; among clients holding their share, the longest-idle session without a live GET is evicted, else the longest-idle GET-holding session idle longer than `sessionIdleTimeout`; 503 only if nobody qualifies. Unauthenticated initializes can evict idle sessions — front non-loopback deployments with auth. `None` disables. See [The legacy session store](#the-legacy-session-store). |
 | `loggingEnabled` | `false` | Advertise logging; modern clients use per-request `_meta` levels, legacy clients `logging/setLevel`. |
-| `resourcesSubscribe` | `false` | Enable legacy `resources/subscribe`; modern clients use `subscriptions/listen`. |
+| `resourcesSubscribe` | `false` | Enable legacy `resources/subscribe` only; `notifyResourceUpdated` reaches its subscribers. For both eras use `changeNotifications.resourceSubscriptions`. |
+| `changeNotifications` | `ChangeNotificationSettings()` | Change notifications (since 1.3.0), all off by default: the `tools` / `prompts` / `resources` list-changed flags, `resourceSubscriptions`, and the listener bounds. See [Change notifications](#change-notifications). |
 | `exposeTemplatesEndpoint` | `false` | List registered resource templates through `resources/templates/list`. `resources/list` never lists templates; with the default the templates endpoint answers an empty page (clients derive templates from `{}` URIs) and `resources/read` on a matching URI works either way. Applies on every transport. |
 | `contextHeaders` | `Set.empty` | HTTP request headers a handler may read through `McpContext.header` / `McpContext.headers`; nothing is exposed unless listed. See "Request headers in handlers". |
 | `httpRoutes` | `Nil` | Plain `GET` (and `HEAD`) routes served next to the MCP endpoint (since 1.1.0): `HttpRoute.get("/health")(...)`. Behind the Host/Origin guard; never the endpoint itself. See [Other routes on the listener](#other-routes-on-the-listener-httproutes). |
@@ -866,6 +869,138 @@ Two more Scala Native specifics: request fibers are not registered in `Fiber.roo
 registration allocates a `WeakReference`, which Scala Native does not reclaim at request rates —
 the heap grew by gigabytes per minute under load before this was switched off), and the listener
 is plaintext only because `javax.net.ssl` is absent from the Scala Native javalib.
+
+## Change notifications
+
+A server can tell its clients that a list changed (`notifications/tools/list_changed`,
+`notifications/prompts/list_changed`, `notifications/resources/list_changed`) or that one resource
+changed (`notifications/resources/updated`). Everything here is **off by default**: a server that
+does not set `changeNotifications` advertises exactly what it did before 1.3.0, declines every
+`subscriptions/listen` filter, and its publishers do nothing.
+
+```scala
+import com.tjclp.fastmcp.{*, given}
+
+val server = McpServer(
+  "catalog",
+  settings = McpServerSettings(
+    changeNotifications = ChangeNotificationSettings(tools = true, resourceSubscriptions = true)
+  )
+)
+
+// Anywhere that holds the server: a tool, a file watcher, a timer.
+server.notifyResourceUpdated("file:///project/config.json")
+server.tool(newTool)              // with `tools = true`, registration publishes by itself
+server.notifyToolsListChanged     // for a change the server cannot see
+```
+
+`ChangeNotificationSettings.all` turns the four on. The publishers are `UIO[Unit]`: they return at
+once, never wait for a client and cannot fail. A handler that does not hold the server (an
+`McpServerApp`) has the same four methods on its `McpContext`.
+
+| Flag | Publisher | Capability it advertises | Published automatically by |
+|---|---|---|---|
+| `tools` | `notifyToolsListChanged` | `tools.listChanged` | `server.tool(...)` |
+| `prompts` | `notifyPromptsListChanged` | `prompts.listChanged` | `server.prompt(...)` |
+| `resources` | `notifyResourcesListChanged` | `resources.listChanged` | `server.resource(...)`, `resourceTemplate(...)`, `skills(...)`, `skill(...)`, `removeSkills(...)`, `skillProvider(...)` |
+| `resourceSubscriptions` | `notifyResourceUpdated(uri)` | `resources.subscribe` | nothing: the server cannot see a resource's content change |
+
+A flag is the server author's statement that the server will announce that kind of change, which
+is what the capability means ("servers that declared the `listChanged` capability SHOULD send a
+notification"). That is why one switch does three things:
+
+- **It advertises the capability**, on `server/discover` and in the `initialize` result. A list
+  flag also declares its capability and routes its list method when nothing of that kind is
+  registered at startup, so a server can start empty: `tools/list` answers `[]`, and the first
+  tool registered later is announced and listed. (Without the flag a kind that is empty at startup
+  stays unrouted for the life of the server, as before.)
+- **It makes registration publish.** There is no client before the server runs, so the
+  registrations of `McpServerApp` or of your startup code reach nobody and cost nothing. The
+  library has no API that removes a tool, a prompt or a resource; `removeSkills` is the one
+  removal, and it publishes. A skill provider's catalog changes where the server cannot see it:
+  its author calls `notifyResourcesListChanged`.
+- **It lets a client ask for the notification.** A publisher whose flag is off sends nothing: no
+  client was told to expect that notification, and the 2026-07-28 revision says "the server MUST
+  NOT send notification types the client has not explicitly requested".
+
+`resourceSubscriptions` covers both protocol eras; the older `resourcesSubscribe` setting still
+wires the legacy `resources/subscribe` alone, and `notifyResourceUpdated` reaches its subscribers
+too.
+
+### Delivery
+
+| Client | `list_changed` | `resources/updated` |
+|---|---|---|
+| 2026-07-28, stdio | on stdout, to each `subscriptions/listen` request acknowledged for that list | to each `subscriptions/listen` request acknowledged for that URI |
+| 2026-07-28, HTTP (zio-http, socket backend, Bun) | on the SSE reply of each such `subscriptions/listen` POST | on the SSE reply of each such POST |
+| legacy, stdio | on stdout, once the client has sent `notifications/initialized` | to a session that holds the URI through `resources/subscribe` |
+| legacy, streamable HTTP on the JVM and Scala Native backends | on the session's standalone GET stream ([Messages outside a request](#messages-outside-a-request)), never on the reply of a POST | same channel, same condition as stdio |
+| legacy, streamable HTTP on Bun | **not delivered**: Bun serves no GET stream. `initialize` does not advertise `listChanged` there | **not delivered**. `resources.subscribe` is advertised there only when the older `resourcesSubscribe` setting asks for it, as before |
+| legacy stateless adapter (`stateless = true`) | **not delivered**, not advertised: there is no session | **not delivered**; advertised as on Bun |
+
+**2026-07-28.** A client sends `subscriptions/listen` with a filter. The server registers the
+request, then sends `notifications/subscriptions/acknowledged` as the first message — its
+`notifications` member is the subset this server honours — and from then on writes one
+notification per change, each carrying the request's id in
+`params._meta["io.modelcontextprotocol/subscriptionId"]`. On stdio several subscriptions share
+stdout and are told apart by that id. What is acknowledged:
+
+- a list flag, when its setting is on;
+- `resourceSubscriptions`, when the setting is on: the URIs that name a registered resource or
+  match a registered template, compared as strings. At most `limits.maxSubscriptionsPerSession`
+  entries (1024) and `changeNotifications.maxSubscribedChars` characters (64 KiB) per request are
+  kept, in the order the client listed them; what does not fit is left out of the acknowledgement,
+  which is how the client learns of it;
+- `taskIds`, when tasks are enabled: see [tasks.md](./tasks.md#task-status-notifications).
+
+A request that is acknowledged for nothing stays open and silent, as every `subscriptions/listen`
+did before 1.3.0, and is not counted as a listener.
+
+**Legacy.** A session is sent nothing before its `notifications/initialized`, and a change
+notification never rides the reply stream of a POST, even when a handler of that very request
+caused it. `notifications/tasks` does not exist on these revisions.
+
+### Bounds, and what a slow client costs
+
+Publishing never waits. It marks the topic as pending on every receiver that wants it, and each
+receiver's own fiber writes it. A topic is pending **once** however often it is published — the
+notification says "this changed", which is as true after ten changes as after one — so a receiver
+that cannot keep up holds at most one pending entry per thing it listens to, loses nothing, and
+is told once about each thing that changed while it was busy.
+
+| Bound | Default | At the bound |
+|---|---|---|
+| `changeNotifications.maxListeners` | 1024 | open `subscriptions/listen` requests that hold at least one acknowledged filter, per server; one more is refused with `-32003` before any acknowledgement |
+| `changeNotifications.maxListenersPerClient` | 64 | the same per client: the peer address on HTTP (requests without one share a bucket; behind a reverse proxy every client is the proxy), the one connection on stdio. `-32003` |
+| `limits.maxSubscriptionsPerSession`, `changeNotifications.maxSubscribedChars` | 1024, 64 KiB | URIs / task ids kept per `subscriptions/listen` request (above) |
+| `limits.maxOutboundMessages` | 256 | see below |
+
+What a receiver that does not read costs, per transport:
+
+- **stdio** (both eras): the write waits for the stdout writer, as every out-of-request message
+  does there. Up to `maxOutboundMessages` messages sit in the channel; behind them the pending
+  set, one entry per topic.
+- **2026-07-28 over HTTP**: a request's reply queue is not bounded by the transport, so the
+  listener checks it before each batch. When the transport has not taken `maxOutboundMessages`
+  messages, the client is not reading: the server **ends the subscription**, logs a warning, and
+  the request is answered with the spec's graceful-closure result (`resultType: "complete"`, the
+  subscription id in `_meta`). The client learns of later changes when it listens again. The most
+  such a stream ever holds is `maxOutboundMessages - 1` messages plus one notification per topic
+  of its filter. The check measures what the transport has not taken from the request's queue.
+  The socket backend writes blocking, so there that is what the client has not read. zio-http
+  3.11.4 awaits each chunk's write before it pulls the next (its `NettyBodyWriter`, read in
+  source), and Bun pulls its `ReadableStream`; how much either holds below our queue for a
+  stalled client was not measured, and no test drives a real client that stops reading.
+- **legacy streamable HTTP (JVM, Scala Native)**: the session's channel drops its oldest message
+  at `maxOutboundMessages`, as documented under
+  [Messages outside a request](#messages-outside-a-request); a client that never opens its GET
+  stream costs that buffer and nothing more.
+
+A listener leaves the registry when its request ends, however it ends: the client closes the HTTP
+stream, sends `notifications/cancelled`, stdin reaches EOF (no reply is written for the request:
+nobody can read it), or the server ends the subscription. A legacy session leaves when it is
+terminated (`DELETE`, idle or cap eviction) or when its stdio connection closes. The server does
+not send the graceful-closure result to open subscriptions when it shuts down.
 
 ## Platform notes
 

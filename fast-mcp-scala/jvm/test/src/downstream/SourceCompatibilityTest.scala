@@ -139,7 +139,8 @@ class SourceCompatibilityTest extends AnyFunSuite with Matchers:
       true,
       McpServerSettings.DefaultStdioDrainTimeout,
       None,
-      Nil
+      Nil,
+      ChangeNotificationSettings()
     ) shouldBe allServerFields
     val routers = RouterBuilder.build[Any]
     val settings = McpServerSettings()

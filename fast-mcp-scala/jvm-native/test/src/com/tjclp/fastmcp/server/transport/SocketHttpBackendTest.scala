@@ -100,6 +100,14 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
       backend: SocketHttpBackend = new SocketHttpBackend(summon[TransportBackend]),
       blockingExecutor: Option[Executor] = None
   )(body: Int => A): A =
+    withServerAnd(settings, backend, blockingExecutor)((_, port) => body(port))
+
+  /** [[withServer]] for a test that also drives the server itself (the change publishers). */
+  private def withServerAnd[A](
+      settings: McpServerSettings = baseSettings,
+      backend: SocketHttpBackend = new SocketHttpBackend(summon[TransportBackend]),
+      blockingExecutor: Option[Executor] = None
+  )(body: (McpServer[Any], Int) => A): A =
     val server = McpServer.typed[Any]("SocketT", "0.1.0", settings)
     runUnsafe(
       server.tool(addTool) *> server.tool(chattyTool) *> server.tool(bigTool) *>
@@ -117,7 +125,9 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
             // Blocking client reads cannot be interrupted, so race the body against the accept
             // loop: a loop that dies (a platform surprise in `accept`) fails the test at once
             // instead of leaving the client waiting on a listener that never answers.
-            result <- ZIO.attemptBlocking(body(started.bound.port)).raceFirst(started.loop.join)
+            result <- ZIO
+              .attemptBlocking(body(server, started.bound.port))
+              .raceFirst(started.loop.join)
           yield result
         }
         .timeoutFail(new RuntimeException("socket backend test timed out"))(60.seconds)
@@ -479,6 +489,58 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
         events += stream.readChunk().getOrElse(fail("GET stream ended early"))
       events.exists(_.contains("mid-task")) shouldBe true
       events.exists(_.contains("notifications/")) shouldBe true
+      stream.close()
+    }
+  }
+
+  test("change notifications on the wire: a 2026-07-28 listen stream and a legacy GET stream") {
+    val settings = baseSettings.copy(changeNotifications = ChangeNotificationSettings.all)
+    withServerAnd(settings) { (server, port) =>
+      val listening = new RawClient(port)
+      listening.send(
+        post(
+          """{"jsonrpc":"2.0","id":"wire-1","method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}""",
+          extra =
+            List("Mcp-Protocol-Version" -> "2026-07-28", "Mcp-Method" -> "subscriptions/listen")
+        )
+      )
+      val (status, headers) = listening.readHead()
+      status shouldBe 200
+      headers.get("content-type") shouldBe Some("text/event-stream")
+      headers.get("transfer-encoding") shouldBe Some("chunked")
+      headers.get("x-accel-buffering") shouldBe Some("no")
+      val acknowledgement = listening.readChunk().getOrElse(fail("the listen stream ended early"))
+      acknowledgement should startWith("event: message\ndata: ")
+      acknowledgement should include("notifications/subscriptions/acknowledged")
+      acknowledgement should include(""""notifications":{"toolsListChanged":true}""")
+
+      // A legacy session on the same server: its changes travel on the standalone GET stream.
+      val sid = initSession(port)
+      request(port, post(initializedFrame, Some(sid))).status shouldBe 202
+      val stream = new RawClient(port)
+      stream.send(get(Some(sid)))
+      stream.readHead()._1 shouldBe 200
+
+      val _ = runUnsafe(server.notifyToolsListChanged)
+      listening.readChunk().getOrElse(fail("the listen stream ended early")) shouldBe
+        "event: message\ndata: " +
+        """{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"wire-1"}}}""" +
+        "\n\n"
+      stream.readChunk().getOrElse(fail("the GET stream ended early")) shouldBe
+        "event: message\ndata: " +
+        """{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}""" + "\n\n"
+
+      // The client closes its listen stream: the server sees the disconnect and drops the
+      // listener; the legacy session keeps receiving.
+      server.changeHub.registry.listenerCount shouldBe 1
+      listening.abort()
+      Await.holds("the closed stream's listener is removed") {
+        server.changeHub.registry.listenerCount == 0
+      }
+      val _ = runUnsafe(server.notifyToolsListChanged)
+      stream.readChunk().getOrElse(fail("the GET stream ended early")) should include(
+        "notifications/tools/list_changed"
+      )
       stream.close()
     }
   }

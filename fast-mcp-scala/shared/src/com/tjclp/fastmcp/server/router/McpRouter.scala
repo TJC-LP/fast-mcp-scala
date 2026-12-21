@@ -8,7 +8,7 @@ import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.core.wire.*
 import com.tjclp.fastmcp.jsonrpc.*
 import com.tjclp.fastmcp.jsonrpc.JsonRpcMessage.*
-import com.tjclp.fastmcp.server.{LimitSettings, ServerClock}
+import com.tjclp.fastmcp.server.{ChangeNotificationSettings, LimitSettings, ServerClock}
 import com.tjclp.fastmcp.server.transport.HttpHeaderValidation
 
 /** Canonical MCP request method names. */
@@ -82,7 +82,15 @@ final class McpRouter[R] private[fastmcp] (
     /** The declarations of registered extensions ([[com.tjclp.fastmcp.server.McpExtension]]), `id
       * -> settings`, in registration order.
       */
-    extensionDeclarations: List[(String, Json)]
+    extensionDeclarations: List[(String, Json)],
+    /** Which change notifications the server publishes (`McpServerSettings.changeNotifications`):
+      * the `listChanged` flags and the 2026-07-28 `resources.subscribe`.
+      */
+    changes: ChangeNotificationSettings,
+    /** The input schema of a tool by name, read at each request, for a server whose tool list
+      * changes after the router is built; `None` reads `toolInputSchemas`.
+      */
+    toolInputSchemaOf: Option[String => Option[Json]]
 ):
 
   /** The public constructor: a router on the system clock. */
@@ -110,7 +118,9 @@ final class McpRouter[R] private[fastmcp] (
       listChanged,
       limits,
       ServerClock.system,
-      Nil
+      Nil,
+      ChangeNotificationSettings(),
+      None
     )
 
   /** Capabilities derived from the registered handler set. Issue #56 dies here: a capability is
@@ -121,7 +131,7 @@ final class McpRouter[R] private[fastmcp] (
       requestHandlers.keySet,
       tasksEnabled,
       resourcesSubscribe,
-      listChanged,
+      McpRouter.listChangedFlags(listChanged, changes),
       extensionDeclarations
     )
 
@@ -129,7 +139,7 @@ final class McpRouter[R] private[fastmcp] (
     * legacy initialize adapter continues to expose the former top-level field to old clients.
     */
   val modernCapabilities: ServerCapabilities =
-    McpRouter.toModernCapabilities(capabilities, tasksEnabled)
+    McpRouter.toModernCapabilities(capabilities, tasksEnabled, changes.resourceSubscriptions)
 
   def hasModernMethod(method: String): Boolean =
     requestHandlers.contains(method) && !removedFromStateless.contains(method)
@@ -138,7 +148,11 @@ final class McpRouter[R] private[fastmcp] (
       request: JsonRpcMessage.Request,
       header: String => Option[String]
   ): Either[McpError, Unit] =
-    HttpHeaderValidation.validate(request, header, toolInputSchemas)
+    HttpHeaderValidation.validateWith(
+      request,
+      header,
+      toolInputSchemaOf.getOrElse(toolInputSchemas.get)
+    )
 
   def validateHttpMethod(
       method: String,
@@ -408,9 +422,23 @@ object McpRouter:
       capabilities: ServerCapabilities,
       tasksEnabled: Boolean
   ): ServerCapabilities =
+    toModernCapabilities(capabilities, tasksEnabled, resourceSubscriptions = false)
+
+  /** [[toModernCapabilities]] for a server that may publish resource updates. In 2026-07-28
+    * `resources.subscribe` says "the server supports resource-specific update notifications for
+    * resources requested through subscriptions/listen": it is declared when
+    * `changeNotifications.resourceSubscriptions` is on, and never taken over from the legacy
+    * capability, which describes the `resources/subscribe` method that revision removed.
+    */
+  private[fastmcp] def toModernCapabilities(
+      capabilities: ServerCapabilities,
+      tasksEnabled: Boolean,
+      resourceSubscriptions: Boolean
+  ): ServerCapabilities =
     capabilities.copy(
       tasks = None,
-      resources = capabilities.resources.map(_.copy(subscribe = None)),
+      resources =
+        capabilities.resources.map(_.copy(subscribe = Option.when(resourceSubscriptions)(true))),
       extensions =
         if tasksEnabled then
           ExtensionSupport.declare(capabilities, Tasks.ExtensionId, Json.Obj()).extensions
@@ -450,7 +478,35 @@ object McpRouter:
       listChanged: Boolean,
       extensionDeclarations: List[(String, Json)]
   ): ServerCapabilities =
-    val lc = Option.when(listChanged)(true)
+    deriveCapabilities(
+      methods,
+      tasksEnabled,
+      resourcesSubscribe,
+      listChangedFlags(listChanged, ChangeNotificationSettings()),
+      extensionDeclarations
+    )
+
+  /** The `listChanged` flags a router advertises: all three for the older all-or-nothing switch,
+    * otherwise one per kind as the server's settings say.
+    */
+  private[fastmcp] def listChangedFlags(
+      all: Boolean,
+      changes: ChangeNotificationSettings
+  ): ChangeNotificationSettings =
+    if all then changes.copy(tools = true, prompts = true, resources = true) else changes
+
+  /** [[deriveCapabilities]] with a `listChanged` flag per kind
+    * (`McpServerSettings.changeNotifications`). With every flag off this is the same value as
+    * before the flags existed.
+    */
+  private[fastmcp] def deriveCapabilities(
+      methods: Set[String],
+      tasksEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      listChanged: ChangeNotificationSettings,
+      extensionDeclarations: List[(String, Json)]
+  ): ServerCapabilities =
+    def lc(on: Boolean): Option[Boolean] = Option.when(on)(true)
     val skills: List[(String, Json)] =
       if methods.contains(Methods.SkillsList) && methods.contains(Methods.SkillsGet) then
         List(
@@ -460,12 +516,18 @@ object McpRouter:
     val extensions = ExtensionSupport.declarationMap(skills ++ extensionDeclarations)
     ServerCapabilities(
       extensions = extensions,
-      tools = Option.when(methods.contains(Methods.ToolsList))(ToolsCapability(listChanged = lc)),
-      resources = Option.when(methods.contains(Methods.ResourcesList))(
-        ResourcesCapability(subscribe = Option.when(resourcesSubscribe)(true), listChanged = lc)
+      tools = Option.when(methods.contains(Methods.ToolsList))(
+        ToolsCapability(listChanged = lc(listChanged.tools))
       ),
-      prompts =
-        Option.when(methods.contains(Methods.PromptsList))(PromptsCapability(listChanged = lc)),
+      resources = Option.when(methods.contains(Methods.ResourcesList))(
+        ResourcesCapability(
+          subscribe = Option.when(resourcesSubscribe)(true),
+          listChanged = lc(listChanged.resources)
+        )
+      ),
+      prompts = Option.when(methods.contains(Methods.PromptsList))(
+        PromptsCapability(listChanged = lc(listChanged.prompts))
+      ),
       completions = Option.when(methods.contains(Methods.CompletionComplete))(Json.Obj()),
       logging = Option.when(methods.contains(Methods.LoggingSetLevel))(Json.Obj()),
       // 2025-11-25 `tasks` capability: `tasks/list` and `tasks/cancel` are registered together with

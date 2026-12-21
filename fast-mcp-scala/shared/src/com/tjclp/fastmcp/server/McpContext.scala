@@ -19,7 +19,7 @@ import com.tjclp.fastmcp.core.wire.{
   ProgressNotificationParams
 }
 import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError}
-import com.tjclp.fastmcp.server.router.{RequestHeaders, Session, TaskHandoff}
+import com.tjclp.fastmcp.server.router.{ChangeHub, RequestHeaders, Session, TaskHandoff}
 
 /** Platform-independent MCP request context handed to handlers as `Option[McpContext]`.
   *
@@ -34,8 +34,26 @@ open class McpContext private[fastmcp] (
     private val clientCapabilitiesSnapshot: Option[ClientCapabilities] = None,
     private val requestMeta: Option[Map[String, Json]] = None,
     private val requestStateSnapshot: Option[String] = None,
-    private val requestHeaders: Map[String, String] = Map.empty
+    private val requestHeaders: Map[String, String] = Map.empty,
+    private val changeHub: Option[ChangeHub] = None
 ):
+
+  /** Tell the clients that are listening for it that the resource `uri` changed
+    * (`notifications/resources/updated`): the same as `McpServer.notifyResourceUpdated`, for a
+    * handler that does not hold the server (an `McpServerApp`). Returns at once; it never waits for
+    * a client. Does nothing on a context that is not bound to a server (`McpContext.empty`).
+    */
+  def notifyResourceUpdated(uri: String): UIO[Unit] =
+    changeHub.fold(ZIO.unit)(_.resourceUpdated(uri))
+
+  /** `notifications/tools/list_changed`, as `McpServer.notifyToolsListChanged`. */
+  def notifyToolsListChanged: UIO[Unit] = changeHub.fold(ZIO.unit)(_.toolsListChanged)
+
+  /** `notifications/prompts/list_changed`, as `McpServer.notifyPromptsListChanged`. */
+  def notifyPromptsListChanged: UIO[Unit] = changeHub.fold(ZIO.unit)(_.promptsListChanged)
+
+  /** `notifications/resources/list_changed`, as `McpServer.notifyResourcesListChanged`. */
+  def notifyResourcesListChanged: UIO[Unit] = changeHub.fold(ZIO.unit)(_.resourcesListChanged)
 
   /** The legacy connection/session id, or a stand-in: the ephemeral request id used by the modern
     * transport, `"stateless"` on the legacy stateless adapter, `"stdio"` on stdio. Use
@@ -373,7 +391,8 @@ object McpContext:
       clientCapabilities: Option[ClientCapabilities],
       requestMeta: Option[Map[String, Json]],
       requestState: Option[String],
-      requestHeaders: Map[String, String]
+      requestHeaders: Map[String, String],
+      changeHub: Option[ChangeHub] = None
   ): McpContext =
     new McpContext(
       Some(session),
@@ -381,5 +400,6 @@ object McpContext:
       clientCapabilities,
       requestMeta,
       requestState,
-      requestHeaders
+      requestHeaders,
+      changeHub
     )

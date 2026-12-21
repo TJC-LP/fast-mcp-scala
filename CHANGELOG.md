@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Binary compatible with 1.0.0 to 1.2.0. `Skill` and `ReadResourceDirectoryResult` keep their
   3-field constructor, `apply` and `copy` as hidden forwarders.
+- `McpServerSettings` gained a 25th field, `changeNotifications` (TJC-7021). The 24-field
+  constructor, `apply` and `copy` of 1.1.0 to 1.2.0 stay as hidden forwarders, as does the
+  14-parameter `Builtins` constructor. Source code that uses `McpServerSettings.apply` as a
+  function value, or matches all 24 fields in a pattern, needs the new field; named and
+  positional construction compile unchanged.
+- **Change notifications are off by default, and a server that leaves them off advertises
+  byte-identical capabilities** on `server/discover` and `initialize` (pinned by
+  `CapabilityBytesTest`). Two things do change without any setting, both for clients that ask:
+  on a server with **tasks enabled**, a `subscriptions/listen` request from a client that declares
+  the Tasks extension and names `taskIds` is now acknowledged with the ids that name a task and
+  receives `notifications/tasks` (1.0.0 to 1.2.0 acknowledged without them and sent nothing);
+  and a server with the legacy **`resourcesSubscribe = true`** now has a publisher,
+  `notifyResourceUpdated`, that reaches its `resources/subscribe` subscribers (nothing was ever
+  sent before). Its capabilities are unchanged: `resources.subscribe` is still not advertised
+  to 2026-07-28 clients unless `changeNotifications.resourceSubscriptions` is set.
 - **Scala.js 1.22.0 → 1.23.0** (TJC-6972). Scala.js 1.23 is not forward binary compatible with
   1.22, and the published `fast-mcp-scala_sjs1_3` POM depends on `scalajs-library` at this
   version, so **Scala.js consumers of this release must link with Scala.js 1.23.0 or newer**
@@ -53,6 +68,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run failed with an `EOFException` before its first test). Build only.
 
 ### Added
+
+- **Change publishers: `notifications/resources/updated` and the three `list_changed`
+  notifications** (TJC-7021), on JVM, Scala.js/Bun and Scala Native. Until now nothing a server
+  author could call published them: a 2026-07-28 client that opened `subscriptions/listen` was
+  acknowledged with every filter declined and then heard nothing.
+  - **API**, on `McpServer` (and with the same names on `McpContext`, for a handler that does not
+    hold the server): `notifyResourceUpdated(uri)`, `notifyToolsListChanged`,
+    `notifyPromptsListChanged`, `notifyResourcesListChanged`. Each is a `UIO[Unit]` that returns
+    at once: it never waits for a client and cannot fail.
+  - **Opt-in**: `McpServerSettings(changeNotifications = ChangeNotificationSettings(tools = true,
+    prompts = true, resources = true, resourceSubscriptions = true))`, or
+    `ChangeNotificationSettings.all`. A flag advertises its capability (`tools.listChanged`,
+    `prompts.listChanged`, `resources.listChanged`, `resources.subscribe`), lets
+    `subscriptions/listen` acknowledge that filter, and makes registration publish:
+    `server.tool(...)`, `prompt(...)`, `resource(...)` / `resourceTemplate(...)` send their
+    list-changed notification once they succeed. A list flag also declares its capability when
+    nothing of that kind is registered at startup, so a server can start empty and register later.
+  - **Skills**: the extension defines no notification of its own and skill files are resources,
+    so with `resources = true` a change of the catalog (`skills`, `skill`, `removeSkills`,
+    `skillProvider`) sends `notifications/resources/list_changed`.
+  - **Delivery, 2026-07-28**: on each `subscriptions/listen` stream acknowledged for that kind
+    (and, for a resource update, that URI), with the subscription id in `_meta`; over stdio and
+    over HTTP on zio-http, the socket backend and Bun.
+  - **Delivery, legacy sessions**: `resources/subscribe` subscribers get
+    `notifications/resources/updated`; `list_changed` goes to stdio and, on the JVM and Scala
+    Native HTTP backends, to the session's standalone GET stream, once the client has sent
+    `notifications/initialized` and never on the reply of a POST. A legacy session on Bun HTTP
+    or on the legacy stateless adapter has no channel for it: nothing is delivered and
+    `listChanged` is not advertised there.
+  - **`notifications/tasks`** (Tasks extension, optional there): a client that declares the
+    extension and names `taskIds` in `subscriptions/listen` gets each task's status as it changes,
+    as the `DetailedTask` `tasks/get` would return. `notifications/progress` and
+    `notifications/message` are never sent on a listen stream.
+  - **Bounds**: `changeNotifications.maxListeners` (1024 per server) and `maxListenersPerClient`
+    (64; `-32003` beyond either); per request at most `limits.maxSubscriptionsPerSession` URIs or
+    task ids and `maxSubscribedChars` (64 KiB) characters, the rest left out of the
+    acknowledgement. A change is pending once per receiver however often it is published, so a
+    slow client is told once about each thing that changed and nothing is buffered beyond its own
+    filter. Stdio applies back-pressure; a 2026-07-28 HTTP client that has not read
+    `limits.maxOutboundMessages` (256) messages has its subscription ended with the spec's
+    graceful-closure result.
+  - Not included: the graceful-closure result is not sent to open subscriptions at server
+    shutdown, and there is still no API that removes a tool, a prompt or a resource.
+  Reference: `docs/transports.md`, "Change notifications".
 
 - **`Skill._meta`** (optional, same revision of the page): a `SkillProvider` can attach metadata
   to an entry; keys of the extension use the `io.modelcontextprotocol.skills/` prefix. Absent on

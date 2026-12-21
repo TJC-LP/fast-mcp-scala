@@ -328,12 +328,10 @@ still fill a pool, so pair the peer-address key with edge rate limiting.
   there is no status left to report (`tasks/get` answers `Unknown task`, and a parked
   `tasks/result` is answered `-32602`). That revision makes the notification optional and tells
   requestors to keep polling, so a client must not wait for one. Modern bearer tasks never emit
-  it — the 2026-07-28 extension moved status to polling (`tasks/get`). These boundaries are listed
-  in the [upgrade guide](./2026-07-28-upgrade.md#deliberate-boundaries).
-- The extension also lets a server push `notifications/tasks` on a `subscriptions/listen` stream
-  for the `taskIds` a client names. That is optional and this server does not: a client that
-  declares the extension is acknowledged without any task id and keeps polling, and one that
-  does not declare it gets `-32021`, as the extension requires.
+  it — the 2026-07-28 extension has `tasks/get` and `notifications/tasks` instead. These
+  boundaries are listed in the [upgrade guide](./2026-07-28-upgrade.md#deliberate-boundaries).
+- The server pushes `notifications/tasks` on a `subscriptions/listen` stream for the `taskIds` a
+  client names (since 1.3.0): see [Task status notifications](#task-status-notifications).
 - The body of a 2026-07-28 task emits no `notifications/progress` and no `notifications/message`,
   on any transport: `McpContext.sendProgress` and `sendLogMessage` are no-ops there. The extension
   says both "are not supported on tasks in general"; a client follows a task with `tasks/get`.
@@ -347,6 +345,50 @@ still fill a pool, so pair the peer-address key with edge rate limiting.
   standalone GET stream; a client that does not read that stream keeps only the newest 256
   messages. On a Bun HTTP session there is no such stream and the message is discarded — poll
   `tasks/get`. See [transports](./transports.md#messages-outside-a-request).
+
+## Task status notifications
+
+The extension lets a server push a task's status instead of being polled for it ("Servers MAY
+push status updates via `notifications/tasks`"). Since 1.3.0 this server does, for 2026-07-28
+(bearer) tasks, on every transport and platform. Nothing has to be configured beyond enabling
+tasks.
+
+A client names the tasks in a `subscriptions/listen` request:
+
+```json
+{"jsonrpc":"2.0","id":"sub-1","method":"subscriptions/listen","params":{
+  "notifications":{"taskIds":["786512e2-9e0d-44bd-8f29-789f320fe840"]},
+  "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+           "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}}}
+```
+
+- A client that asks for `taskIds` without declaring the extension on that request gets `-32021`,
+  as the extension requires.
+- The acknowledgement's `notifications.taskIds` holds the ids that name a task at that moment; an
+  unknown id is left out, and so is one beyond the per-request bounds
+  ([transports.md](./transports.md#bounds-and-what-a-slow-client-costs)). On a server with tasks
+  disabled no id is acknowledged.
+- Each notification is the task as `tasks/get` would return it at the moment it is written — a
+  complete `DetailedTask`, with `result`, `error` or `inputRequests` as its status has them —
+  plus the subscription id in `_meta`. One is sent right after the acknowledgement (the status
+  as of now: a task that changed between its handle and the `subscriptions/listen` is not
+  missed), and one for each change after that: `input_required`, an answer recorded by
+  `tasks/update`, back to `working`, and the terminal status.
+- A change marks the task as pending for the stream, and the task is read when the notification
+  is written, so nothing of a task is kept on a stream's behalf and a client that reads slowly
+  gets the latest status once, not every status in between. A notification that was written and
+  that an HTTP client has not read yet does carry the result, as a reply would; those are
+  counted in messages (`limits.maxOutboundMessages`), not in bytes. Keep polling `tasks/get` if you need every step; the
+  extension allows both.
+- A task that leaves the store (its TTL passed, or it was evicted) produces no notification:
+  there is no status left to report.
+- `notifications/progress` and `notifications/message` are never sent on a `subscriptions/listen`
+  stream, for a task or otherwise ("**MUST NOT** be sent on the `subscriptions/listen` stream for
+  a task"), and a 2026-07-28 task body emits neither anywhere (below).
+- Legacy (2025-11-25) tasks are not visible here: they have `notifications/tasks/status`.
+
+The listener bounds and what a client that stops reading costs are those of every
+`subscriptions/listen` stream: [transports.md](./transports.md#change-notifications).
 
 ## Cancelling a task
 

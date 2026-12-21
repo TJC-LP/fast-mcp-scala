@@ -99,9 +99,17 @@ object RouterBuilder:
       extraMiddlewares: List[Middleware[R]],
       hooks: ServerHooks[R],
       skillRegistry: Option[SkillRegistry[R]],
-      extensions: List[McpExtension[R]] = Nil
+      extensions: List[McpExtension[R]] = Nil,
+      // The server's change notifications (`McpServer` owns the hub). Without one nothing is
+      // delivered, so nothing is advertised either, whatever the settings say.
+      changeHub: Option[ChangeHub] = None
   ): McpRouter[R] =
     val tasksOn = settings.tasks.enabled && taskManager.isDefined
+    val changes =
+      if changeHub.isDefined then settings.changeNotifications
+      else
+        settings.changeNotifications
+          .copy(tools = false, prompts = false, resources = false, resourceSubscriptions = false)
 
     // Skills extension: declared when explicitly enabled or when a skill / provider is registered.
     // A declaring server MUST also declare `resources` (skill files are read via resources/read),
@@ -110,17 +118,26 @@ object RouterBuilder:
     val directoryReadOn =
       skillsOn && settings.skills.directoryRead && skillRegistry.exists(_.directoryReadSupported)
 
+    // A kind whose list-changed notification is on is declared and routed even when nothing of
+    // that kind is registered yet: the server said its list will change, and the first one
+    // registered later must find its list method answering, not `-32601`.
     val resourceDefs = resourceManager.listDefinitions()
-    val hasTools = toolManager.listDefinitions().nonEmpty
+    val hasTools = toolManager.listDefinitions().nonEmpty || changes.tools
     val hasStatic = resourceDefs.exists(!_.isTemplate)
     val hasTemplates = resourceDefs.exists(_.isTemplate)
-    val hasResources = hasStatic || hasTemplates || skillsOn
-    val hasPrompts = promptManager.listDefinitions().nonEmpty
+    val hasResources = hasStatic || hasTemplates || skillsOn || changes.resources
+    val hasPrompts = promptManager.listDefinitions().nonEmpty || changes.prompts
     val hasCompletion = completionHandler.isDefined
-    val exposeTemplates = hasTemplates && settings.exposeTemplatesEndpoint
+    // Read per request when the resource list may change, so a template registered later is
+    // listed; otherwise decided once, as before.
+    val exposeTemplates =
+      (hasTemplates || changes.resources) && settings.exposeTemplatesEndpoint
     val loggingEnabled = settings.loggingEnabled
-    // Subscribe only matters when resources exist; advertised + wired only when opted in.
-    val resourcesSubscribe = settings.resourcesSubscribe && hasResources
+    // Subscribe only matters when resources exist; advertised + wired only when opted in — by the
+    // legacy-only `resourcesSubscribe`, or by `changeNotifications.resourceSubscriptions`, which
+    // covers both eras.
+    val resourcesSubscribe =
+      (settings.resourcesSubscribe || changes.resourceSubscriptions) && hasResources
 
     // Which request methods this server will answer — drives capability derivation.
     val methods: Set[String] = Set(
@@ -146,7 +163,9 @@ object RouterBuilder:
       Option.when(skillsOn)(Set(Methods.SkillsList, Methods.SkillsGet)).getOrElse(Set.empty) ++
       Option.when(directoryReadOn)(Set(Methods.ResourcesDirectoryRead)).getOrElse(Set.empty)
 
-    val listChanged = false // dynamic list-change notifications not implemented yet
+    // The older all-or-nothing switch of the router's public constructor; the per-kind flags
+    // travel in `changes`.
+    val listChanged = false
 
     val extensionDeclarations = ExtensionSupport.declarations(extensions)
 
@@ -155,10 +174,11 @@ object RouterBuilder:
         methods,
         tasksOn,
         resourcesSubscribe,
-        listChanged,
+        changes,
         extensionDeclarations
       )
-    val modernCapabilities = McpRouter.toModernCapabilities(capabilities, tasksOn)
+    val modernCapabilities =
+      McpRouter.toModernCapabilities(capabilities, tasksOn, changes.resourceSubscriptions)
 
     val builtins = new Builtins[R](
       serverInfo = serverInfo,
@@ -174,15 +194,23 @@ object RouterBuilder:
       hooks = hooks,
       limits = settings.limits,
       skills = skillRegistry.filter(_ => skillsOn),
-      skillSettings = settings.skills
+      skillSettings = settings.skills,
+      changeHub = changeHub,
+      taskSnapshot = taskManager.filter(_ => tasksOn).map(TaskHandlers.snapshotOf)
     )
 
     val taskHandlers = taskManager.map(tm => new TaskHandlers[R](tm))
+    // `notifications/tasks`: each status change of a task marks it for the listeners that named
+    // it. One hook per task manager; a manager built without a hub tells nobody.
+    for
+      hub <- changeHub
+      tm <- taskManager if tasksOn
+    do tm.onStatusChanged(hub.taskChanged)
 
     // Map each registered method to its built-in handler.
     // Extension methods first: a built-in of the same name, which registration refuses, would win.
     val requestHandlers: Map[String, RequestHandler[R]] =
-      ExtensionSupport.requestHandlers(extensions) ++ Map(
+      ExtensionSupport.requestHandlers(extensions, changeHub) ++ Map(
         Methods.ServerDiscover -> builtins.discover,
         Methods.SubscriptionsListen -> builtins.subscriptionsListen,
         Methods.Ping -> builtins.ping,
@@ -257,5 +285,11 @@ object RouterBuilder:
       listChanged = listChanged,
       limits = settings.limits,
       clock = clock,
-      extensionDeclarations = extensionDeclarations
+      extensionDeclarations = extensionDeclarations,
+      changes = changes,
+      // The snapshot above is the tools of this moment. A server that announces tool changes is
+      // asked at each call instead, so a tool registered later has its header rules checked.
+      toolInputSchemaOf = Option.when(changes.tools)((name: String) =>
+        toolManager.getToolDefinition(name).map(_.inputSchema.toAst)
+      )
     )

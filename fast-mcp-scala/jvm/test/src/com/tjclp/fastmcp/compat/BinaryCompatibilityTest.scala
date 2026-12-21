@@ -49,7 +49,8 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     dnsRebindingProtection = false,
     stdioDrainTimeout = java.time.Duration.ofSeconds(9),
     sseRetryInterval = Some(java.time.Duration.ofSeconds(3)),
-    httpRoutes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok"))))
+    httpRoutes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok")))),
+    changeNotifications = ChangeNotificationSettings.all
   )
 
   private val tasksWithNewFields = TaskSettings(
@@ -390,7 +391,37 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     option
   )
 
+  // 1.1.0 and 1.2.0: the seven fields 1.1.0 added, before `changeNotifications`.
+  private val serverFields24 = serverFields ++ List(
+    "skills",
+    "contextHeaders",
+    "validateToolInput",
+    "dnsRebindingProtection",
+    "stdioDrainTimeout",
+    "sseRetryInterval",
+    "httpRoutes"
+  )
+
+  private val serverTypes24 = serverTypes ++ List(
+    classOf[SkillSettings],
+    classOf[Set[?]],
+    boolean,
+    boolean,
+    classOf[java.time.Duration],
+    option,
+    classOf[List[?]]
+  )
+
   private val shapes = List(
+    Shape(
+      "1.1.0 to 1.2.0",
+      classOf[McpServerSettings],
+      McpServerSettings,
+      serverFields24,
+      serverTypes24,
+      McpServerSettings(),
+      serverWithNewFields
+    ),
     // 1.0.0 had no `instructions`: sixteen fields.
     Shape(
       "1.0.0",
@@ -749,6 +780,29 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
       None,
       ServerHooks.noop[Any],
       LimitSettings()
+    )
+    built shouldBe a[Builtins[?]]
+  }
+
+  test("Builtins: the 14-parameter constructor of 1.1.0 to 1.2.0") {
+    val built = publicConstructor(
+      classOf[Builtins[?]],
+      builtins12 ++ List(option, classOf[SkillSettings])
+    ).newInstance(
+      Implementation(name = "n", version = "v"),
+      None,
+      ServerCapabilities(),
+      ServerCapabilities(),
+      new ToolManager[Any](),
+      new PromptManager[Any](),
+      new ResourceManager[Any](),
+      Boolean.box(false),
+      Boolean.box(false),
+      None,
+      ServerHooks.noop[Any],
+      LimitSettings(),
+      None,
+      SkillSettings()
     )
     built shouldBe a[Builtins[?]]
   }
