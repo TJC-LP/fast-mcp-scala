@@ -60,6 +60,14 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
     val finalName = nameOpt.orElse(Some(methodName))
     val finalDesc = descOpt.orElse(MacroUtils.docDescription(methodSym))
 
+    def metaExpr(literal: Option[String]): Expr[Option[Map[String, zio.json.ast.Json]]] =
+      literal match
+        case Some(text) => '{ Some(MacroUtils.metaFromLiteral(${ Expr(text) })) }
+        case None => '{ None }
+    val (metaLiteral, contentsMetaLiteral) = MacroUtils.parseResourceMeta(resourceAnnot)
+    val listMetaExpr = metaExpr(metaLiteral)
+    val contentsMetaExpr = metaExpr(contentsMetaLiteral)
+
     contextParameter("@Resource", methodSym).foreach { name =>
       report.errorAndAbort(
         s"@Resource method '$methodName' declares an McpContext parameter ('$name'), which a " +
@@ -257,7 +265,9 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
                 description = ${ Expr(finalDesc) },
                 mimeType = ${ Expr(mimeTypeOpt) },
                 isTemplate = true,
-                arguments = $argsExpr
+                arguments = $argsExpr,
+                meta = $listMetaExpr,
+                contentsMeta = $contentsMetaExpr
               ),
               handler = $templateHandler
                 .asInstanceOf[com.tjclp.fastmcp.server.manager.ResourceTemplateHandler[R]]
@@ -272,7 +282,9 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
                 description = ${ Expr(finalDesc) },
                 mimeType = ${ Expr(mimeTypeOpt) },
                 isTemplate = false,
-                arguments = None
+                arguments = None,
+                meta = $listMetaExpr,
+                contentsMeta = $contentsMetaExpr
               ),
               handler =
                 $staticHandler.asInstanceOf[com.tjclp.fastmcp.server.manager.ResourceHandler[R]]

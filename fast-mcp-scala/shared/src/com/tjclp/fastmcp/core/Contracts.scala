@@ -112,8 +112,34 @@ trait McpEncoder[-A]:
   */
 final case class StructuredToolResult(
     content: List[Content],
-    structured: Option[zio.json.ast.Json]
-)
+    structured: Option[zio.json.ast.Json],
+    // The result's `_meta`, emitted as `CallToolResult._meta`.
+    meta: Option[Map[String, zio.json.ast.Json]] = None
+):
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 2-field constructor. `meta` takes its default.
+  private[fastmcp] def this(content: List[Content], structured: Option[zio.json.ast.Json]) =
+    this(content, structured, None)
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 2-field `copy`. `meta` keeps its value.
+  private[fastmcp] def copy(
+      content: List[Content],
+      structured: Option[zio.json.ast.Json]
+  ): StructuredToolResult =
+    new StructuredToolResult(content, structured, meta)
+
+object StructuredToolResult:
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 2-field `apply`, which code expanded by the 1.1
+  // and 1.2 `@Tool` macro calls for a result with a user-defined encoder.
+  private[fastmcp] def apply(
+      content: List[Content],
+      structured: Option[zio.json.ast.Json]
+  ): StructuredToolResult =
+    new StructuredToolResult(content, structured, None)
+
+  // An explicit companion does not get the synthetic one's `toString`.
+  override def toString: String = "StructuredToolResult"
 
 /** Fallbacks that are found through the implicit scope of `McpEncoder` only: they are NOT part of
   * `export McpEncoder.given` (see `Exports.scala`), so they are consulted after everything a call
@@ -251,6 +277,17 @@ object McpEncoder extends McpEncoderLowPriority:
       */
     override def encodeStructured(value: Unit): Option[zio.json.ast.Json] =
       Some(zio.json.ast.Json.Obj())
+
+  /** A handler that builds its own result: `McpTool[In, StructuredToolResult]` keeps `content`,
+    * `structured` and `meta` as the handler returns them (the mount passes the value through
+    * instead of encoding it; this instance is what lets the contract be written). An alias given so
+    * that, exported, it outranks the derived case-class instance (see [[listJsonEncoder]]).
+    */
+  given structuredToolResultEncoder: McpEncoder[StructuredToolResult] =
+    new McpEncoder[StructuredToolResult]:
+      def encode(value: StructuredToolResult): List[Content] = value.content
+      override def encodeStructured(value: StructuredToolResult): Option[zio.json.ast.Json] =
+        value.structured
 
   given McpEncoder[Content] with
 
@@ -416,8 +453,61 @@ case class ResourceDefinition(
     description: Option[String],
     mimeType: Option[String] = Some("text/plain"),
     isTemplate: Boolean = false,
-    arguments: Option[List[ResourceArgument]] = None
-)
+    arguments: Option[List[ResourceArgument]] = None,
+    // `_meta` of the resource's entry on `resources/list` / `resources/templates/list`.
+    meta: Option[Map[String, zio.json.ast.Json]] = None,
+    // `_meta` of every contents item `resources/read` returns for the resource or template.
+    contentsMeta: Option[Map[String, zio.json.ast.Json]] = None
+):
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field constructor. The meta fields take their
+  // defaults.
+  private[fastmcp] def this(
+      uri: String,
+      name: Option[String],
+      description: Option[String],
+      mimeType: Option[String],
+      isTemplate: Boolean,
+      arguments: Option[List[ResourceArgument]]
+  ) =
+    this(uri, name, description, mimeType, isTemplate, arguments, None, None)
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field `copy`. The meta fields keep their values.
+  private[fastmcp] def copy(
+      uri: String,
+      name: Option[String],
+      description: Option[String],
+      mimeType: Option[String],
+      isTemplate: Boolean,
+      arguments: Option[List[ResourceArgument]]
+  ): ResourceDefinition =
+    new ResourceDefinition(
+      uri,
+      name,
+      description,
+      mimeType,
+      isTemplate,
+      arguments,
+      meta,
+      contentsMeta
+    )
+
+object ResourceDefinition:
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 6-field `apply`, which code expanded by the 1.x
+  // `@Resource` macro calls.
+  private[fastmcp] def apply(
+      uri: String,
+      name: Option[String],
+      description: Option[String],
+      mimeType: Option[String],
+      isTemplate: Boolean,
+      arguments: Option[List[ResourceArgument]]
+  ): ResourceDefinition =
+    new ResourceDefinition(uri, name, description, mimeType, isTemplate, arguments, None, None)
+
+  // An explicit companion does not get the synthetic one's `toString`.
+  override def toString: String = "ResourceDefinition"
 
 /** Shared typed contract for an MCP tool.
   *
@@ -477,6 +567,12 @@ final case class McpTool[In, Out] private (
   def withOutputSchema(using provider: ToolOutputSchemaProvider[Out]): McpTool[In, Out] =
     copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
 
+  /** Set the tool's `_meta`, written on its `tools/list` entry for protocol revisions from
+    * 2025-06-18 (older revisions have no `Tool._meta`). Replaces any meta set before.
+    */
+  def withMeta(meta: Map[String, zio.json.ast.Json]): McpTool[In, Out] =
+    copy(definition = definition.copy(meta = Some(meta)))
+
 object McpTool:
 
   /** Environment-aware typed tool contract. Use `McpTool[In, Out, R](...)` to construct one; the
@@ -505,6 +601,10 @@ object McpTool:
       */
     def withOutputSchema(using provider: ToolOutputSchemaProvider[Out]): WithEnv[In, Out, R] =
       copy(definition = definition.copy(outputSchema = Some(provider.outputSchema)))
+
+    /** Set the tool's `_meta` on its `tools/list` entry (see [[McpTool.withMeta]]). */
+    def withMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[In, Out, R] =
+      copy(definition = definition.copy(meta = Some(meta)))
 
   /** Builder produced by [[apply]] — holds the `ToolDefinition` and captures `In`/`Out` so the
     * handler call site can infer the effect type `F` from the lambda's return.
@@ -843,7 +943,17 @@ object McpPrompt:
 final case class McpStaticResource private (
     definition: ResourceDefinition,
     handler: () => ZIO[Any, Throwable, String | Array[Byte]]
-)
+):
+
+  /** Set the `_meta` of the resource's entry on `resources/list`. Replaces any meta set before. */
+  def withMeta(meta: Map[String, zio.json.ast.Json]): McpStaticResource =
+    copy(definition = definition.copy(meta = Some(meta)))
+
+  /** Set the `_meta` of every contents item `resources/read` returns for this resource. Replaces
+    * any contents meta set before.
+    */
+  def withContentsMeta(meta: Map[String, zio.json.ast.Json]): McpStaticResource =
+    copy(definition = definition.copy(contentsMeta = Some(meta)))
 
 object McpStaticResource:
 
@@ -851,7 +961,18 @@ object McpStaticResource:
   final case class WithEnv[R] private[McpStaticResource] (
       definition: ResourceDefinition,
       handler: () => ZIO[R, Throwable, String | Array[Byte]]
-  )
+  ):
+
+    /** Set the `_meta` of the resource's entry on `resources/list`. Replaces any meta set before.
+      */
+    def withMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[R] =
+      copy(definition = definition.copy(meta = Some(meta)))
+
+    /** Set the `_meta` of every contents item `resources/read` returns for this resource. Replaces
+      * any contents meta set before.
+      */
+    def withContentsMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[R] =
+      copy(definition = definition.copy(contentsMeta = Some(meta)))
 
   /** Builder produced by [[apply]] — carries the `ResourceDefinition`; apply it with your body. */
   final class Builder private[McpStaticResource] (definition: ResourceDefinition):
@@ -931,7 +1052,19 @@ final case class McpTemplateResource[In] private (
     definition: ResourceDefinition,
     handler: In => ZIO[Any, Throwable, String | Array[Byte]],
     private[fastmcp] val decoder: McpDecoder[In]
-)
+):
+
+  /** Set the `_meta` of the resource's entry on `resources/templates/list`. Replaces any meta set
+    * before.
+    */
+  def withMeta(meta: Map[String, zio.json.ast.Json]): McpTemplateResource[In] =
+    copy(definition = definition.copy(meta = Some(meta)))
+
+  /** Set the `_meta` of every contents item `resources/read` returns for this resource. Replaces
+    * any contents meta set before.
+    */
+  def withContentsMeta(meta: Map[String, zio.json.ast.Json]): McpTemplateResource[In] =
+    copy(definition = definition.copy(contentsMeta = Some(meta)))
 
 object McpTemplateResource:
 
@@ -940,7 +1073,19 @@ object McpTemplateResource:
       definition: ResourceDefinition,
       handler: In => ZIO[R, Throwable, String | Array[Byte]],
       private[fastmcp] val decoder: McpDecoder[In]
-  )
+  ):
+
+    /** Set the `_meta` of the resource's entry on `resources/templates/list`. Replaces any meta set
+      * before.
+      */
+    def withMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[In, R] =
+      copy(definition = definition.copy(meta = Some(meta)))
+
+    /** Set the `_meta` of every contents item `resources/read` returns for this resource. Replaces
+      * any contents meta set before.
+      */
+    def withContentsMeta(meta: Map[String, zio.json.ast.Json]): WithEnv[In, R] =
+      copy(definition = definition.copy(contentsMeta = Some(meta)))
 
   private def normalizeArguments(
       arguments: List[ResourceArgument]

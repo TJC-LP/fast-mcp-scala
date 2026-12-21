@@ -10,7 +10,8 @@ import zio.json.*
 import zio.json.ast.Json
 
 import com.tjclp.fastmcp.codec.{DefaultDecodeContext, JsonLimits}
-import com.tjclp.fastmcp.core.TaskOwnerKey
+import com.tjclp.fastmcp.core.{ResourceDefinition, StructuredToolResult, TextContent}
+import com.tjclp.fastmcp.core.{TaskOwnerKey, ToolDefinition}
 import com.tjclp.fastmcp.core.skills.{McpSkill, SkillUri}
 import com.tjclp.fastmcp.core.wire.{Implementation, Resource, ServerCapabilities, Skill}
 import com.tjclp.fastmcp.server.*
@@ -519,6 +520,132 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
   test("the companions of the settings classes still print as their class name") {
     McpServerSettings.toString shouldBe "McpServerSettings"
     TaskSettings.toString shouldBe "TaskSettings"
+  }
+
+  // ---- the definition classes that gained `_meta` fields after 1.2.0 (TJC-7018) ----
+  // Their leading fields have no defaults, so the `Shape` harness (which reads default getters)
+  // does not fit: constructor, `apply` and `copy` are looked up by their 1.0.0 to 1.2.0 descriptors.
+
+  /** `withMeta` is a current value whose meta fields are set; `old` are its fields as 1.2.0 had
+    * them (the first `types.size`); `plain` is the same value with the meta fields at their
+    * defaults.
+    */
+  private def checkOldCaseClassSignatures(
+      cls: Class[?],
+      companion: AnyRef,
+      types: List[Class[?]],
+      plain: Product,
+      withMeta: Product
+  ): Unit =
+    val n = types.size
+    plain.productArity should be > n
+    withMeta should not be plain
+    withMeta.productIterator.take(n).toList shouldBe plain.productIterator.take(n).toList
+    val arguments = boxed(plain.productIterator.take(n))
+
+    publicConstructor(cls, types).newInstance(arguments*) shouldBe plain
+    val onCompanion = publicMethod(companion.getClass, "apply", types)
+    onCompanion.invoke(companion, arguments*) shouldBe plain
+    val static = publicMethod(cls, "apply", types)
+    Modifier.isStatic(static.getModifiers) shouldBe true
+    static.invoke(companion, arguments*) shouldBe plain
+
+    // The old `copy` keeps the fields it does not know.
+    publicMethod(cls, "copy", types).invoke(withMeta, arguments*) shouldBe withMeta
+    val _ = publicMethod(cls, "copy", types).invoke(plain, arguments*) shouldBe plain
+
+  private val someMeta: Option[Map[String, Json]] = Some(Map("k" -> Json.Str("v")))
+  private val list = classOf[List[?]]
+
+  test("ToolDefinition: the 12-field constructor, apply and copy of 1.0.0 to 1.2.0") {
+    val plain = ToolDefinition("t", Some("d"))
+    checkOldCaseClassSignatures(
+      classOf[ToolDefinition],
+      ToolDefinition,
+      // `ToolInputSchema` is an opaque `String`.
+      List(
+        classOf[String],
+        option,
+        classOf[String],
+        option,
+        list,
+        boolean,
+        option,
+        list,
+        option,
+        option,
+        option,
+        option
+      ),
+      plain,
+      plain.copy(meta = someMeta)
+    )
+    plain.productElementNames.toList.last shouldBe "meta"
+  }
+
+  test("ResourceDefinition: the 6-field constructor, apply and copy of 1.0.0 to 1.2.0") {
+    val plain = ResourceDefinition("x://y", Some("n"), None)
+    checkOldCaseClassSignatures(
+      classOf[ResourceDefinition],
+      ResourceDefinition,
+      List(classOf[String], option, option, option, boolean, option),
+      plain,
+      plain.copy(meta = someMeta, contentsMeta = someMeta)
+    )
+    plain.productElementNames.toList.takeRight(2) shouldBe List("meta", "contentsMeta")
+  }
+
+  test("StructuredToolResult: the 2-field constructor, apply and copy of 1.0.0 to 1.2.0") {
+    val plain = StructuredToolResult(List(TextContent("x")), Some(Json.Num(1)), None)
+    checkOldCaseClassSignatures(
+      classOf[StructuredToolResult],
+      StructuredToolResult,
+      List(list, option),
+      plain,
+      plain.copy(meta = someMeta)
+    )
+  }
+
+  test("the companions of the definition classes still print as their class name") {
+    ToolDefinition.toString shouldBe "ToolDefinition"
+    ResourceDefinition.toString shouldBe "ResourceDefinition"
+    StructuredToolResult.toString shouldBe "StructuredToolResult"
+  }
+
+  test("@Tool and @Resource: the annotation constructors of 1.0.0 to 1.2.0") {
+    val tool = publicConstructor(
+      classOf[com.tjclp.fastmcp.core.Tool],
+      List(option, option, list, option, boolean, option, list, option) ++ List.fill(7)(option)
+    ).newInstance(
+      (List[AnyRef](Some("n"), None, Nil, None, Boolean.box(false), None, Nil, None) ++
+        List.fill[AnyRef](7)(None))*
+    ) match
+      case tool: com.tjclp.fastmcp.core.Tool => tool
+      case other => fail(s"not a Tool: $other")
+    tool.name shouldBe Some("n")
+    tool.meta shouldBe None
+
+    val resource = publicConstructor(
+      classOf[com.tjclp.fastmcp.core.Resource],
+      List(classOf[String], option, option, option)
+    ).newInstance("x://y", None, None, Some("text/plain")) match
+      case resource: com.tjclp.fastmcp.core.Resource => resource
+      case other => fail(s"not a Resource: $other")
+    resource.uri shouldBe "x://y"
+    (resource.meta, resource.contentsMeta) shouldBe ((None, None))
+  }
+
+  test("ResourceManager.readResourceWithMime and the 3-argument resourceContentsToWire remain") {
+    publicMethod(
+      classOf[ResourceManager[?]],
+      "readResourceWithMime",
+      List(classOf[String], option)
+    ).getReturnType shouldBe classOf[ZIO[?, ?, ?]]
+    publicMethod(
+      com.tjclp.fastmcp.server.router.WireMapping.getClass,
+      "resourceContentsToWire",
+      List(classOf[String], option, classOf[Object])
+    ).getReturnType.getName shouldBe "com.tjclp.fastmcp.core.wire.ResourceContents"
   }
 
   test("ToolManager: the no-argument constructor of 1.0.x") {

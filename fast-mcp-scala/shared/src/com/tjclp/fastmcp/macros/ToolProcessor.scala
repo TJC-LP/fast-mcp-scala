@@ -91,6 +91,11 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
           )
         }
 
+    val metaExpr: Expr[Option[Map[String, zio.json.ast.Json]]] =
+      MacroUtils.parseToolMeta(toolAnnot) match
+        case Some(literal) => '{ Some(MacroUtils.metaFromLiteral(${ Expr(literal) })) }
+        case None => '{ None }
+
     val methodRefExpr = methodRef(ownerSym, methodSym)
 
     // The parameter that receives the request's McpContext, recognised by type (any name). It is
@@ -299,7 +304,11 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
                   (args: Map[String, Any], ctxOpt: Option[McpContext]) =>
                     run(args, ctxOpt).map { value =>
                       val typed = value.asInstanceOf[a]
-                      StructuredToolResult(encoder.encode(typed), encoder.encodeStructured(typed))
+                      StructuredToolResult(
+                        encoder.encode(typed),
+                        encoder.encodeStructured(typed),
+                        None
+                      )
                     }
                 }
           case _ => handler
@@ -316,7 +325,8 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
               description = ${ Expr(finalDesc) },
               inputSchema = ToolInputSchema.unsafeFromJsonString($schemaWithMetadata.toJson),
               annotations = $annotationsExpr,
-              taskSupport = $taskSupportExpr
+              taskSupport = $taskSupportExpr,
+              meta = $metaExpr
             ),
             handler = $encodedHandler
               .asInstanceOf[com.tjclp.fastmcp.server.manager.ContextualToolHandler[R]],

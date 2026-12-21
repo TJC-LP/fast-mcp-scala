@@ -195,6 +195,54 @@ override def settings = McpServerSettings(exposeTemplatesEndpoint = true)
 
 A placeholder matches a non-empty run of characters within one path segment (never `/`); literal text is matched verbatim (not as a regex); placeholders in the same segment must be separated by literal text. A template that breaks the rules (`x://{a}{b}`, a repeated placeholder name, unbalanced braces) is a compile-time error on `@Resource`; a typed `McpTemplateResource` with such a pattern fails when it is registered, with the reason in the error. `resources/read` on a template returns the `mimeType` the template declares. An annotated resource that does not state a `mimeType` advertises none (a binary body is served as `application/octet-stream`); the typed contracts default to `text/plain`. Client URIs longer than `limits.maxUriChars` (8192) are rejected with `-32602`.
 
+## `_meta` on tools, resources and results
+
+MCP lets a server attach a `_meta` object to a tool, a resource and a result; extensions read their
+settings from it. On the annotation path it is a JSON object written as a string literal, the
+convention of `@Param(schema = ...)`:
+
+```scala 3 raw
+import com.tjclp.fastmcp.core.StructuredToolResult
+import zio.json.ast.Json
+
+@Tool(name = Some("search"), meta = Some("""{"com.example/owner": "search"}"""))
+def search(query: String): StructuredToolResult =
+  StructuredToolResult(
+    content = List(TextContent(s"results for $query")),
+    structured = None,
+    meta = Some(Map("com.example/trace" -> Json.Str("t-1")))   // CallToolResult._meta
+  )
+
+@Resource(
+  uri = "docs://guide",
+  meta = Some("""{"com.example/kind": "guide"}"""),            // the resources/list entry
+  contentsMeta = Some("""{"com.example/audience": "public"}""")  // each resources/read contents item
+)
+def guide(): String = "..."
+```
+
+A typed contract takes a `Map[String, Json]`:
+
+```scala 3 raw
+val search = McpTool[SearchArgs, String](name = "search")(args => run(args))
+  .withMeta(Map("com.example/owner" -> Json.Str("search")))
+
+val guide = McpStaticResource(uri = "docs://guide")("...")
+  .withMeta(Map("com.example/kind" -> Json.Str("guide")))
+  .withContentsMeta(Map("com.example/audience" -> Json.Str("public")))
+```
+
+`withMeta` / `withContentsMeta` also exist on `McpTemplateResource` and on the environment-aware
+forms, and each call replaces what was set before. A typed tool sets a result's `_meta` by
+returning a `StructuredToolResult` (`McpTool[In, StructuredToolResult]`), which is sent as the
+handler built it. The same fields are on `ToolDefinition` (`meta`) and `ResourceDefinition`
+(`meta`, `contentsMeta`) for the programmatic API.
+
+A literal that is not JSON, or is not a JSON object, is a compile-time error, and so is a
+non-literal argument. A tool's `_meta` is written for protocol revisions from 2025-06-18, the first
+with `Tool._meta`; resource and result `_meta` are written for every revision. Nothing is written
+where no meta is set. Prompts have no `_meta` yet.
+
 ## Skills (`io.modelcontextprotocol/skills`)
 
 Publish [Agent Skills](https://agentskills.io/specification) alongside tools, resources and prompts.

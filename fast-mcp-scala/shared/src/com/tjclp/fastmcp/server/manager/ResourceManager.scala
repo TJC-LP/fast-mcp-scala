@@ -5,6 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
 
 import zio.*
+import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.ResourceDefinition
 import com.tjclp.fastmcp.jsonrpc.{McpError, McpErrorCarrier}
@@ -227,12 +228,21 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
       uri: String,
       context: Option[McpContext]
   ): ZIO[R, Throwable, (Option[String], String | Array[Byte])] =
+    readResourceWithMeta(uri, context).map((mime, body, _) => (mime, body))
+
+  /** [[readResourceWithMime]] plus the `_meta` of the contents item: the `contentsMeta` of the
+    * static resource or template that served the body, `None` for a mounted tree.
+    */
+  def readResourceWithMeta(
+      uri: String,
+      context: Option[McpContext]
+  ): ZIO[R, Throwable, (Option[String], String | Array[Byte], Option[Map[String, Json]])] =
     Option(staticResources.get(uri)) match
       case Some((definition, handler)) =>
         handler()
           .mapBoth(
             e => new ResourceAccessError(s"Error accessing static resource '$uri'", Some(e)),
-            body => (definition.mimeType, body)
+            body => (definition.mimeType, body, definition.contentsMeta)
           )
       case None =>
         val fromSources: ZIO[R, Throwable, Option[(Option[String], String | Array[Byte])]] =
@@ -248,7 +258,7 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
               case (None, _) => ZIO.none
             }
         fromSources.flatMap {
-          case Some(result) => ZIO.succeed(result)
+          case Some((mime, body)) => ZIO.succeed((mime, body, None))
           case None =>
             findMatchingTemplate(uri) match
               case Some((_, definition, handler, params)) =>
@@ -268,7 +278,7 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
                       val declared = body match
                         case _: Array[Byte] => definition.mimeType.filterNot(_ == "text/plain")
                         case _ => definition.mimeType
-                      (declared, body)
+                      (declared, body, definition.contentsMeta)
                   )
               case None =>
                 ZIO.fail(new ResourceNotFoundError(uri))

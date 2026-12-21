@@ -30,6 +30,17 @@ MethodNoLongerCheckedProblem com.tjclp.fastmcp.codec.DefaultDecodeContext.this #
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.manager.ToolManager.this # the no-argument constructor of 1.0.x; validateInput takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.Builtins.this     # the 12-parameter constructor of 1.0.x, from before the Skills extension
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.RouterBuilder.build # the 11-parameter build of 1.0.x, from before the Skills extension
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ToolDefinition.this        # the 12-field constructor of 1.0.0 to 1.2.0; meta takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ToolDefinition.apply       # the 12-field apply of 1.0.0 to 1.2.0, called by code the 1.x @Tool macro expanded; meta takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ToolDefinition.copy        # the 12-field copy of 1.0.0 to 1.2.0; meta keeps its value
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ResourceDefinition.this    # the 6-field constructor of 1.0.0 to 1.2.0; meta and contentsMeta take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ResourceDefinition.apply   # the 6-field apply of 1.0.0 to 1.2.0, called by code the 1.x @Resource macro expanded; meta and contentsMeta take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.ResourceDefinition.copy    # the 6-field copy of 1.0.0 to 1.2.0; meta and contentsMeta keep their values
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.StructuredToolResult.this  # the 2-field constructor of 1.0.0 to 1.2.0; meta takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.StructuredToolResult.apply # the 2-field apply of 1.0.0 to 1.2.0, called by code the 1.1 and 1.2 @Tool macro expanded; meta takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.StructuredToolResult.copy  # the 2-field copy of 1.0.0 to 1.2.0; meta keeps its value
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.Tool.this                  # the 15-parameter annotation constructor of 1.0.0 to 1.2.0; meta takes its default
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.Resource.this              # the 4-parameter annotation constructor of 1.0.0 to 1.2.0; meta and contentsMeta take their defaults
 
 # --- Accepted breaks ---
 #

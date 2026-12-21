@@ -109,7 +109,7 @@ class DefaultArgumentsJsTest extends AnyFunSuite:
   /** `tools/call` through the tool manager, which enforces the advertised schema first. */
   private def call(server: McpServer[Any], tool: String, args: (String, Json)*): Either[Throwable, String] =
     runUnsafe(server.toolManager.callTool(tool, args.toMap, None).either).map {
-      case StructuredToolResult(content, _) => content.collect { case t: TextContent => t.text }.mkString
+      case StructuredToolResult(content, _, _) => content.collect { case t: TextContent => t.text }.mkString
       case other => other.toString
     }
 

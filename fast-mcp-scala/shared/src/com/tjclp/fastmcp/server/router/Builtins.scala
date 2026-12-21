@@ -240,15 +240,15 @@ final class Builtins[R](
       ctx <- contextFor(session)
       modern <- session.currentRequestContext.map(_.isDefined)
       read <- resourceManager
-        .readResourceWithMime(req.uri, Some(ctx))
+        .readResourceWithMeta(req.uri, Some(ctx))
         .mapError {
           // 2026-07-28 folded resource misses into -32602; legacy sessions keep the reserved
           // -32002 their spec revisions promise. The manager is era-blind, so re-code here.
           case e: ResourceNotFoundError if !modern => McpError.legacyResourceNotFound(e.uri)
           case other => McpError.fromThrowable(other)
         }
-      (mime, body) = read
-      contents = WireMapping.resourceContentsToWire(req.uri, mime, body)
+      (mime, body, contentsMeta) = read
+      contents = WireMapping.resourceContentsToWire(req.uri, mime, body, contentsMeta)
       json <- ok(ReadResourceResult(contents = List(contents)))
     yield json
 
