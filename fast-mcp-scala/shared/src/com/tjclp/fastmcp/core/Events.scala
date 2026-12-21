@@ -2,7 +2,10 @@ package com.tjclp.fastmcp.core
 
 import java.time.Instant
 
+import scala.annotation.implicitNotFound
+
 import zio.*
+import zio.json.JsonEncoder
 import zio.json.ast.Json
 
 import com.tjclp.fastmcp.server.{McpContext, McpServerCore}
@@ -97,6 +100,42 @@ final class EventPoll[+Args] private[fastmcp] (
     val notBefore: Option[Instant]
 )
 
+/** Turns the payload of an event into the JSON it is delivered as. There is one for every type with
+  * a zio-json `JsonEncoder`, for every case class, and for `Unit` (`{}`).
+  *
+  * An `McpEncoder` is not used: it renders a tool result as content, for which JSON is optional,
+  * while an event has nothing but JSON. A payload type with a hand-written `McpEncoder` is
+  * therefore delivered as its `JsonEncoder` or its fields say.
+  */
+@implicitNotFound(
+  "No EventPayloadEncoder[${A}] found: the payload of an event is delivered as a JSON object. A case " +
+    "class has an encoder; for another type define a given zio.json.JsonEncoder[${A}]"
+)
+trait EventPayloadEncoder[A]:
+  def encode(payload: A): Either[String, Json]
+
+/** Consulted after the instances of the companion itself. */
+trait EventPayloadEncoderLowPriority:
+
+  given fromJsonEncoder[A](using encoder: JsonEncoder[A]): EventPayloadEncoder[A] =
+    EventPayloadEncoder.instance(encoder.toJsonAST(_))
+
+  /** A case class without a `JsonEncoder`: the same derivation as for tool results. */
+  inline given derived[A](using
+      m: scala.deriving.Mirror.ProductOf[A],
+      ev: scala.util.NotGiven[JsonEncoder[A]]
+  ): EventPayloadEncoder[A] =
+    val encoder = com.tjclp.fastmcp.macros.ZioJsonEnumDerivation.deriveEncoder[A](using m)
+    EventPayloadEncoder.instance(encoder.toJsonAST(_))
+
+object EventPayloadEncoder extends EventPayloadEncoderLowPriority:
+
+  def instance[A](f: A => Either[String, Json]): EventPayloadEncoder[A] =
+    new EventPayloadEncoder[A]:
+      def encode(payload: A): Either[String, Json] = f(payload)
+
+  given unit: EventPayloadEncoder[Unit] = instance(_ => Right(Json.Obj()))
+
 /** Typed contract for an event type (Events extension, `io.modelcontextprotocol/events`).
   *
   * {{{
@@ -135,7 +174,7 @@ final class McpEvent[Args, Payload, -R] private (
     val maxEvents: Int,
     private[fastmcp] val pollSource: Option[McpEvent.PollSource[R]],
     decoder: McpDecoder[Args],
-    encoder: McpEncoder[Payload]
+    encoder: EventPayloadEncoder[Payload]
 ):
 
   /** The delivery modes this event type offers: those a source was attached for. */
@@ -174,12 +213,13 @@ final class McpEvent[Args, Payload, -R] private (
             ctx
           )
           events <- ZIO.foreach(batch.events) { event =>
-            encoder.encodeStructured(event.data) match
-              case Some(data: Json.Obj) => ZIO.succeed(event.copy(data = data))
-              case _ =>
+            encoder.encode(event.data) match
+              case Right(data: Json.Obj) => ZIO.succeed(event.copy(data = data))
+              case other =>
                 ZIO.fail(
                   com.tjclp.fastmcp.jsonrpc.McpError.internalError(
-                    s"event '$eventName': the payload of an event must encode to a JSON object"
+                    s"event '$eventName': the payload must encode to a JSON object" +
+                      other.left.toOption.fold("")(reason => s" ($reason)")
                   )
                 )
           }
@@ -257,7 +297,7 @@ object McpEvent:
       input: ToolSchemaProvider[Args],
       payload: ToolOutputSchemaProvider[Payload],
       decoder: McpDecoder[Args],
-      encoder: McpEncoder[Payload]
+      encoder: EventPayloadEncoder[Payload]
   ): McpEvent[Args, Payload, Any] =
     new McpEvent[Args, Payload, Any](
       name,

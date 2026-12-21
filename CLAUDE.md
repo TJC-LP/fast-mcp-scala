@@ -317,7 +317,8 @@ deprecated flat `ui/resourceUri` key is not written. Reference: `docs/apps.md`, 
 Poll delivery only (TJC-7022; `ext-events@537c03d0`, blob `a9550a57`); push is TJC-7023, webhooks
 TJC-7024. `McpEvent[Args, Payload, R]` (`core/Events.scala`, final class + builders, root-exported)
 gets a source with `.poll(start)(fetch)`: `start` answers a null cursor ("from now", never events),
-`fetch` an `EventPoll`. `server.event(e)` / `McpServerApp.events` → `EventRegistry`
+`fetch` an `EventPoll`. Payloads go through `EventPayloadEncoder` (`JsonEncoder` or derived), never
+`McpEncoder`, whose structured form is optional. `server.event(e)` / `McpServerApp.events` → `EventRegistry`
 (`server/router/EventsSupport.scala`: registration checks, `events/list` pages of 100 with
 `SkillCursor`, `events/poll`), read at each request. Rules, do not regress: 2026-07-28 only
 (declared through `toModernCapabilities(..., events)`, never in `initialize`; `events/*` are in

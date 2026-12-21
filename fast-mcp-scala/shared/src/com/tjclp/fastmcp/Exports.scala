@@ -10,6 +10,7 @@ export core.{
   EventBatch,
   EventDeliveryMode,
   EventOccurrence,
+  EventPayloadEncoder,
   EventPoll,
   ImageContent,
   LoggingLevel,

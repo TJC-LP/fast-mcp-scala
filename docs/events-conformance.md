@@ -26,7 +26,7 @@ is the whole of the evidence.
 | 4 | A server that does not offer the extension answers `events/*` with `-32601` (§Capability Negotiation) | "a server without event types declares nothing and answers -32601", "push and webhook methods are not served" |
 | 5 | Event type descriptor; `delivery` is non-empty; `title` and `_meta` optional (§Listing Available Events) | "events/list describes an event type", "title and _meta are absent when not set", "registrations that cannot be served are refused" |
 | 6 | `events/list` is paginated like `tools/list` | "events/list is paginated by name, and refuses a cursor that is not its own" |
-| 7 | `EventOccurrence` fields; poll carries the cursor at the response level (§Event Occurrences) | "a poll with a cursor returns the occurrences after it", "a delivered payload conforms to the advertised payloadSchema" |
+| 7 | `EventOccurrence` fields; poll carries the cursor at the response level (§Event Occurrences) | "a poll with a cursor returns the occurrences after it", "a delivered payload conforms to the advertised payloadSchema", "payloads are delivered as JSON whatever McpEncoder the type has" |
 | 8 | `cursor: null` starts from now, no events, a fresh cursor; absent means `null` (§Cursor Lifecycle) | "a poll without a cursor starts from now…" |
 | 9 | `maxEvents` caps the batch; a partial batch has `hasMore: true` (§Poll-Based Delivery) | "maxEvents pages through a backlog with hasMore, arguments applied", "the event type's own limit caps maxEvents…", "a source that returns more than maxEvents is an internal error…" |
 | 10 | `nextPollMs` is the server's recommendation | "a poll without a cursor…", "what the source reports is passed on…" |

@@ -42,7 +42,8 @@ sequence it, before the server runs.
 
 `inputSchema` is derived from the arguments type as for a tool and is enforced on every poll
 (`-32602`). `payloadSchema` is derived from the payload type; a payload must encode to a JSON
-object. Use `Unit` for an event type without arguments.
+object. A case class does; a `JsonEncoder` of your own is honoured, and an `McpEncoder`, which renders
+tool results, is not used. Use `Unit` for an event type without arguments.
 
 ## The two functions
 

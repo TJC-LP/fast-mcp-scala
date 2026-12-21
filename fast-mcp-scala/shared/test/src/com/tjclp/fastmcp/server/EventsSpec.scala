@@ -18,6 +18,20 @@ import com.tjclp.fastmcp.server.transport.MessageLoop
 case class EvFilter(@Param("Only this severity") severity: Option[String])
 case class EvIncident(id: String, severity: String)
 
+/** Rendered as text when a tool returns it; an event must still deliver its fields. */
+case class EvTextual(id: String)
+
+object EvTextual:
+  given McpEncoder[EvTextual] = McpEncoder.instance(v => List(TextContent(s"textual ${v.id}")))
+
+/** A payload whose author chose the JSON. */
+case class EvRenamed(id: String)
+
+object EvRenamed:
+
+  given JsonEncoder[EvRenamed] =
+    JsonEncoder[Json].contramap(v => Json.Obj("identifier" -> Json.Str(v.id)))
+
 object EventsApp extends McpServerApp[Stdio, EventsApp.type]:
   override def events: List[McpEvent[?, ?, Any]] = List(EventsSpec.incidents)
 
@@ -347,6 +361,27 @@ class EventsSpec extends AsyncFunSuite:
     yield
       assert(first.text("error", "code") == "-32024")
       assert(later.text("error", "code") == "-32024"))
+  }
+
+  test("payloads are delivered as JSON whatever McpEncoder the type has") {
+    def one[P](event: McpEvent[Unit, P, Any], payload: P) =
+      event.poll((_, _) => ZIO.succeed("0"))((_, _) =>
+        ZIO.succeed(EventBatch(List(EventOccurrence("e1", Instant.EPOCH, payload)), "1"))
+      )
+    val textual = one(McpEvent[Unit, EvTextual]("textual", "An event"), EvTextual("a"))
+    val renamed = one(McpEvent[Unit, EvRenamed]("renamed", "An event"), EvRenamed("a"))
+    val empty = one(McpEvent[Unit, Unit]("empty", "An event"), ())
+    def data(event: McpEvent[?, ?, Any]) =
+      poll(s""""name":"${event.name}","cursor":"0"""", event)
+        .map(_.items("result", "events").map(_.text("data")))
+    run(for
+      first <- data(textual)
+      second <- data(renamed)
+      third <- data(empty)
+    yield
+      assert(first == List("""{"id":"a"}"""))
+      assert(second == List("""{"identifier":"a"}"""))
+      assert(third == List("{}")))
   }
 
   test("the general-purpose errors carry their typed data") {
