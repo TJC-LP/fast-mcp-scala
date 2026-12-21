@@ -309,6 +309,28 @@ trait McpServerCore[R]:
   ): ZIO[Any, Throwable, McpServerCore[R]] =
     ZIO.fail(McpServerCore.completionUnsupported(this))
 
+  // --- Event types (io.modelcontextprotocol/events) ---
+
+  /** Register an event type ([[core.McpEvent]]). The first one declares the Events extension in
+    * `server/discover` and routes `events/list` and `events/poll`, on MCP 2026-07-28 only: the
+    * extension is not defined for earlier revisions. Register before the server runs.
+    *
+    * Fails with an `IllegalArgumentException`, and registers nothing, when the name is taken, the
+    * name or the description is empty, no delivery mode is attached, or the `inputSchema` is not an
+    * object schema or has an invalid `x-mcp-header` annotation.
+    *
+    * Added after 1.3.0. The default, for implementations that do not override it, fails with an
+    * `UnsupportedOperationException`. [[McpServer]] implements it.
+    */
+  def event(@unused event: core.McpEvent[?, ?, R]): ZIO[Any, Throwable, McpServerCore[R]] =
+    ZIO.fail(
+      new UnsupportedOperationException(
+        s"${getClass.getName} does not implement McpServerCore.event: it cannot register an " +
+          "event type. The method was added to the trait after fast-mcp-scala 1.3.0; McpServer " +
+          "implements it."
+      )
+    )
+
   // --- Extension registration ---
 
   /** Register an [[McpExtension]]: the server declares it under `capabilities.extensions` (in

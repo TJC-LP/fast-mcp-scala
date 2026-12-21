@@ -64,6 +64,13 @@ object ErrorCodes:
   val MissingRequiredClientCapability: Int = -32021
   val UnsupportedProtocolVersion: Int = -32022
 
+  // General-purpose codes the Events extension (SEP-3415) allocated.
+  val NotFound: Int = -32023
+  val Forbidden: Int = -32024
+  val ResourceExhausted: Int = -32025
+  val Unsupported: Int = -32026
+  val CallbackEndpointError: Int = -32027
+
   // Implementation-defined transport-level codes (JSON-RPC server-error range; TS SDK parity for
   // HTTP-layer rejections that never reach the router).
   val TransportError: Int = -32000
