@@ -101,13 +101,117 @@ case class ToolDefinition(
     timeoutMillis: Option[Long] = None,
     annotations: Option[ToolAnnotations] = None,
     taskSupport: Option[TaskSupport] = None,
-    outputSchema: Option[ToolOutputSchema] = None
+    outputSchema: Option[ToolOutputSchema] = None,
+    // The tool's `_meta` on its `tools/list` entry (protocol revisions from 2025-06-18).
+    meta: Option[Map[String, Json]] = None
 ):
 
   /** Effective task-support resolution: `None` (unspecified) is treated as
     * [[TaskSupport.Forbidden]] per spec 2025-11-25 §"Tool-Level Negotiation".
     */
   def effectiveTaskSupport: TaskSupport = taskSupport.getOrElse(TaskSupport.Forbidden)
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 12-field constructor. `meta` takes its default.
+  @annotation.nowarn("cat=deprecation")
+  private[fastmcp] def this(
+      name: String,
+      description: Option[String],
+      inputSchema: ToolInputSchema,
+      version: Option[String],
+      examples: List[ToolExample],
+      deprecated: Boolean,
+      deprecationMessage: Option[String],
+      tags: List[String],
+      timeoutMillis: Option[Long],
+      annotations: Option[ToolAnnotations],
+      taskSupport: Option[TaskSupport],
+      outputSchema: Option[ToolOutputSchema]
+  ) =
+    this(
+      name,
+      description,
+      inputSchema,
+      version,
+      examples,
+      deprecated,
+      deprecationMessage,
+      tags,
+      timeoutMillis,
+      annotations,
+      taskSupport,
+      outputSchema,
+      None
+    )
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 12-field `copy`. `meta` keeps its value.
+  @annotation.nowarn("cat=deprecation")
+  private[fastmcp] def copy(
+      name: String,
+      description: Option[String],
+      inputSchema: ToolInputSchema,
+      version: Option[String],
+      examples: List[ToolExample],
+      deprecated: Boolean,
+      deprecationMessage: Option[String],
+      tags: List[String],
+      timeoutMillis: Option[Long],
+      annotations: Option[ToolAnnotations],
+      taskSupport: Option[TaskSupport],
+      outputSchema: Option[ToolOutputSchema]
+  ): ToolDefinition =
+    new ToolDefinition(
+      name,
+      description,
+      inputSchema,
+      version,
+      examples,
+      deprecated,
+      deprecationMessage,
+      tags,
+      timeoutMillis,
+      annotations,
+      taskSupport,
+      outputSchema,
+      meta
+    )
+
+object ToolDefinition:
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 12-field `apply`, which code expanded by the 1.x
+  // `@Tool` macro calls.
+  @annotation.nowarn("cat=deprecation")
+  private[fastmcp] def apply(
+      name: String,
+      description: Option[String],
+      inputSchema: ToolInputSchema,
+      version: Option[String],
+      examples: List[ToolExample],
+      deprecated: Boolean,
+      deprecationMessage: Option[String],
+      tags: List[String],
+      timeoutMillis: Option[Long],
+      annotations: Option[ToolAnnotations],
+      taskSupport: Option[TaskSupport],
+      outputSchema: Option[ToolOutputSchema]
+  ): ToolDefinition =
+    new ToolDefinition(
+      name,
+      description,
+      inputSchema,
+      version,
+      examples,
+      deprecated,
+      deprecationMessage,
+      tags,
+      timeoutMillis,
+      annotations,
+      taskSupport,
+      outputSchema,
+      None
+    )
+
+  // An explicit companion does not get the synthetic one's `toString`.
+  override def toString: String = "ToolDefinition"
 
 // --- Prompt Related Types ---
 

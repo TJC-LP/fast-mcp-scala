@@ -112,7 +112,7 @@ class ToolInputValidationTest extends AnyFunSuite with Matchers:
     runUnsafe(server.toolManager.callTool(name, args.toMap, None).either)
 
   private def rendered(result: Either[Throwable, Any]): String = result match
-    case Right(core.StructuredToolResult(content, _)) =>
+    case Right(core.StructuredToolResult(content, _, _)) =>
       content.collect { case t: TextContent => t.text }.mkString
     case Right(other) => other.toString
     case Left(err) => fail(s"expected a result, got $err")

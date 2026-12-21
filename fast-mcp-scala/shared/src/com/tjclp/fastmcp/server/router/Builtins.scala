@@ -239,6 +239,7 @@ final class Builtins[R](
       _ <- checkUriLength("resources/read", req.uri)
       ctx <- contextFor(session)
       modern <- session.currentRequestContext.map(_.isDefined)
+      // Through `readResourceWithMime`, as in 1.2.0: a subclass that overrides it is honoured.
       read <- resourceManager
         .readResourceWithMime(req.uri, Some(ctx))
         .mapError {
@@ -248,7 +249,8 @@ final class Builtins[R](
           case other => McpError.fromThrowable(other)
         }
       (mime, body) = read
-      contents = WireMapping.resourceContentsToWire(req.uri, mime, body)
+      contentsMeta = resourceManager.contentsMetaOf(req.uri)
+      contents = WireMapping.resourceContentsToWire(req.uri, mime, body, contentsMeta)
       json <- ok(ReadResourceResult(contents = List(contents)))
     yield json
 

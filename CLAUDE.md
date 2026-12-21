@@ -187,6 +187,7 @@ server.tool(addTool) *> server.runStdio()
 - `@Tool` - Marks a method as an MCP tool. Supports behavioral hints:
   - `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`, `returnDirect`
   - `taskSupport: Option[String]` — opt into experimental MCP Tasks polling: `"forbidden"` (default), `"optional"`, or `"required"`. See "Tasks" section below.
+  - `meta: Option[String]` — the tool's `_meta` as a JSON-object string literal (validated at compile time like `@Param(schema)`); `@Resource` has `meta` (list entry) and `contentsMeta` (each `resources/read` contents item)
 - `@Resource` - Marks a method as an MCP resource (static or templated)
 - `@Prompt` - Marks a method as an MCP prompt
 - `@Param` - Describes parameters/fields with metadata:
@@ -201,6 +202,7 @@ server.tool(addTool) *> server.runStdio()
 - `McpPrompt[In]` / `McpPrompt[In, R](...)` - Typed prompt with manual argument metadata
 - `McpStaticResource` / `McpStaticResource.withEnv[R]` - Typed static resource
 - `McpTemplateResource[In]` / `McpTemplateResource[In, R](...)` - Typed resource template
+- `_meta` (TJC-7018): `McpTool#withMeta`, `withMeta` / `withContentsMeta` on `McpStaticResource` / `McpTemplateResource` (and every `WithEnv` form), backed by `ToolDefinition.meta`, `ResourceDefinition.meta` / `contentsMeta` and `StructuredToolResult.meta` (→ `CallToolResult._meta`; `McpTool[In, StructuredToolResult]` is passed through by `McpServerCore.structuredResult`; its `outputSchema` comes from `.withOutputSchemaOf[A]`, `.withOutputSchema` is a compile error there). `resources/read` still reads through the overridable `ResourceManager.readResourceWithMime`; the contents meta is `contentsMetaOf`. `Tool._meta` is projected from 2025-06-18 (`WireMapping.toolForVersion`); resource and result meta are not projected; absent meta writes nothing. The annotation literals are parsed at run time by `MacroUtils.metaFromLiteral`, a link target of expanded code. README § "`_meta` on tools, resources and results"
 - `completion/complete`: `server.completion(handler)` on an `McpServer`, or `override def completion: Option[CompletionHandler[Any]]` on an `McpServerApp` (1.1.0; `CompletionHandler` is root-exported). The `completions` capability is advertised only when a provider is registered
 - `McpDecoder[T]` / `McpEncoder[A]` - Platform-neutral codecs
 - `ToolSchemaProvider[A]` - Auto-derives `inputSchema` from `@Param`-annotated case classes on both JVM and JS
@@ -447,6 +449,7 @@ Key test classes:
 - `TaskMrtrCompositionTest` (JVM), `TaskMrtrCompositionJsTest` (JS), `TaskMrtrCompositionNativeTest` (Native) - `withDeferredTask` + `continueAsTask`: `input_required` on the request with no task, the hand-off, `requestState` kept off the handle, a question after the hand-off, no hand-off, the capability gate, a store refusal, legacy sessions
 - `TaskManagerSpec` / `TaskTransportGuardTest` / `LifecycleSoakTest` - task store bounds, sweeper hygiene, `Session.terminate`, interruption atomicity, per-client buckets
 - `TaskMemoryBoundsTest` / `RetainedBytesTest` / `SessionOutboundBoundTest` (JVM), `JsSessionOutboundTest` (JS) - task store byte budgets and what a terminal entry keeps reachable, the size estimator, the bounded out-of-request channel per transport
+- `UserMetaSpec` (`shared/test/src`, all three platforms; fixtures in `downstream/UserMetaFixtures.scala`) and `MetaAnnotationDiagnosticsTest` (JVM) - user `_meta` on both registration paths at the router: `tools/list` per revision, resource and template list entries, `resources/read` contents (static / templated, text / binary), tool result meta, the frames without meta pinned to the 1.2.0 bytes; the compile-time errors of the annotation literals
 - `MacroSchemaDxSpec` (`shared/test/src/downstream`, all three platforms) with `TypedCodecGapsTest` / `SchemaDecoderConsistencyTest` / `McpContextParameterTest` / `ParamSchemaAndDocTest` / `ResourceDxTest` / `DiagnosticsPolishTest` (JVM) - the GH #116 macro and schema DX rows: codecs for `Unit` / enum / `List` / tuple / Java enum, `McpContext` by type, `@Param(schema)` merge and validation, Scaladoc descriptions, template mime type and compile-time template validation, diagnostics wording and positions
 - `AnnotatedResultEncodingSpec` / `SealedHierarchySpec` (`shared/test/src/downstream`, all three platforms) / `AdtArgumentDiagnosticsTest` / `ResultRenderingTest` (JVM) - annotated results through a user-defined encoder vs the pinned 1.0 rendering, sealed-trait arguments (schema, decoding, `@jsonDiscriminator` / `@jsonHint`), the hierarchies that still need a codec
 - `OverloadBindingTest` / `OverloadNegativeTest` (JVM) and `OverloadBindingJsTest` (JS) - exact-overload binding, duplicate-registration and non-literal diagnostics

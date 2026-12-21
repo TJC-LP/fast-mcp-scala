@@ -94,7 +94,7 @@ class ContractDecodeFailureTest extends AnyFunSuite with Matchers:
 
   test("a valid call is unaffected") {
     runUnsafe(server.toolManager.callTool("report", Map("id" -> "job-7"), None)) match
-      case core.StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "job-7"
+      case core.StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "job-7"
       case other => fail(s"unexpected result: $other")
   }
 

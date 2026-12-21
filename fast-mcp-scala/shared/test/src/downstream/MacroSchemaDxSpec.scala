@@ -94,7 +94,7 @@ class MacroSchemaDxSpec extends AsyncFunSuite:
     */
   private def call(server: McpServer[Any], tool: String, args: String): Task[Either[String, String]] =
     server.toolManager.callTool(tool, arguments(args), None).either.map {
-      case Right(StructuredToolResult(content, _)) =>
+      case Right(StructuredToolResult(content, _, _)) =>
         Right(content.collect { case text: TextContent => text.text }.mkString)
       case Right(other) => Right(other.toString)
       case Left(error) => Left(String.valueOf(error.getMessage))

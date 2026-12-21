@@ -12,9 +12,10 @@ import scala.annotation.StaticAnnotation
   * comment, as one line of plain text: the comment markers are removed and the text stops at the
   * first blank line, `@tag` or code block. The same holds for `@Prompt` and `@Resource`.
   *
-  * The `Option` arguments the macro reads (`name`, `description`, `title`, `taskSupport` and the
-  * boolean hints) must be literals — `Some("...")`, `Option("...")`, `None`, or a `final val`
-  * constant; a non-literal argument is a compile-time error rather than being silently dropped.
+  * The `Option` arguments the macro reads (`name`, `description`, `title`, `taskSupport`, `meta`
+  * and the boolean hints) must be literals — `Some("...")`, `Option("...")`, `None`, or a `final
+  * val` constant; a non-literal argument is a compile-time error rather than being silently
+  * dropped.
   *
   * `examples`, `version`, `deprecated`, `deprecationMessage`, `tags` and `timeoutMillis` are
   * metadata only: `scanAnnotations` never reads them and no wire shape carries them. They are
@@ -55,6 +56,11 @@ import scala.annotation.StaticAnnotation
   *   Per-tool opt-in for experimental MCP Tasks (spec 2025-11-25). One of `"forbidden"` (default,
   *   no tasks), `"optional"` (clients may augment with a task), or `"required"` (clients must). Has
   *   no effect unless [[com.tjclp.fastmcp.server.TaskSettings.enabled]] is true on the server.
+  * @param meta
+  *   The tool's `_meta`, a JSON object written as a string literal, for example
+  *   `Some("{\"com.example/owner\": \"search\"}")`. It is written on the tool's `tools/list` entry
+  *   for protocol revisions from 2025-06-18. Literal values only; a literal that is not JSON, or is
+  *   not a JSON object, is a compile-time error.
   */
 class Tool(
     val name: Option[String] = None,
@@ -79,8 +85,47 @@ class Tool(
     val openWorldHint: Option[Boolean] = None,
     val returnDirect: Option[Boolean] = None,
     // Experimental MCP Tasks (spec 2025-11-25)
-    val taskSupport: Option[String] = None
-) extends StaticAnnotation
+    val taskSupport: Option[String] = None,
+    val meta: Option[String] = None
+) extends StaticAnnotation:
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 15-parameter constructor, which the annotations
+  // of an object compiled against those releases name. `meta` takes its default.
+  private[fastmcp] def this(
+      name: Option[String],
+      description: Option[String],
+      examples: List[String],
+      version: Option[String],
+      deprecated: Boolean,
+      deprecationMessage: Option[String],
+      tags: List[String],
+      timeoutMillis: Option[Long],
+      title: Option[String],
+      readOnlyHint: Option[Boolean],
+      destructiveHint: Option[Boolean],
+      idempotentHint: Option[Boolean],
+      openWorldHint: Option[Boolean],
+      returnDirect: Option[Boolean],
+      taskSupport: Option[String]
+  ) =
+    this(
+      name,
+      description,
+      examples,
+      version,
+      deprecated,
+      deprecationMessage,
+      tags,
+      timeoutMillis,
+      title,
+      readOnlyHint,
+      destructiveHint,
+      idempotentHint,
+      openWorldHint,
+      returnDirect,
+      taskSupport,
+      None
+    )
 
 /** Unified annotation for method parameters across Tools, Resources, and Prompts
   *
@@ -150,13 +195,32 @@ class Param(
   *   (`Array[Byte]`) body is served as `application/octet-stream`. (The typed contracts
   *   `McpStaticResource` / `McpTemplateResource` differ: their `mimeType` parameter defaults to
   *   `Some("text/plain")`.)
+  * @param meta
+  *   The `_meta` of the resource's entry on `resources/list` (`resources/templates/list` for a
+  *   template), a JSON object written as a string literal. Literal values only; a literal that is
+  *   not JSON, or is not a JSON object, is a compile-time error.
+  * @param contentsMeta
+  *   The `_meta` of every contents item `resources/read` returns for the resource, a JSON object
+  *   written as a string literal, under the same rules as `meta`.
   */
 class Resource(
     val uri: String,
     val name: Option[String] = None,
     val description: Option[String] = None,
-    val mimeType: Option[String] = None
-) extends StaticAnnotation
+    val mimeType: Option[String] = None,
+    val meta: Option[String] = None,
+    val contentsMeta: Option[String] = None
+) extends StaticAnnotation:
+
+  // Binary compatibility with 1.0.0 to 1.2.0: the 4-parameter constructor, which the annotations
+  // of an object compiled against those releases name. The meta parameters take their defaults.
+  private[fastmcp] def this(
+      uri: String,
+      name: Option[String],
+      description: Option[String],
+      mimeType: Option[String]
+  ) =
+    this(uri, name, description, mimeType, None, None)
 
 /** Marker annotation for methods representing MCP Prompts
   *

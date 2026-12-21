@@ -141,7 +141,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
     )
 
     result match
-      case StructuredToolResult(List(TextContent(text, _, _)), structured) =>
+      case StructuredToolResult(List(TextContent(text, _, _)), structured, _) =>
         text shouldBe """{"sum":7}"""
         structured.map(_.toString) shouldBe Some("""{"sum":7}""")
       case other =>
@@ -415,7 +415,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
     )
     val ok = runUnsafe(server.toolManager.callTool("mood-tool", Map("mood" -> "happy"), None))
     ok match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "happy -"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "happy -"
       case other => fail(s"unexpected: $other")
 
     val bad = runUnsafe(
@@ -449,7 +449,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
       )
     )
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "sad/mixed"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "sad/mixed"
       case other => fail(s"unexpected: $other")
   }
 
@@ -468,7 +468,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
     )
     val r = runUnsafe(server.toolManager.callTool("tone-tool", Map("tone" -> "formal"), None))
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "Formal"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "Formal"
       case other => fail(s"unexpected: $other")
     // The derived (capitalized) name must NOT decode — proving the custom decoder was used.
     val cap = runUnsafe(
@@ -498,7 +498,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
       )
     )
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text should include("Circle")
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text should include("Circle")
       case other => fail(s"unexpected: $other")
   }
 
@@ -514,7 +514,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
     val args = (1 to 10).map(i => s"e$i" -> "A").toMap[String, Any]
     val r = runUnsafe(server.toolManager.callTool("many", args, None))
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "ok"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "ok"
       case other => fail(s"unexpected: $other")
   }
 
@@ -540,7 +540,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
 
     val r = runUnsafe(server.toolManager.callTool("report-tool", Map("mood" -> "happy"), None))
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), structured) =>
+      case StructuredToolResult(List(TextContent(text, _, _)), structured, _) =>
         text should include(""""mood":"happy"""")
         structured.map(_.toString).getOrElse("") should include(""""mood":"happy"""")
       case other => fail(s"unexpected: $other")
@@ -572,7 +572,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
       server.toolManager.callTool("map-tool", Map("tags" -> Map("a" -> 1, "b" -> 2)), None)
     )
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "(a,1),(b,2)"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "(a,1),(b,2)"
       case other => fail(s"unexpected: $other")
   }
 
@@ -596,7 +596,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
       server.toolManager.callTool("either-tool", Map("v" -> Map("Right" -> "x")), None)
     )
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "Rx"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "Rx"
       case other => fail(s"unexpected: $other")
   }
 
@@ -658,7 +658,7 @@ class TypedContractsTest extends AnyFunSuite with Matchers:
       server.toolManager.callTool("gadt-tool", Map("result" -> Map("GOk" -> Map("value" -> 5))), None)
     )
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => text shouldBe "ok:5"
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => text shouldBe "ok:5"
       case other => fail(s"unexpected: $other")
   }
 

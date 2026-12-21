@@ -306,6 +306,97 @@ private[macros] object MacroUtils:
             s"(or true / false), but the literal is $kind."
         )
 
+  /** The literal of a `meta` / `contentsMeta` annotation argument, checked at expansion time: it is
+    * a `_meta` value, so it has to be a JSON object. Anything else aborts compilation at the
+    * argument. `what` names the argument in the diagnostic, e.g. `@Tool(meta)`.
+    */
+  private def parseMetaLiteral(using quotes: Quotes)(
+      argTerm: quotes.reflect.Term,
+      what: String
+  ): Option[String] =
+    import quotes.reflect.*
+    parseOptionStringLiteral(argTerm, what).map { literal =>
+      metaLiteralProblem(what, literal).foreach(problem =>
+        report.errorAndAbort(problem, argTerm.pos)
+      )
+      literal
+    }
+
+  /** Why `literal` cannot be used as the `_meta` object `what` names, if it cannot. */
+  private[macros] def metaLiteralProblem(what: String, literal: String): Option[String] =
+    val example = """{"com.example/owner": "search"}"""
+    literal.fromJson[Json] match
+      case Left(error) =>
+        Some(
+          s"$what is not valid JSON: $error. The literal is sent as a `_meta` value, so it must " +
+            s"be a JSON object such as $example."
+        )
+      case Right(_: Json.Obj) => None
+      case Right(other) =>
+        val kind = other match
+          case _: Json.Str => "a JSON string"
+          case _: Json.Num => "a JSON number"
+          case _: Json.Arr => "a JSON array"
+          case _: Json.Bool => "a JSON boolean"
+          case _ => "null"
+        Some(
+          s"$what must be a JSON object such as $example, because it is sent as a `_meta` " +
+            s"value, but the literal is $kind."
+        )
+
+  /** The `meta` literal of a `@Tool` annotation (validated; see [[parseMetaLiteral]]). */
+  def parseToolMeta(using quotes: Quotes)(term: quotes.reflect.Term): Option[String] =
+    import quotes.reflect.*
+    var meta: Option[String] = None
+    term match
+      case Apply(Select(New(_), _), argTerms) =>
+        argTerms.zipWithIndex.foreach {
+          case (NamedArg("meta", valueTerm), _) => meta = parseMetaLiteral(valueTerm, "@Tool(meta)")
+          case (NamedArg(_, _), _) => ()
+          // Constructor position of `meta`, the sixteenth parameter.
+          case (valueTerm, 15) => meta = parseMetaLiteral(valueTerm, "@Tool(meta)")
+          case _ => ()
+        }
+      case _ => ()
+    meta
+
+  /** The `(meta, contentsMeta)` literals of a `@Resource` annotation (validated; see
+    * [[parseMetaLiteral]]).
+    */
+  def parseResourceMeta(using quotes: Quotes)(
+      term: quotes.reflect.Term
+  ): (Option[String], Option[String]) =
+    import quotes.reflect.*
+    var meta: Option[String] = None
+    var contentsMeta: Option[String] = None
+    term match
+      case Apply(Select(New(_), _), argTerms) =>
+        argTerms.zipWithIndex.foreach {
+          case (NamedArg("meta", valueTerm), _) =>
+            meta = parseMetaLiteral(valueTerm, "@Resource(meta)")
+          case (NamedArg("contentsMeta", valueTerm), _) =>
+            contentsMeta = parseMetaLiteral(valueTerm, "@Resource(contentsMeta)")
+          case (NamedArg(_, _), _) => ()
+          // Constructor positions of `meta` and `contentsMeta`, after `mimeType`.
+          case (valueTerm, 4) => meta = parseMetaLiteral(valueTerm, "@Resource(meta)")
+          case (valueTerm, 5) =>
+            contentsMeta = parseMetaLiteral(valueTerm, "@Resource(contentsMeta)")
+          case _ => ()
+        }
+      case _ => ()
+    (meta, contentsMeta)
+
+  /** The `_meta` object of a `meta` / `contentsMeta` literal, read when the expanded registration
+    * runs. The literal was checked when the annotation was expanded ([[metaLiteralProblem]]), so a
+    * failure here means the two disagree. Called by code the `@Tool` / `@Resource` macros expand:
+    * its signature is a link target of every program compiled against this release.
+    */
+  def metaFromLiteral(literal: String): Map[String, Json] =
+    literal.fromJson[Json] match
+      case Right(Json.Obj(fields)) => fields.toMap
+      case other =>
+        throw new IllegalStateException(s"A meta literal is not a JSON object: $literal ($other)")
+
   /** The description a Scaladoc comment contributes when `description` is not written on the
     * annotation: its first paragraph as one line of text. `raw` is the comment as the compiler
     * hands it over, delimiters included. The opening and closing comment markers and the leading

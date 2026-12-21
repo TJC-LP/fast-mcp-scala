@@ -40,7 +40,8 @@ object WireMapping:
       description = d.description,
       outputSchema = d.outputSchema,
       annotations = d.annotations,
-      execution = exec
+      execution = exec,
+      _meta = d.meta
     )
 
   /** A `tools/list` entry as protocol revision `version` defines `Tool`: a field that revision does
@@ -80,7 +81,8 @@ object WireMapping:
       uri = d.uri,
       name = d.name.getOrElse(d.uri),
       description = d.description,
-      mimeType = d.mimeType
+      mimeType = d.mimeType,
+      _meta = d.meta
     )
 
   /** [[ResourceDefinition]] → wire [[ResourceTemplate]] — used for `resources/templates/list`. */
@@ -89,7 +91,8 @@ object WireMapping:
       uriTemplate = d.uri,
       name = d.name.getOrElse(d.uri),
       description = d.description,
-      mimeType = d.mimeType
+      mimeType = d.mimeType,
+      _meta = d.meta
     )
 
   /** [[PromptDefinition]] → wire [[Prompt]] — used for `prompts/list`. */
@@ -126,19 +129,20 @@ object WireMapping:
 
   /** Convert a tool handler's untyped result into a [[CallToolResult]]. A typed contract arrives as
     * a [[StructuredToolResult]] carrying both renderings — its structured form is emitted as
-    * `structuredContent` when (and only when) the tool declares an `outputSchema`, per spec.
-    * Untyped results keep the long-standing coercions: a `String` becomes one `TextContent`, an
-    * `Array[Byte]` a base64 image, a `Content` / `List[Content]` passes through, and anything else
-    * degrades to its `toString`. Tool *failures* never reach here — those are mapped to `isError =
-    * true` separately at the dispatch boundary.
+    * `structuredContent` when (and only when) the tool declares an `outputSchema`, per spec; its
+    * `meta` becomes the result's `_meta`. Untyped results keep the long-standing coercions: a
+    * `String` becomes one `TextContent`, an `Array[Byte]` a base64 image, a `Content` /
+    * `List[Content]` passes through, and anything else degrades to its `toString`. Tool *failures*
+    * never reach here — those are mapped to `isError = true` separately at the dispatch boundary.
     */
   def toolResultToWire(result: Any, outputSchema: Option[ToolOutputSchema]): CallToolResult =
     result match
-      case StructuredToolResult(content, structured) =>
+      case StructuredToolResult(content, structured, meta) =>
         CallToolResult(
           content = content,
           structuredContent = structured.filter(_ => outputSchema.isDefined),
-          isError = Some(false)
+          isError = Some(false),
+          _meta = meta
         )
       case other =>
         val content: List[Content] = other match
@@ -173,11 +177,22 @@ object WireMapping:
       mimeType: Option[String],
       body: String | Array[Byte]
   ): ResourceContents =
+    resourceContentsToWire(uri, mimeType, body, None)
+
+  /** [[resourceContentsToWire]] with the contents item's `_meta` (a resource's `contentsMeta`). */
+  def resourceContentsToWire(
+      uri: String,
+      mimeType: Option[String],
+      body: String | Array[Byte],
+      meta: Option[Map[String, Json]]
+  ): ResourceContents =
     body match
-      case s: String => TextResourceContents(uri = uri, text = s, mimeType = mimeType)
+      case s: String =>
+        TextResourceContents(uri = uri, text = s, mimeType = mimeType, _meta = meta)
       case bytes: Array[Byte] =>
         BlobResourceContents(
           uri = uri,
           blob = Base64.getEncoder.encodeToString(bytes),
-          mimeType = mimeType.orElse(Some("application/octet-stream"))
+          mimeType = mimeType.orElse(Some("application/octet-stream")),
+          _meta = meta
         )

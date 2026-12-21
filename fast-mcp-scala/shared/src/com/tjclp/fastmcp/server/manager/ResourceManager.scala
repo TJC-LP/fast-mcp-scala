@@ -5,6 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
 
 import zio.*
+import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.ResourceDefinition
 import com.tjclp.fastmcp.jsonrpc.{McpError, McpErrorCarrier}
@@ -248,7 +249,7 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
               case (None, _) => ZIO.none
             }
         fromSources.flatMap {
-          case Some(result) => ZIO.succeed(result)
+          case Some(found) => ZIO.succeed(found)
           case None =>
             findMatchingTemplate(uri) match
               case Some((_, definition, handler, params)) =>
@@ -273,6 +274,26 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
               case None =>
                 ZIO.fail(new ResourceNotFoundError(uri))
         }
+
+  /** [[readResourceWithMime]] plus the `_meta` of the contents item ([[contentsMetaOf]]). The body
+    * is read through [[readResourceWithMime]], so a subclass that overrides that method is honoured
+    * here and on `resources/read`.
+    */
+  def readResourceWithMeta(
+      uri: String,
+      context: Option[McpContext]
+  ): ZIO[R, Throwable, (Option[String], String | Array[Byte], Option[Map[String, Json]])] =
+    readResourceWithMime(uri, context).map((mime, body) => (mime, body, contentsMetaOf(uri)))
+
+  /** The `contentsMeta` of what serves `uri`, in the resolution order of [[readResourceWithMime]]:
+    * the static resource's, `None` for a mounted tree, else the matching template's.
+    */
+  private[fastmcp] def contentsMetaOf(uri: String): Option[Map[String, Json]] =
+    Option(staticResources.get(uri)) match
+      case Some((definition, _)) => definition.contentsMeta
+      case None =>
+        if sources.get().exists(_.owns(uri)) then None
+        else findMatchingTemplate(uri).flatMap(_._2.contentsMeta)
 
 end ResourceManager
 

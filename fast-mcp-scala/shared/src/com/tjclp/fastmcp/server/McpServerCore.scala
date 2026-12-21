@@ -105,14 +105,7 @@ trait McpServerCore[R]:
           .attempt(contract.decoder.decode(contract.definition.name, args, decodeContext))
           .mapError(McpServerCore.toolArgumentError(contract.definition.name, _))
           .flatMap(input => contract.handler(input, ctxOpt))
-          // Carry both renderings while `Out` is still known; the wire layer emits
-          // structuredContent from it only when the tool declares an outputSchema.
-          .map(out =>
-            core.StructuredToolResult(
-              contract.encoder.encode(out),
-              contract.encoder.encodeStructured(out)
-            )
-          ),
+          .map(McpServerCore.structuredResult(contract.encoder, _)),
       options = options
     )
 
@@ -133,14 +126,7 @@ trait McpServerCore[R]:
           .attempt(contract.decoder.decode(contract.definition.name, args, decodeContext))
           .mapError(McpServerCore.toolArgumentError(contract.definition.name, _))
           .flatMap(input => contract.handler(input, ctxOpt))
-          // Carry both renderings while `Out` is still known; the wire layer emits
-          // structuredContent from it only when the tool declares an outputSchema.
-          .map(out =>
-            core.StructuredToolResult(
-              contract.encoder.encode(out),
-              contract.encoder.encodeStructured(out)
-            )
-          ),
+          .map(McpServerCore.structuredResult(contract.encoder, _)),
       options = options
     )
 
@@ -384,6 +370,19 @@ trait McpServerCore[R]:
   def runHttp()(using transport.HttpTransportBackend): ZIO[R, Throwable, Unit]
 
 object McpServerCore:
+
+  /** What a typed contract's handler result becomes. Both renderings are carried while `Out` is
+    * still known; the wire layer emits structuredContent only when the tool declares an
+    * outputSchema. A handler that returns a [[core.StructuredToolResult]] built it itself, `meta`
+    * included, and it is passed through as it is.
+    */
+  private[fastmcp] def structuredResult[Out](
+      encoder: McpEncoder[Out],
+      out: Out
+  ): core.StructuredToolResult =
+    out match
+      case built: core.StructuredToolResult => built
+      case _ => core.StructuredToolResult(encoder.encode(out), encoder.encodeStructured(out), None)
 
   /** Decode the whole argument object of a typed contract (`owner` is the tool or prompt name, or
     * the template URI). A failure of the default decode path that zio-json located inside the

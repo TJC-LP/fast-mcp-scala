@@ -75,6 +75,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`McpContext.clientExtension(id)` and `clientDeclaresExtension(id)`**: the settings object the
   client declared for an extension, from the request's capabilities on 2026-07-28 and from the
   negotiated capabilities on a legacy session. Any handler can call them, a tool included.
+- **`_meta` on tools, resources, resource contents and tool results** (TJC-7018). The wire types
+  had the field; nothing a server author writes reached it.
+  - Tools: `@Tool(meta = Some("""{...}"""))`, `McpTool#withMeta(Map[String, Json])` (also on
+    `McpTool.WithEnv`) and `ToolDefinition.meta`. Written as `_meta` on the tool's `tools/list`
+    entry for protocol revisions from 2025-06-18, the first whose `Tool` has the field; a session
+    on an older revision gets the entry without it.
+  - Resources: `@Resource(meta = ..., contentsMeta = ...)`, `withMeta` / `withContentsMeta` on
+    `McpStaticResource`, `McpTemplateResource` and their `WithEnv` forms, and
+    `ResourceDefinition.meta` / `contentsMeta`. `meta` is the `_meta` of the entry on
+    `resources/list` or `resources/templates/list`; `contentsMeta` is the `_meta` of every contents
+    item `resources/read` returns for that resource or template, text or binary. Resources served
+    by a mounted source (skills) are unaffected. Resource `_meta` is not projected per revision.
+  - Tool results: `StructuredToolResult.meta` becomes `CallToolResult._meta`. An annotated `@Tool`
+    method returns a `StructuredToolResult`; so does a typed `McpTool[In, StructuredToolResult]`,
+    which now has an `McpEncoder` and is sent as the handler built it (`content`, `structured`,
+    `meta`). On a 2026-07-28 request the server's own `_meta` member is added next to the tool's.
+  - The annotation arguments are JSON objects written as string literals, like
+    `@Param(schema = ...)`: a literal that is not JSON or not a JSON object, and a non-literal
+    argument, are compile-time errors.
+  - `ResourceManager.readResourceWithMeta` returns the contents meta with the mime type and body;
+    `WireMapping.resourceContentsToWire` has a 4-argument overload that takes it.
+  - Where no meta is set, every payload is byte-identical to 1.2.0.
 
 ### Changed
 
@@ -97,7 +119,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were.
 - A server that registers no extension sends the same capabilities as before, byte for byte, and
   the Tasks and Skills declarations and the Tasks `-32021` are unchanged.
-
+- Binary compatible with 1.0.0 to 1.2.0. `ToolDefinition`, `ResourceDefinition` and
+  `StructuredToolResult` gained fields at the end, and `@Tool` / `@Resource` gained parameters at
+  the end; the previous constructors, `apply` and `copy` remain as hidden forwarders, so code
+  compiled against a release (macro expansions included) links unchanged.
+- Source: a pattern that names every field of one of the three case classes needs one more
+  position, e.g. `case StructuredToolResult(content, structured, _)`.
+- A typed `McpTool` whose `Out` is `StructuredToolResult` is now passed through as the result,
+  whatever `McpEncoder[StructuredToolResult]` is in scope. `.withOutputSchema` on such a tool is
+  now a compile-time error (its derived schema described the wrapper, which is no longer what is
+  sent); `.withOutputSchemaOf[A]` advertises the schema of the payload type `A` instead.
 
 ## [1.2.0] - 2026-12-11
 

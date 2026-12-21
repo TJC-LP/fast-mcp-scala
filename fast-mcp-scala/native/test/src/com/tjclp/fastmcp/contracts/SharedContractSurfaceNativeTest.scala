@@ -33,7 +33,7 @@ class SharedContractSurfaceNativeTest extends AnyFunSuite:
       server.toolManager.callTool("typed-add", Map("a" -> 19, "b" -> 23), None)
     )
     result match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => assert(text.contains("42"))
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => assert(text.contains("42"))
       case other => fail(s"unexpected: $other")
   }
 
@@ -74,6 +74,6 @@ class SharedContractSurfaceNativeTest extends AnyFunSuite:
     )
     val r = runUnsafe(server.toolManager.callTool("find", Map("id" -> "id_abc"), None))
     r match
-      case StructuredToolResult(List(TextContent(text, _, _)), _) => assert(text == "id_abc")
+      case StructuredToolResult(List(TextContent(text, _, _)), _, _) => assert(text == "id_abc")
       case other => fail(s"unexpected: $other")
   }
