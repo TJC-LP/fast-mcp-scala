@@ -516,6 +516,46 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
         }
     }
 
+  // The Skills wire types gained fields after 1.2.0 (ext-skills `specification/beta`): `Skill._meta`,
+  // and `ttlMs` / `cacheScope` on `ReadResourceDirectoryResult`. Neither class has a default for
+  // every old field, so the settings `Shape` does not fit; the three old signatures are looked up
+  // here.
+  test("1.1.0 / 1.2.0: the 3-field Skill constructor, apply and copy") {
+    import com.tjclp.fastmcp.core.wire.{SkillFrontmatter, SkillResources}
+    val types = List[Class[?]](classOf[String], classOf[SkillFrontmatter], classOf[SkillResources])
+    val frontmatter = SkillFrontmatter
+      .fromJson(Json.Obj("name" -> Json.Str("s"), "description" -> Json.Str("d")))
+      .fold(fail(_), identity)
+    val arguments = Array[AnyRef]("skill://a/s/SKILL.md", frontmatter, SkillResources.Dynamic)
+    val expected = Skill("skill://a/s/SKILL.md", frontmatter, SkillResources.Dynamic, None)
+    publicConstructor(classOf[Skill], types).newInstance(arguments*) shouldBe expected
+    publicMethod(Skill.getClass, "apply", types).invoke(Skill, arguments*) shouldBe expected
+    val static = publicMethod(classOf[Skill], "apply", types)
+    Modifier.isStatic(static.getModifiers) shouldBe true
+    static.invoke(Skill, arguments*) shouldBe expected
+
+    val withMeta = expected.copy(_meta = Some(Map("io.modelcontextprotocol.skills/x" -> Json.Num(1))))
+    publicMethod(classOf[Skill], "copy", types).invoke(withMeta, arguments*) shouldBe withMeta
+  }
+
+  test("1.1.0 / 1.2.0: the 3-field ReadResourceDirectoryResult constructor, apply and copy") {
+    import com.tjclp.fastmcp.core.wire.{CacheScope, ReadResourceDirectoryResult}
+    val cls = classOf[ReadResourceDirectoryResult]
+    val types = List[Class[?]](classOf[List[?]], option, option)
+    val arguments = Array[AnyRef](Nil, None, None)
+    val expected = ReadResourceDirectoryResult(Nil)
+    publicConstructor(cls, types).newInstance(arguments*) shouldBe expected
+    publicMethod(ReadResourceDirectoryResult.getClass, "apply", types)
+      .invoke(ReadResourceDirectoryResult, arguments*) shouldBe expected
+    val static = publicMethod(cls, "apply", types)
+    Modifier.isStatic(static.getModifiers) shouldBe true
+    static.invoke(ReadResourceDirectoryResult, arguments*) shouldBe expected
+
+    val cached = expected.copy(ttlMs = 300000L, cacheScope = CacheScope.Public)
+    cached should not be expected
+    publicMethod(cls, "copy", types).invoke(cached, arguments*) shouldBe cached
+  }
+
   test("the companions of the settings classes still print as their class name") {
     McpServerSettings.toString shouldBe "McpServerSettings"
     TaskSettings.toString shouldBe "TaskSettings"
