@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scalanative_GC_alloc_array`) and 0.5.14 in 0 of 10, with no request errors; under
   `GC_MAXIMUM_HEAP_SIZE=128m`, 0.5.12 ran out of heap after about 80 s while 0.5.14 served
   8.5 million 2026-07-28 requests over four minutes at a flat 139 MB resident.
+  `NativeHttpBackend` stays `@experimental`; its message and the docs now give the reasons that
+  remain (plaintext only, no orderly SIGTERM shutdown, no long-running or fault-injection testing on
+  Scala Native) instead of the fixed defects.
 - **Scala Native tests pin `test-interface` to the toolchain version.** scalatest brings
   `test-interface` 0.5.1, whose runner protocol no longer matches the 0.5.14 test runner (every
   run failed with an `EOFException` before its first test). Build only.

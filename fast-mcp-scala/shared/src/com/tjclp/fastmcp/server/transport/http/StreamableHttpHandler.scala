@@ -624,7 +624,7 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     // `ZStream.succeed`, not `ZStream.fromIterable(List(first))`: the iterable form sizes its chunk
     // builder for a full default chunk (4096 slots, a 32 KiB array) to carry this one message — on
     // every streamed request. Besides the waste, an allocation that size takes Scala Native's
-    // large-object path, which is not safe under concurrent allocation in 0.5.12.
+    // large-object path, which was not safe under concurrent allocation up to 0.5.12.
     val queued = ZStream.fromQueue(reqQueue)
     val messages: ZStream[Any, Nothing, SseFrame] =
       first

@@ -38,7 +38,7 @@ in 1.1.0, plaintext only, and **experimental**: `NativeHttpBackend` is marked
 `scalacOptions += "-experimental"` in sbt or Mill) or inside a definition that is itself
 `@experimental`. Stdio programs are unaffected. Read
 [the socket backend](./transports.md#the-socket-backend) before deploying it, in particular the
-Scala Native allocator defect for payloads of 8 KiB and up. The same server is the JVM's
+requirement to link with Scala Native 0.5.14 or newer. The same server is the JVM's
 opt-in netty-free backend (`JvmSocketHttpBackend`).
 
 Node and Deno parity for the HTTP listener is a follow-up; only the `Bun.serve(...)` entry point is
@@ -152,7 +152,7 @@ published with 1.0.0.
 ```scala 3 raw
 //> using scala 3.9.0
 //> using platform native
-//> using nativeVersion 0.5.12
+//> using nativeVersion 0.5.14
 //> using dep com.tjclp::fast-mcp-scala::1.2.0
 
 import com.tjclp.fastmcp.{*, given}
@@ -163,7 +163,8 @@ object HelloNative extends McpServerApp[Stdio, HelloNative.type]:
 ```
 
 `scala-cli --power package HelloNative.scala -o hello-native -f` produces the binary (`package` and
-`-o` are power-mode features, as in the Bun recipe above); clang/LLVM ≥ 17 must be installed.
+`-o` are power-mode features, as in the Bun recipe above); clang/LLVM ≥ 15 must be installed
+(≥ 17 recommended).
 
 In this repository, `./mill fast-mcp-scala.scalaNative.nativeLink` builds the `AnnotatedServer`
 demo binary and `scripts/native-smoke.sh <binary>` drives it through the full MCP handshake, the
@@ -181,16 +182,13 @@ Caveats (experimental):
 
 - HTTP is the built-in socket server (see the matrix footnote): plaintext HTTP/1.1, one thread
   per connection, 256 concurrent connections by default;
-- HTTP requires the `-experimental` compiler flag (see the matrix footnote), because Scala Native
-  0.5.12 can abort the process when several threads allocate objects of 8 KiB or more at the same
-  time: its large-object allocator hands a racing thread a null pointer
-  ([scala-native#4916](https://github.com/scala-native/scala-native/issues/4916), fixed upstream
-  but not yet in a release). The HTTP request path itself stays below that size, but concurrent
-  requests or replies of 8 KiB and up do reach it — see
-  [the socket backend](./transports.md#the-socket-backend);
-- under sustained HTTP load on Scala Native 0.5.12, resident memory grows slowly (roughly 10 to 30
-  bytes per request) and is not reclaimed; both this and the allocator defect are fixed on Scala
-  Native's main branch — details and measurements in
+- HTTP requires the `-experimental` compiler flag (see the matrix footnote): it is not yet
+  production-ready — plaintext only, no orderly shutdown on SIGTERM (below), and no long-running
+  or fault-injection testing on this platform yet;
+- link with Scala Native 0.5.14 or newer (clang/LLVM ≥ 15). Scala Native 0.5.12 and earlier can
+  abort the process under concurrent requests or replies of 8 KiB and up
+  ([scala-native#4916](https://github.com/scala-native/scala-native/issues/4916)) and leak memory
+  under sustained HTTP load; both are fixed in 0.5.13 — measurements in
   [the socket backend](./transports.md#the-socket-backend);
 - request fibers are not listed in `Fiber.roots` / fiber dumps on this platform (registering them
   costs a `WeakReference` each, which Scala Native does not reclaim at request rates);

@@ -24,6 +24,6 @@ export server.transport.NativeTransportBackend.given
   * `docs/transports.md` rely on this being the only route to the backend.
   */
 @experimental(
-  "HTTP on Scala Native is experimental: Scala Native 0.5.12 can abort the process under concurrent payloads of 8 KiB and up (see docs/transports.md, \"The socket backend\"). Compile with -experimental to use it."
+  "HTTP on Scala Native is experimental: it is plaintext only, SIGTERM ends the process without draining requests, and it has not had long-running or fault-injection testing (see docs/transports.md, \"The socket backend\"). Compile with -experimental to use it."
 )
 given httpInstance: server.transport.HttpTransportBackend = server.transport.NativeHttpBackend

@@ -852,10 +852,10 @@ private[fastmcp] object SocketHttpServer:
       maxCreditedBytes: Long
   ):
     // Deliberately below 8 KiB: Scala Native allocates objects of 8 KiB and up through its
-    // large-object allocator, whose slow path can hand a racing thread a null pointer (0.5.12:
-    // `LargeAllocator_Alloc` retries once after growing the heap by exactly one object). A burst of
-    // new connections must not put one such allocation per connection on that path. The buffer
-    // still grows on demand for larger heads and bodies.
+    // large-object allocator, whose slow path could hand a racing thread a null pointer up to
+    // 0.5.12 (scala-native#4916, fixed in 0.5.13). Kept small regardless: a burst of new
+    // connections should not put one large allocation per connection on that slower path. The
+    // buffer still grows on demand for larger heads and bodies.
     private val InitialBufferBytes = 4 * 1024
     private var buf: Array[Byte] = new Array[Byte](InitialBufferBytes)
     private var start = 0

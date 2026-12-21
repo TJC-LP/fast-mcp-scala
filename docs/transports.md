@@ -831,36 +831,36 @@ ready is written as a single packet (head, SSE frames and the chunked terminator
 | Shutdown | closing the server's scope closes the listener and every connection. ZIO signal handlers are no-ops on Scala Native, so SIGTERM there ends the process by the OS default |
 | Diagnostics | `FASTMCP_HTTP_DEBUG=1` prints per-connection failures to stderr |
 
-**Known limitation on Scala Native (0.5.12).** Scala Native allocates objects of 8 KiB and up
-through a separate large-object allocator, and that allocator's slow path is not safe when several
-threads use it at once: it retries a single time after growing the heap by exactly one object, and
-a thread that loses the race receives a null pointer and the process aborts with `Unhandled signal
-11`. This is [scala-native#4916](https://github.com/scala-native/scala-native/issues/4916); it is
-fixed on Scala Native's main branch (#4935) but 0.5.12, the latest release, does not contain the
-fix. It reproduces with four threads allocating 8 KiB arrays in a loop, with no ZIO and no
-fast-mcp-scala code, under both the Immix and Commix collectors, on macOS and Linux, and it has no
-configuration switch; a larger `GC_INITIAL_HEAP_SIZE` makes it rarer but does not remove it. The request path of this server is kept below the threshold — per-connection buffers start at
-4 KiB and a small request allocates nothing that large — so ordinary small tool calls do not reach
-it. Concurrent requests or replies of 8 KiB and up do: in a stress test with 16 KiB request bodies
-on 16 connections the process aborted within seconds in most runs (6 of 10).
+**Why it is still experimental.** `NativeHttpBackend` stays behind `@experimental` until it is
+production-ready. What is missing: TLS (the listener is plaintext; terminate TLS at a proxy), an
+orderly shutdown (ZIO's signal handlers are no-ops on Scala Native, so SIGTERM ends the process at
+once without draining in-flight requests), and evidence beyond short runs — no soak longer than a
+few minutes, none on Linux, and no fault-injection testing (the Antithesis workload runs the JVM
+server only).
 
-**Memory on Scala Native (0.5.12).** Resident memory also grows slowly under sustained load and is
-not given back: roughly 10 to 30 bytes per request, which is 1 to 3 GiB per hour at 30,000
-requests per second. It is a real leak, not a heap settling — with `GC_MAXIMUM_HEAP_SIZE=128m` the server ran
-out of heap after about 3.7 million 2026-07-28 requests — and it is in the runtime: the same
-workload on the JVM holds a flat 9 MB live heap. Runtime-allocated weak references are the likely
-cause (zio-json's encoder pool allocates one after each collection, and 0.5.12 does not reclaim
-weak references under churn).
+**Scala Native 0.5.12 and earlier: crash and leak.** Link with Scala Native 0.5.14 or newer (the
+version this library builds against). Older runtimes have two defects that this server reaches:
 
-**Both are fixed on Scala Native's main branch.** The same server built entirely against the
-nightly `0.5.13-20261107-69432d9-SNAPSHOT` survived the 16 KiB stress in 10 of 10 runs and held a
-flat 79 MB for a four-minute soak (9 million requests) under the 128 MiB cap that kills the 0.5.12
-build. Until a Scala Native release carries those fixes, treat Scala Native HTTP as suitable for
-small payloads and bounded uptime, run it under a supervisor that restarts it, and expect the
-`@experimental` gate to stay. fast-mcp-scala itself keeps building against the released 0.5.12: a
-published library cannot depend on a snapshot, and the runtime is linked by the application's own
-Scala Native version in any case — an application that accepts a nightly toolchain gets the fixes
-without a new fast-mcp-scala release. The JVM socket backend is not affected by either problem.
+- the large-object allocator (objects of 8 KiB and up) is not safe when several threads use it at
+  once and can hand a thread a null pointer, aborting the process
+  ([scala-native#4916](https://github.com/scala-native/scala-native/issues/4916), fixed in 0.5.13
+  by #4935). The request path keeps its own buffers below that size, but concurrent requests or
+  replies of 8 KiB and up reach it;
+- weak references are not reclaimed under churn, so resident memory grows by roughly 10 to 30
+  bytes per request and is never given back (zio-json's encoder pool allocates one after each
+  collection).
+
+Measured on 2026-12-21 with the release-fast `BenchServerNative` from one commit, linked against
+each version, on macOS arm64 (`bench/mcpbench`):
+
+| | 0.5.12 | 0.5.14 |
+|---|---|---|
+| 16 KiB requests and replies, 16 connections, 20 s, 10 runs | aborted in 10 of 10 (`scalanative_GC_alloc_array`) | 0 of 10, no request errors |
+| `GC_MAXIMUM_HEAP_SIZE=128m`, 2026-07-28 `add`, 16 connections, 4 min | out of heap after about 80 s | 8.5 million requests at a flat 139 MB resident |
+
+The runtime is linked at the application's Scala Native version, and the published artifact
+depends on 0.5.14's runtime libraries, so an application on an older toolchain should upgrade
+rather than pin. The JVM socket backend was never affected.
 
 Two more Scala Native specifics: request fibers are not registered in `Fiber.roots` (each
 registration allocates a `WeakReference`, which Scala Native does not reclaim at request rates —
