@@ -635,9 +635,9 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
       ResourceDefinition,
       List(classOf[String], option, option, option, boolean, option),
       plain,
-      plain.copy(meta = someMeta, contentsMeta = someMeta)
+      plain.copy(meta = someMeta, contentsMeta = someMeta, listed = false)
     )
-    plain.productElementNames.toList.takeRight(2) shouldBe List("meta", "contentsMeta")
+    plain.productElementNames.toList.takeRight(3) shouldBe List("meta", "contentsMeta", "listed")
   }
 
   test("StructuredToolResult: the 2-field constructor, apply and copy of 1.0.0 to 1.2.0") {

@@ -3,12 +3,12 @@ package com.tjclp.fastmcp.server.router
 import zio.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.Tasks
+import com.tjclp.fastmcp.core.{McpApps, Tasks}
 import com.tjclp.fastmcp.core.wire.{ClientCapabilities, ServerCapabilities, Skills}
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
 import com.tjclp.fastmcp.server.{McpContext, McpExtension}
 
-/** What every extension shares, the built-in ones (Tasks, Skills) and the registered ones
+/** What every extension shares, the built-in ones (Tasks, Skills, Apps) and the registered ones
   * ([[com.tjclp.fastmcp.server.McpExtension]]): the declaration under `capabilities.extensions`,
   * the "did the client declare it" check, the `-32021` refusal, and the checks a registration must
   * pass.
@@ -16,7 +16,7 @@ import com.tjclp.fastmcp.server.{McpContext, McpExtension}
 private[fastmcp] object ExtensionSupport:
 
   /** Identifiers the library declares itself; a registered extension cannot take them. */
-  val BuiltinIds: Set[String] = Set(Tasks.ExtensionId, Skills.ExtensionId)
+  val BuiltinIds: Set[String] = Set(Tasks.ExtensionId, Skills.ExtensionId, McpApps.ExtensionId)
 
   /** Every request method the library can serve, whether or not this server registers it: a
     * built-in is wired only when its content exists (`tools/list` appears with the first tool), and
