@@ -233,6 +233,11 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     completion shouldBe an[UnsupportedOperationException]
     completion.getMessage should (include(className) and include("McpServerCore.completion"))
 
+    // `extension` joined the trait after 1.2.0, with the same kind of default.
+    val extension = failure(core.extension(McpExtension("com.example/echo")))
+    extension shouldBe an[UnsupportedOperationException]
+    extension.getMessage should (include(className) and include("McpServerCore.extension"))
+
     // The rest of the trait works on the old implementation, 1.1.0 additions included.
     core.toolInputValidation shouldBe Map.empty
     val _ = runUnsafe(core.tool(OldApp.tools.head))

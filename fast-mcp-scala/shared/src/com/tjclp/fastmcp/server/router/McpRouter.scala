@@ -78,7 +78,11 @@ final class McpRouter[R] private[fastmcp] (
       * early-cancellation window), the idle sweep and cap eviction of the session stores, the
       * heartbeat and watchdog timers of the HTTP handler. [[ServerClock.system]] in production.
       */
-    private[fastmcp] val clock: ServerClock
+    private[fastmcp] val clock: ServerClock,
+    /** The declarations of registered extensions ([[com.tjclp.fastmcp.server.McpExtension]]), `id
+      * -> settings`, in registration order.
+      */
+    extensionDeclarations: List[(String, Json)]
 ):
 
   /** The public constructor: a router on the system clock. */
@@ -105,7 +109,8 @@ final class McpRouter[R] private[fastmcp] (
       resourcesSubscribe,
       listChanged,
       limits,
-      ServerClock.system
+      ServerClock.system,
+      Nil
     )
 
   /** Capabilities derived from the registered handler set. Issue #56 dies here: a capability is
@@ -116,7 +121,8 @@ final class McpRouter[R] private[fastmcp] (
       requestHandlers.keySet,
       tasksEnabled,
       resourcesSubscribe,
-      listChanged
+      listChanged,
+      extensionDeclarations
     )
 
   /** The 2026 discovery surface advertises Tasks only through the official extension map. The
@@ -407,7 +413,7 @@ object McpRouter:
       resources = capabilities.resources.map(_.copy(subscribe = None)),
       extensions =
         if tasksEnabled then
-          Some(capabilities.extensions.getOrElse(Map.empty) + (Tasks.ExtensionId -> Json.Obj()))
+          ExtensionSupport.declare(capabilities, Tasks.ExtensionId, Json.Obj()).extensions
         else capabilities.extensions
     )
 
@@ -430,15 +436,30 @@ object McpRouter:
       resourcesSubscribe: Boolean,
       listChanged: Boolean
   ): ServerCapabilities =
+    deriveCapabilities(methods, tasksEnabled, resourcesSubscribe, listChanged, Nil)
+
+  /** [[deriveCapabilities]] plus the declarations of registered extensions, `id -> settings`, which
+    * join Skills in the extension map of both eras. With none the result is the same value as
+    * before extensions could be registered: `extensions` stays absent unless something declares
+    * one.
+    */
+  def deriveCapabilities(
+      methods: Set[String],
+      tasksEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      listChanged: Boolean,
+      extensionDeclarations: List[(String, Json)]
+  ): ServerCapabilities =
     val lc = Option.when(listChanged)(true)
-    val skills: Option[Map[String, Json]] =
-      Option.when(methods.contains(Methods.SkillsList) && methods.contains(Methods.SkillsGet))(
-        Map(
+    val skills: List[(String, Json)] =
+      if methods.contains(Methods.SkillsList) && methods.contains(Methods.SkillsGet) then
+        List(
           Skills.ExtensionId -> skillsExtension(methods.contains(Methods.ResourcesDirectoryRead))
         )
-      )
+      else Nil
+    val extensions = ExtensionSupport.declarationMap(skills ++ extensionDeclarations)
     ServerCapabilities(
-      extensions = skills,
+      extensions = extensions,
       tools = Option.when(methods.contains(Methods.ToolsList))(ToolsCapability(listChanged = lc)),
       resources = Option.when(methods.contains(Methods.ResourcesList))(
         ResourcesCapability(subscribe = Option.when(resourcesSubscribe)(true), listChanged = lc)

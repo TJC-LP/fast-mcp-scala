@@ -407,6 +407,7 @@ The official MCP conformance suite runs in CI against the JVM, Bun and Scala Nat
 - [docs/tasks.md](docs/tasks.md) — the experimental MCP Tasks extension
 - [docs/skills.md](docs/skills.md) — the Skills extension (`io.modelcontextprotocol/skills`, SEP-2640): authoring, URIs, digests, providers, directory reads, host responsibilities
 - [docs/skills-conformance.md](docs/skills-conformance.md) — pinned spec revisions, requirement-to-test matrix, upstream conformance run
+- [docs/extensions.md](docs/extensions.md) — registering your own MCP extension (`McpExtension`): declaration, methods, the client-capability gate, revisions
 - [docs/custom-types.md](docs/custom-types.md) — `McpInputCodec`, `McpSchema`, `@Param(schema = ...)`, `McpTool.withSchema`
 - [docs/platforms.md](docs/platforms.md) — parity matrix, running on Bun and Scala Native
 - [docs/native-image.md](docs/native-image.md) — GraalVM recipes for stdio and HTTP servers

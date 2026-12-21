@@ -83,6 +83,11 @@ trait McpServerApp[T <: Transport, Self <: Singleton](using
     */
   def completion: Option[CompletionHandler[Any]] = None
 
+  /** Extensions to register ([[McpExtension]]): each is declared under `capabilities.extensions`
+    * and its methods are routed. A duplicate identifier or a method-name collision fails startup.
+    */
+  def extensions: List[McpExtension[Any]] = Nil
+
   /** Skills to publish (Skills extension). Published as one atomic batch after the resources, so a
     * skill file colliding with a static resource fails startup instead of shadowing it.
     */
@@ -105,6 +110,7 @@ trait McpServerApp[T <: Transport, Self <: Singleton](using
       _ <- ZIO.foreachDiscard(staticResources)(core.resource(_))
       _ <- ZIO.foreachDiscard(templateResources)(core.resource(_))
       _ <- ZIO.foreachDiscard(completion)(core.completion(_))
+      _ <- ZIO.foreachDiscard(extensions)(core.extension(_))
       _ <- ZIO.when(skills.nonEmpty)(core.skills(skills))
       _ <- ZIO.foreachDiscard(skillProviders)(core.skillProvider(_))
     yield core

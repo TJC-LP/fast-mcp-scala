@@ -20,7 +20,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Skill._meta`** (optional, same revision of the page): a `SkillProvider` can attach metadata
   to an entry; keys of the extension use the `io.modelcontextprotocol.skills/` prefix. Absent on
   the wire when unset.
-
+- **A registry for MCP extensions: `McpExtension`** (SEP-2133). Until now the two extensions the
+  library supports, Tasks and Skills, were wired in, and a server could not add one. An
+  `McpExtension` holds an identifier (`vendor-prefix/name`, validated), the settings object
+  declared under `capabilities.extensions[id]`, and request methods with typed params and results
+  (zio-json codecs). `server.extension(ext)` registers it, as does the new
+  `McpServerApp.extensions` override; the declaration then appears in `server/discover` and in
+  the legacy `initialize` result, and the methods are served on both protocol paths, over stdio
+  and HTTP, on the JVM, Bun and Scala Native. `.requiringClient` makes the extension's methods
+  answer `-32021` to a 2026-07-28 request that does not declare it, in the shape Tasks uses.
+  `.withRevision` states the extension's revision (SEP-3392): it is declared as
+  `settings.revision`, and a client that declares another revision, or none, is treated as not
+  having declared the extension. Registering refuses a duplicate identifier, a method that is a
+  built-in or belongs to another extension, and the identifiers of Tasks and Skills. Guide:
+  [docs/extensions.md](docs/extensions.md).
+- **`McpContext.clientExtension(id)` and `clientDeclaresExtension(id)`**: the settings object the
+  client declared for an extension, from the request's capabilities on 2026-07-28 and from the
+  negotiated capabilities on a legacy session. Any handler can call them, a tool included.
 - **`_meta` on tools, resources, resource contents and tool results** (TJC-7018). The wire types
   had the field; nothing a server author writes reached it.
   - Tools: `@Tool(meta = Some("""{...}"""))`, `McpTool#withMeta(Map[String, Json])` (also on
@@ -57,7 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Binary compatible with 1.0.0 to 1.2.0. `Skill` and `ReadResourceDirectoryResult` keep their
   3-field constructor, `apply` and `copy` as hidden forwarders.
-
+- Binary compatible with 1.0.0 - 1.2.0. `McpServerCore.extension` is a new member with a default
+  implementation, so an implementation compiled against an earlier release still links; the
+  default fails with an `UnsupportedOperationException` naming the implementation, and `McpServer`
+  implements it. No public signature changed: `RouterBuilder.build` and `Builtins` are as they
+  were.
+- A server that registers no extension sends the same capabilities as before, byte for byte, and
+  the Tasks and Skills declarations and the Tasks `-32021` are unchanged.
 - Binary compatible with 1.0.0 to 1.2.0. `ToolDefinition`, `ResourceDefinition` and
   `StructuredToolResult` gained fields at the end, and `@Tool` / `@Resource` gained parameters at
   the end; the previous constructors, `apply` and `copy` remain as hidden forwarders, so code
@@ -68,7 +90,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whatever `McpEncoder[StructuredToolResult]` is in scope. `.withOutputSchema` on such a tool is
   now a compile-time error (its derived schema described the wrapper, which is no longer what is
   sent); `.withOutputSchemaOf[A]` advertises the schema of the payload type `A` instead.
-
 
 ## [1.2.0] - 2026-12-11
 

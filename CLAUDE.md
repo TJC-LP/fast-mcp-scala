@@ -260,6 +260,29 @@ sessions don't. `SkillDirectoryLoader` (JVM) refuses symlinks and special files.
 `SkillVerifier`, `HeldEntry` (identity = host label + uri). The server never executes, installs or
 approves anything — see "Host responsibilities" in `docs/skills.md`.
 
+### Extensions (`McpExtension`, SEP-2133)
+
+A public registry for extensions beside the built-in Tasks and Skills: `McpExtension("com.example/echo")`
+(id validated: `vendor-prefix/name`, `_meta`-key rules, prefix mandatory) + `.method(name)((p: P, ctx: McpContext) => ZIO[R, Throwable, A])`
+(zio-json `JsonDecoder[P]` / `JsonEncoder[A]`) + `.withSettings` / `.withRevision` / `.requiringClient`;
+registered with `server.extension(ext)` (an effect: sequence it) or `McpServerApp.extensions`, before
+the server runs. The value lives in `server/McpExtension.scala` (contravariant in `R`, private
+constructor, builders: a new field costs no forwarders); everything shared with Tasks and Skills is in
+`server/router/ExtensionSupport.scala` (declaration, `declared` / `enabled`, `missingClientExtension`,
+`registrationProblem`, the request-handler wrapper). Extension methods are ordinary `requestHandlers`
+entries, so dispatch, `completeResult`, middleware, cancellation, hooks and the HTTP `Mcp-Method` /
+`hasModernMethod` checks need nothing extension-specific. Rules: declarations join Skills in
+`capabilities.extensions` on both eras (`McpRouter.deriveCapabilities` 5-argument overload; none
+registered = the old value, pinned by literals in `McpExtensionSpec`); `requiringClient` gates
+2026-07-28 requests only (`-32021`, first thing in the handler), legacy sessions are not gated, as for
+Tasks; the revision rule is `Option[String]` equality (SEP-3392) and applies to registered extensions
+only — Tasks stays presence-only (`TaskMiddleware.declaresTasks`), changing that is a wire change;
+`McpContext.clientExtension(id)` is the raw declaration, `ext.enabledFor(ctx)` the revision-aware
+check; registration refuses duplicate ids, `ExtensionSupport.BuiltinIds`, and any name in
+`BuiltinMethods` (the full static set, since `deriveCapabilities` reads the wired names). Extensions
+reach the router through `RouterBuilder.buildOn` only: the public `build` is used as a 12-argument
+function value by `SourceCompatibilityTest`, so it takes no new parameter. Reference: `docs/extensions.md`.
+
 ### Tasks (experimental, off by default)
 
 MCP Tasks are the official **`io.modelcontextprotocol/tasks` extension** (MCP 2026-07-28). A client declares the extension in its per-request capabilities; the server may return a flat `resultType: "task"` bearer handle, and the client polls `tasks/get`, cancels with `tasks/cancel`, and uses `tasks/update` only when a task waits for input. `tasks/list` and `tasks/result` belong to the 2025-11-25 compatibility adapter and are rejected (`-32601`) on modern requests; a 2025-11-25 `params.task` on a modern `tools/call` is ignored (SEP-2663: never an opt-in, never an error). Modern `tasks/get|update|cancel` need the extension in the request's capabilities (`-32021` without it), take `Mcp-Name: <taskId>` over HTTP (`-32020`), and `tasks/cancel` / `tasks/update` are acknowledgements (an error only for an unknown id). Full reference: `docs/tasks.md`.
@@ -429,6 +452,7 @@ Key test classes:
 - `AnnotatedResultEncodingSpec` / `SealedHierarchySpec` (`shared/test/src/downstream`, all three platforms) / `AdtArgumentDiagnosticsTest` / `ResultRenderingTest` (JVM) - annotated results through a user-defined encoder vs the pinned 1.0 rendering, sealed-trait arguments (schema, decoding, `@jsonDiscriminator` / `@jsonHint`), the hierarchies that still need a codec
 - `OverloadBindingTest` / `OverloadNegativeTest` (JVM) and `OverloadBindingJsTest` (JS) - exact-overload binding, duplicate-registration and non-literal diagnostics
 - `JsonSchemaValidatorTest` / `ToolInputValidationTest` (JVM), `ToolInputValidationJsTest` (JS), `ToolInputValidationNativeTest` (Native) - the `inputSchema` validator (keywords, unenforced reporting, cost bounds) and its enforcement on `tools/call` (both registration paths, wire shape, opt-outs)
+- `McpExtensionSpec` (`shared/test/src`, all three platforms) - registered extensions: declaration in `server/discover` and `initialize`, dispatch on both paths, `-32601` when unregistered, the `-32021` gate, the revision rule, `McpContext.clientExtension` from a tool, registration refusals, unchanged capabilities with none registered (literals from before the registry); `ExtensionHttpHandlerTest` (`jvm-native/test`, JVM + Native) and `JsExtensionHttpTest` (Bun) - an extension method behind `Mcp-Method` on a 2026-07-28 POST, 400 for `-32021`, 404 unregistered; `ExtensionsRootImportTest` (JVM) - the `docs/extensions.md` snippets with the root import, the environment check
 - `JsServerLimitsTest` / `FromJsonAstDecodeTest` (JS), `JsonLimitsNativeTest` (Native) - limits and decode path on the other platforms
 - Skills extension: `SkillUriTest` / `Sha256AndUtf8Test` / `SkillFrontmatterReaderTest` / `SkillsWireCodecTest` / `McpSkillSnapshotTest` / `SkillVerifierTest` (core), `SkillRegistryTest` / `SkillsRouterTest` / `SkillDirectoryLoaderTest` (server), `SkillsStdioTranscriptTest` / `SkillsHttpTransportTest` (transports), `SkillsRootImportTest`, `SkillsServerExampleTest`; `SkillsConformanceTest` + `SkillsJsTest` (JS: TS SDK client over stdio, Bun stdio callbacks, Bun HTTP), `SkillsNativeTest` (Native stdio transcript)
 

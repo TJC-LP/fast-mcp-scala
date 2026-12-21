@@ -356,13 +356,11 @@ private[fastmcp] object TaskMiddleware:
 
   /** Whether a 2026-07-28 request declares the Tasks extension in its per-request capabilities. */
   def declaresTasks(context: RequestContext): Boolean =
-    context.clientCapabilities.extensions.exists(_.contains(Tasks.ExtensionId))
+    ExtensionSupport.declared(context.clientCapabilities, Tasks.ExtensionId)
 
   /** `-32021` naming the Tasks extension, as SEP-2663 ("Capability Negotiation") shows it. */
   def missingTasksCapability: McpError =
-    McpError.missingRequiredClientCapability(
-      Json.Obj("extensions" -> Json.Obj(Tasks.ExtensionId -> Json.Obj()))
-    )
+    ExtensionSupport.missingClientExtension(Tasks.ExtensionId)
 
   /** Whether `subscriptions/listen` params ask for task status notifications
     * (`notifications.taskIds`, SEP-2663). Read from the raw params: the filter's wire type has no

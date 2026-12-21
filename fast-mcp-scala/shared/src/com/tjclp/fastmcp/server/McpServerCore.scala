@@ -309,6 +309,23 @@ trait McpServerCore[R]:
   ): ZIO[Any, Throwable, McpServerCore[R]] =
     ZIO.fail(McpServerCore.completionUnsupported(this))
 
+  // --- Extension registration ---
+
+  /** Register an [[McpExtension]]: the server declares it under `capabilities.extensions` (in
+    * `server/discover` and in the legacy `initialize` result) and routes its methods. Register
+    * before the server runs; the router is built once, at `runStdio()` / `runHttp()`.
+    *
+    * Fails with an `IllegalArgumentException`, and registers nothing, when the identifier is
+    * already registered or is one of the library's own extensions (Tasks, Skills), or when one of
+    * its methods is a built-in MCP method or belongs to another registered extension.
+    *
+    * Added after 1.2.0. It is not abstract, so an implementation compiled against an earlier
+    * release still links; the default fails with an `UnsupportedOperationException` naming the
+    * implementation. [[McpServer]] implements it.
+    */
+  def extension(@unused extension: McpExtension[R]): ZIO[Any, Throwable, McpServerCore[R]] =
+    ZIO.fail(McpServerCore.extensionUnsupported(this))
+
   // --- Skills registration (io.modelcontextprotocol/skills) ---
 
   /** Publish skills atomically: every skill is validated, hashed and checked for conflicts with the
@@ -466,6 +483,16 @@ object McpServerCore:
       s"${server.getClass.getName} does not implement McpServerCore.completion: it cannot " +
         "register a completion/complete provider. The method was added to the trait in " +
         "fast-mcp-scala 1.1.0; McpServer implements it."
+    )
+
+  /** The failure the default `extension` returns on an implementation that does not override it. */
+  private[server] def extensionUnsupported(
+      server: McpServerCore[?]
+  ): UnsupportedOperationException =
+    new UnsupportedOperationException(
+      s"${server.getClass.getName} does not implement McpServerCore.extension: it cannot " +
+        "register an MCP extension. The method was added to the trait after fast-mcp-scala 1.2.0; " +
+        "McpServer implements it."
     )
 
   private[server] def skillsUnsupported(
