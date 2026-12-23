@@ -57,7 +57,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
   private val ended = new AtomicReference(Option.empty[Set[String]])
 
   def principalOf(context: McpContext): IO[McpError, Option[String]] =
-    settings.principal(context).mapError(McpError.fromThrowable)
+    guarded(settings.principal(context)).mapError(McpError.fromThrowable)
 
   /** The position of each live subscription. For tests. */
   def cursors: List[Option[String]] = subscriptions.get().values.map(_.cursor).toList
@@ -68,8 +68,8 @@ private[fastmcp] final class WebhookSubscriptions[R](
   def start: ZIO[R, Throwable, Unit] =
     ZIO
       .suspendSucceed(
-        ZIO.foreachDiscard(starting())(
-          _.load.flatMap(stored => background.fork(detached(resumeAll(stored))))
+        ZIO.foreachDiscard(starting())(store =>
+          guarded(store.load).flatMap(stored => background.fork(detached(resumeAll(stored))))
         )
       )
       .onError(_ => stop)
@@ -83,15 +83,22 @@ private[fastmcp] final class WebhookSubscriptions[R](
     store
 
   private def resumeAll(stored: List[StoredWebhook]): URIO[R, Unit] =
-    ZIO.foreachParDiscard(stored)(resume).withParallelism(16) *> ZIO.succeed(ended.set(None))
+    ZIO
+      .foreachParDiscard(stored)(one =>
+        // One record must not keep the others from being resumed.
+        resume(one).catchAllDefect(defect =>
+          ZIO.logError(s"stored webhook ${one.id} could not be resumed: $defect")
+        )
+      )
+      .withParallelism(16)
+      .ensuring(ZIO.succeed(ended.set(None)))
 
   /** [[start]] for a transport that serves before the store was read and cannot fail any more: the
     * store is read on a fiber, again and again until it answers. [[stop]] ends that too.
     */
   def startInBackground: URIO[R, Unit] =
     def loading(store: WebhookStore, failures: Int): URIO[R, Unit] =
-      store.load
-        .catchAllDefect(ZIO.fail(_))
+      guarded(store.load)
         .foldZIO(
           error =>
             val delay = ReopenDelays(math.min(failures, ReopenDelays.length - 1))
@@ -142,13 +149,20 @@ private[fastmcp] final class WebhookSubscriptions[R](
           case _ if remaining.exists(_ <= 0L) => forget(stored.id)
           case None =>
             ZIO.logError(s"stored webhook ${stored.id} is not one this server wrote; ignored")
-          // Kept in the store: the setting may be a mistake, and deleting cannot be undone.
-          case Some((key, _)) if !settings.allowsUrl(key.url.raw) =>
-            ZIO.logWarning(
-              s"stored webhook ${stored.id} is not resumed: its URL is not allowed any more"
-            )
           case Some((key, secret)) =>
-            resumed(key, secret, Grant(remaining.map(clock.monotonicMs() + _), stored.expiresAt))
+            holds(settings.allowsUrl, key.url).flatMap {
+              case true =>
+                resumed(
+                  key,
+                  secret,
+                  Grant(remaining.map(clock.monotonicMs() + _), stored.expiresAt)
+                )
+              // Kept in the store: the setting may be a mistake, and deleting cannot be undone.
+              case false =>
+                ZIO.logWarning(
+                  s"stored webhook ${stored.id} is not resumed: its URL is not allowed any more"
+                )
+            }
       }
     )
 
@@ -176,7 +190,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
       caller <- authenticated(McpEvents.MethodSubscribe, principal)
       _ <- ZIO
         .fail(McpError.forbidden("This callback URL is not allowed"))
-        .unless(settings.allowsUrl(request.url.raw))
+        .unlessZIO(holds(settings.allowsUrl, request.url))
       event <- registry.resolve(request.name, request.arguments, EventDeliveryMode.Webhook)
       key = keyOf(caller, request.url, request.name, request.arguments)
       result <- locks(key.id)(
@@ -215,8 +229,10 @@ private[fastmcp] final class WebhookSubscriptions[R](
     for
       _ <- verify(live.key, List(request.key))
       grant <- granted(request.ttl)
-      _ <- save(live.key, request.secret, grant)
-      refreshed <- live.refresh(request.key, grant)
+      // Together: a request cancelled in between would leave the store with another secret.
+      refreshed <- save(live.key, request.secret, grant)
+        .zipRight(live.refresh(request.key, grant))
+        .uninterruptible
       _ = markVerified(live.key, grant)
       (active, status) = refreshed
       time = (at: Option[Instant]) => at.fold[Json](Json.Null)(t => Json.Str(t.toString))
@@ -327,7 +343,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
     yield Json.Obj()
 
   private def deleteStored(id: String): IO[McpError, Unit] =
-    ZIO.foreachDiscard(settings.store)(_.delete(id)).catchAll(storeFailed)
+    ZIO.foreachDiscard(settings.store)(s => guarded(s.delete(id))).catchAll(storeFailed)
 
   private def noteEnd(id: String): Unit =
     val _ = ended.updateAndGet(_.map(_ + id))
@@ -458,14 +474,16 @@ private[fastmcp] final class WebhookSubscriptions[R](
       .fromOption(event.webhookFeed)
       .orElseFail(McpError.internalError(s"event '${event.name}' has no webhook source"))
       .flatMap(source =>
-        scope.extend[R](
-          feeds.open(
-            event,
-            source,
-            key.arguments,
-            cursor,
-            floor,
-            McpContext.forPrincipal(key.principal, Some(changeHub))
+        guarded(
+          scope.extend[R](
+            feeds.open(
+              event,
+              source,
+              key.arguments,
+              cursor,
+              floor,
+              McpContext.forPrincipal(key.principal, Some(changeHub))
+            )
           )
         )
       )
@@ -553,8 +571,11 @@ private[fastmcp] final class WebhookSubscriptions[R](
     verifying(target)(
       ZIO.suspendSucceed {
         val known = verified.get().get(target).exists(_ > clock.monotonicMs())
-        if known || settings.trustsUrl(key.url.raw) then ZIO.unit
-        else ZIO.fromEither(admitChallenge(key.url.host)) *> challenge(key, keys)
+        ZIO.unlessZIODiscard(
+          if known then ZIO.succeed(true) else holds(settings.trustsUrl, key.url)
+        )(
+          ZIO.fromEither(admitChallenge(key.url.host)) *> challenge(key, keys)
+        )
       }
     )
 
@@ -634,24 +655,27 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   private def save(key: SubscriptionKey, secret: String, grant: Grant): IO[McpError, Unit] =
     ZIO
-      .foreachDiscard(settings.store)(
-        _.save(
-          StoredWebhook(
-            key.id,
-            key.principal,
-            key.url.raw,
-            secret,
-            key.event,
-            key.arguments,
-            grant.expiresAt
+      .foreachDiscard(settings.store)(store =>
+        guarded(
+          store.save(
+            StoredWebhook(
+              key.id,
+              key.principal,
+              key.url.raw,
+              secret,
+              key.event,
+              key.arguments,
+              grant.expiresAt
+            )
           )
         )
       )
       .catchAll(storeFailed)
 
   private def forget(id: String): UIO[Unit] =
-    ZIO.foreachDiscard(settings.store)(
-      _.delete(id).catchAll(error => ZIO.logError(s"webhook $id is still in the store: $error"))
+    ZIO.foreachDiscard(settings.store)(store =>
+      guarded(store.delete(id))
+        .catchAll(error => ZIO.logError(s"webhook $id is still in the store: $error"))
     )
 
   /** The client learns that it failed, the log why. */
@@ -660,6 +684,22 @@ private[fastmcp] final class WebhookSubscriptions[R](
       ZIO.fail(McpError.internalError("The subscription could not be stored"))
 
   // ---- helpers ----
+
+  /** Code of the server's author, whose exceptions are failures like any other here: a fiber that
+    * died of one would leave its subscription, or all of them, half alive.
+    */
+  private def guarded[R1, A](effect: => RIO[R1, A]): RIO[R1, A] =
+    ZIO.suspend(effect).catchAllDefect(ZIO.fail(_))
+
+  /** A rule about URLs that throws does not hold. */
+  private def holds(rule: String => Boolean, url: WebhookUrl): UIO[Boolean] =
+    ZIO
+      .attempt(rule(url.raw))
+      .catchAll(error =>
+        ZIO
+          .logError(s"a URL rule of WebhookSettings failed for a URL on '${url.host}': $error")
+          .as(false)
+      )
 
   private def keyOf(
       principal: String,

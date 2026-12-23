@@ -117,6 +117,7 @@ class WebhooksSpec extends AsyncFunSuite:
       // Openings not closed yet: a refresh opens the source too, for a moment.
       val active: Ref[Int],
       val refusal: Ref[Option[Throwable]],
+      val defect: Ref[Boolean],
       val start: Ref[EventFeed[HookData]]
   ):
     def emit(update: Update): UIO[Unit] = queue.offer(Some(Right(update))).unit
@@ -126,6 +127,7 @@ class WebhooksSpec extends AsyncFunSuite:
     val event: McpEvent[HookFilter, HookData, Any] =
       McpEvent[HookFilter, HookData]("thing", "A thing happened").push { (request, ctx) =>
         for
+          _ <- ZIO.die(new RuntimeException("a defect")).whenZIO(defect.get)
           _ <- refusal.get.flatMap(ZIO.foreachDiscard(_)(ZIO.fail(_)))
           _ <- opened.offer((request.cursor, ctx.principal))
           _ <- ZIO.acquireRelease(active.update(_ + 1))(_ =>
@@ -144,8 +146,9 @@ class WebhooksSpec extends AsyncFunSuite:
       closed <- Ref.make(0)
       active <- Ref.make(0)
       refusal <- Ref.make(Option.empty[Throwable])
+      defect <- Ref.make(false)
       start <- Ref.make(EventFeed[HookData](cursor, ZStream.empty, truncated))
-    yield new Source(queue, opened, closed, active, refusal, start)
+    yield new Source(queue, opened, closed, active, refusal, defect, start)
 
   private def happened(id: String, cursor: Option[String] = None): Update =
     EventUpdate.Event(EventOccurrence(id, Instant.EPOCH, HookData(id), cursor = cursor))
@@ -992,6 +995,72 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(List(unseen, renewed).forall(at(_, "result", "resultType") == str("complete")))
       assert(str(gap.headers("X-MCP-Subscription-Id")) == ok(kept, "id"))
       assert(engine.cursors.size == 2 && left.keySet.map(str) == Set(ok(kept, "id"), ok(again, "id"))))
+  }
+
+  test("a store and a rule that throw harm one subscription only") {
+    run(for
+      to <- endpoint
+      from <- source()
+      expired = StoredWebhook(
+        "sub_x",
+        "alice",
+        Url,
+        Secret,
+        "thing",
+        Json.Obj(),
+        Some(Instant.EPOCH)
+      )
+      odd = expired.copy(id = "sub_y", url = "https://hooks.test/odd", expiresAt = None)
+      good = odd.copy(id = "sub_z", url = Url)
+      store = new WebhookStore:
+        def load: Task[List[StoredWebhook]] = ZIO.succeed(List(expired, odd, good))
+        def save(webhook: StoredWebhook): Task[Unit] =
+          if webhook.url.endsWith("/full") then throw new RuntimeException("save") else ZIO.unit
+        def delete(id: String): Task[Unit] = ZIO.die(new RuntimeException("delete"))
+      c <- client(
+        to,
+        List(from.event),
+        _.withStore(store)
+          .withMaxSubscriptions(2, 2)
+          .withAllowedUrls(url =>
+            if url.endsWith("/odd") then throw new RuntimeException("rule") else true
+          )
+      )
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      _ <- engine.start
+      gap <- to.next
+      // Resuming is over all the same: what is unknown is said to be.
+      _ <- Eventually("resumed")(c.unsubscribe("""{"only":"none"}"""))(r =>
+        JsonFields.get(r, "error").exists(e => JsonFields.get(e, "code").contains(Json.Num(-32023)))
+      )
+      refused <- c.subscribe(url = "https://hooks.test/odd")
+      // Each of these gives its slot back, although nothing can be deleted.
+      full <- ZIO.foreach(List(1, 2, 3))(_ => c.subscribe(url = "https://hooks.test/full"))
+      room <- c.subscribe(url = "https://hooks.test/room")
+    yield
+      assert(gap.headers("X-MCP-Subscription-Id") == "sub_z")
+      assert(code(refused) == -32024)
+      assert(full.map(code).distinct == List(-32603))
+      assert(ok(room, "cursor") == str("c0")))
+  }
+
+  test("a source that throws when it is opened again is tried once more") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event))
+      _ <- c.subscribe()
+      _ <- from.opened.take
+      _ <- from.defect.set(true)
+      _ <- from.end
+      _ <- c.quiet(1.second)
+      _ <- c.clock.awaitSleeping(5.seconds)
+      _ <- from.defect.set(false)
+      _ <- c.clock.advance(5.seconds)
+      _ <- from.opened.take
+      _ <- from.emit(happened("e1", Some("c1")))
+      call <- to.next
+    yield assert(call.text("eventId") == "e1"))
   }
 
   test("a stored subscription that no longer fits is ended, an expired one dropped") {
