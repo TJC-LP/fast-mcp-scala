@@ -50,7 +50,8 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     stdioDrainTimeout = java.time.Duration.ofSeconds(9),
     sseRetryInterval = Some(java.time.Duration.ofSeconds(3)),
     httpRoutes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok")))),
-    changeNotifications = ChangeNotificationSettings.all
+    changeNotifications = ChangeNotificationSettings.all,
+    events = EventSettings(listChanged = true)
   )
 
   private val tasksWithNewFields = TaskSettings(
@@ -413,6 +414,16 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
   )
 
   private val shapes = List(
+    // 1.3.0 added `changeNotifications`, before `events`.
+    Shape(
+      "1.3.0",
+      classOf[McpServerSettings],
+      McpServerSettings,
+      serverFields24 :+ "changeNotifications",
+      serverTypes24 :+ classOf[ChangeNotificationSettings],
+      McpServerSettings(),
+      serverWithNewFields
+    ),
     Shape(
       "1.1.0 to 1.2.0",
       classOf[McpServerSettings],

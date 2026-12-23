@@ -159,13 +159,13 @@ class EventsSpec extends AsyncFunSuite:
       assert(polled.text("error", "code") == "-32601"))
   }
 
-  test("push and webhook methods are not served") {
+  test("webhook methods are not served") {
     run(for
       router <- routerOf(incidents)
-      replies <- ZIO.foreach(List("events/stream", "events/subscribe", "events/unsubscribe"))(
+      replies <- ZIO.foreach(List("events/subscribe", "events/unsubscribe"))(
         call(router, _, """"name":"incident.created"""")
       )
-    yield assert(replies.map(_.text("error", "code")) == List.fill(3)("-32601")))
+    yield assert(replies.map(_.text("error", "code")) == List.fill(2)("-32601")))
   }
 
   // --- events/list ----------------------------------------------------------------------------

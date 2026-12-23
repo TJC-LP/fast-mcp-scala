@@ -10,18 +10,34 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
-import com.tjclp.fastmcp.server.McpContext
+import com.tjclp.fastmcp.server.{EventSettings, McpContext}
 import com.tjclp.fastmcp.server.skills.SkillCursor
 import com.tjclp.fastmcp.server.transport.HttpHeaderValidation
 
 /** The event types of one server (Events extension). Read at each request, like the managers. */
 private[fastmcp] final class EventRegistry[R](
-    decodeContext: McpDecodeContext,
-    pageSize: Int = EventRegistry.PageSize
+    private[router] val decodeContext: McpDecodeContext,
+    pageSize: Int = EventRegistry.PageSize,
+    settings: EventSettings = EventSettings()
 ):
   import EventRegistry.Entry
 
   private val entries = new AtomicReference[Map[String, Entry[R]]](Map.empty)
+
+  /** The server tells its clients when the event types change. */
+  val listChanged: Boolean = settings.listChanged
+
+  /** The open `events/stream` requests, used for its admission only. Here and not in
+    * [[EventStreams]], because a router is built per run and the caps are the server's.
+    */
+  val openStreams: ListenerRegistry =
+    new ListenerRegistry(settings.maxStreams, settings.maxStreamsPerClient)
+
+  /** The extension's settings, declared under `capabilities.extensions` on 2026-07-28 only: the
+    * extension is not defined for earlier revisions. An absent `listChanged` means false.
+    */
+  def declaration: Json =
+    if listChanged then Json.Obj("listChanged" -> Json.Bool(true)) else Json.Obj()
 
   def nonEmpty: Boolean = entries.get().nonEmpty
 
@@ -70,62 +86,81 @@ private[fastmcp] final class EventRegistry[R](
       )
     }
 
+  /** The event type a request names, once the arguments of the request were found valid for it. */
+  private[router] def resolve(
+      name: String,
+      arguments: Json.Obj,
+      mode: EventDeliveryMode
+  ): IO[McpError, McpEvent[?, ?, R]] =
+    for
+      entry <- ZIO
+        .fromOption(get(name))
+        .orElseFail(McpError.notFound(s"Unknown event: $name", Some("event")))
+      _ <- ZIO
+        .fail(
+          McpError.unsupported(
+            s"Event '$name' does not offer ${mode.wireName} delivery",
+            "deliveryMode",
+            Some(Json.Str(mode.wireName))
+          )
+        )
+        .unless(entry.event.delivery.contains(mode))
+      _ <- ZIO.foreachDiscard(entry.validator.validate(arguments))(reason =>
+        ZIO.fail(McpError.invalidParams(s"Invalid arguments for event '$name': $reason"))
+      )
+    yield entry.event
+
   /** `events/poll`: the events of one subscription after its cursor. */
   def poll(params: Json, context: McpContext): ZIO[R, McpError, Json] =
     for
       request <- ZIO.fromEither(EventRegistry.PollRequest.decode(params))
-      entry <- ZIO
-        .fromOption(get(request.name))
-        .orElseFail(McpError.notFound(s"Unknown event: ${request.name}", Some("event")))
-      source <- ZIO
-        .fromOption(entry.event.pollSource)
-        .orElseFail(
-          McpError.unsupported(
-            s"Event '${request.name}' does not offer poll delivery",
-            "deliveryMode",
-            Some(Json.Str(EventDeliveryMode.Poll.wireName))
+      event <- resolve(request.name, request.arguments, EventDeliveryMode.Poll)
+      batch <- request.cursor match
+        case None => position(event, request.arguments, context).map(EventBatch(Nil, _))
+        case Some(cursor) =>
+          val maxEvents = request.maxEvents.fold(event.maxEvents)(asked =>
+            math.min(asked, event.maxEvents.toLong).toInt
           )
-        )
-      _ <- ZIO.foreachDiscard(entry.validator.validate(request.arguments))(reason =>
-        ZIO.fail(
-          McpError.invalidParams(s"Invalid arguments for event '${request.name}': $reason")
-        )
-      )
-      result <- request.cursor match
-        case None =>
-          source
-            .start(request.arguments, decodeContext, context)
-            .mapBoth(
-              McpError.fromThrowable,
-              cursor => EventRegistry.pollResult(entry.event, EventBatch(Nil, cursor))
-            )
-        case Some(cursor) => fetch(entry.event, source, request, cursor, context)
-    yield result
+          EventRegistry
+            .floor(request.maxAgeMs)
+            .flatMap(fetch(event, request.arguments, cursor, maxEvents, _, context))
+            .mapError(McpError.fromThrowable)
+    yield EventRegistry.pollResult(event, batch)
 
-  private def fetch(
+  private def pollSource(event: McpEvent[?, ?, R]): IO[McpError, McpEvent.PollSource[R]] =
+    ZIO
+      .fromOption(event.pollSource)
+      .orElseFail(McpError.internalError(s"event '${event.name}' has no poll source"))
+
+  /** Where the event type's poll source is now. */
+  private[router] def position(
       event: McpEvent[?, ?, R],
-      source: McpEvent.PollSource[R],
-      request: EventRegistry.PollRequest,
-      cursor: String,
+      arguments: Json.Obj,
       context: McpContext
-  ): ZIO[R, McpError, Json] =
+  ): ZIO[R, McpError, String] =
+    pollSource(event).flatMap(
+      _.start(arguments, decodeContext, context).mapError(McpError.fromThrowable)
+    )
+
+  /** What the event type's poll source has after `cursor`, without the events before `notBefore`.
+    * Fails with what the source failed with.
+    */
+  private[router] def fetch(
+      event: McpEvent[?, ?, R],
+      arguments: Json.Obj,
+      cursor: String,
+      maxEvents: Int,
+      notBefore: Option[Instant],
+      context: McpContext
+  ): ZIO[R, Throwable, EventBatch[Json.Obj]] =
     for
-      now <- Clock.instant
-      notBefore = request.maxAgeMs.map(age =>
-        // `age` is not negative, so the difference cannot overflow; time starts at the epoch.
-        Instant.ofEpochMilli(math.max(0L, now.toEpochMilli - age))
+      source <- pollSource(event)
+      batch <- source.fetch(
+        arguments,
+        decodeContext,
+        new McpEvent.Window(cursor, maxEvents, notBefore),
+        context
       )
-      maxEvents = request.maxEvents.fold(event.maxEvents)(asked =>
-        math.min(asked, event.maxEvents.toLong).toInt
-      )
-      batch <- source
-        .fetch(
-          request.arguments,
-          decodeContext,
-          new McpEvent.Window(cursor, maxEvents, notBefore),
-          context
-        )
-        .mapError(McpError.fromThrowable)
       // The batch cannot be cut here: its cursor is the position after ALL of it, and the client
       // would never see the rest.
       _ <- ZIO
@@ -140,10 +175,7 @@ private[fastmcp] final class EventRegistry[R](
         batch.events.filterNot(_.timestamp.isBefore(floor))
       )
       skipped = recent.length < batch.events.length
-    yield EventRegistry.pollResult(
-      event,
-      batch.copy(events = recent, truncated = batch.truncated || skipped)
-    )
+    yield batch.copy(events = recent, truncated = batch.truncated || skipped)
 
 private[fastmcp] object EventRegistry:
 
@@ -178,17 +210,24 @@ private[fastmcp] object EventRegistry:
         event.meta.map(meta => "_meta" -> Json.Obj(Chunk.fromIterable(meta)))
     )
 
-  /** What the server declares under `capabilities.extensions`, on 2026-07-28 only: the extension is
-    * not defined for earlier revisions. `listChanged` is absent: no such notification is sent.
-    */
-  val declaration: (String, Json) = McpEvents.ExtensionId -> Json.Obj()
+  /** `maxAgeMs` as the instant before which nothing is replayed. */
+  private[router] def floor(maxAgeMs: Option[Long]): UIO[Option[Instant]] =
+    Clock.instant.map(now =>
+      // The age is not negative, so the difference cannot overflow; time starts at the epoch.
+      maxAgeMs.map(age => Instant.ofEpochMilli(math.max(0L, now.toEpochMilli - age)))
+    )
 
   private def problem(event: McpEvent[?, ?, ?]): Option[String] =
     val schema = event.inputSchema.toAst
     if event.name.isEmpty then Some("an event must have a name")
     else if event.description.isEmpty then Some(s"event '${event.name}' must have a description")
     else if event.delivery.isEmpty then
-      Some(s"event '${event.name}' has no delivery mode: attach a source with `poll`")
+      Some(s"event '${event.name}' has no delivery mode: attach a source with `poll` or `push`")
+    else if event.pollSource.isEmpty && event.pushSource.exists {
+        case _: McpEvent.PushSource.Polling => true
+        case _ => false
+      }
+    then Some(s"event '${event.name}': `pushFromPoll` needs a source attached with `poll`")
     else if !JsonFields.get(schema, "type").contains(Json.Str("object")) then
       Some(s"event '${event.name}': the root of inputSchema must have the type \"object\"")
     // The macro refuses these at compile time; a hand-written `McpSchema` is trusted there.
@@ -213,32 +252,63 @@ private[fastmcp] object EventRegistry:
   object PollRequest:
 
     def decode(params: Json): Either[McpError, PollRequest] =
-      def fail(reason: String) = Left(invalid(McpEvents.MethodPoll, reason))
-
-      def integer(key: String, minimum: Long): Either[McpError, Option[Long]] =
-        JsonFields.get(params, key) match
-          case None => Right(None)
-          case Some(Json.Num(value))
-              if BigDecimal(value).isValidLong && value.longValue >= minimum =>
-            Right(Some(value.longValue))
-          case Some(_) => fail(s"`$key` must be an integer of at least $minimum")
-
+      val reader = new ParamsReader(McpEvents.MethodPoll, params)
       for
-        name <- JsonFields.get(params, "name") match
-          case Some(Json.Str(value)) => Right(value)
-          case _ => fail("`name` must be a string")
-        arguments <- JsonFields.get(params, "arguments") match
-          case None => Right(Json.Obj())
-          case Some(value: Json.Obj) => Right(value)
-          case Some(_) => fail("`arguments` must be a JSON object")
-        // Absent is the same as null: start from now.
-        cursor <- JsonFields.get(params, "cursor") match
-          case None | Some(Json.Null) => Right(None)
-          case Some(Json.Str(value)) => Right(Some(value))
-          case Some(_) => fail("`cursor` must be a string or null")
-        maxAgeMs <- integer("maxAgeMs", 0L)
-        maxEvents <- integer("maxEvents", 1L)
+        name <- reader.name
+        arguments <- reader.arguments
+        cursor <- reader.cursor
+        maxAgeMs <- reader.integer("maxAgeMs", 0L)
+        maxEvents <- reader.integer("maxEvents", 1L)
       yield PollRequest(name, arguments, cursor, maxAgeMs, maxEvents)
+
+  final case class StreamRequest(
+      name: String,
+      arguments: Json.Obj,
+      cursor: Option[String],
+      maxAgeMs: Option[Long],
+      heartbeatMs: Option[Long]
+  )
+
+  object StreamRequest:
+
+    def decode(params: Json): Either[McpError, StreamRequest] =
+      val reader = new ParamsReader(McpEvents.MethodStream, params)
+      for
+        name <- reader.name
+        arguments <- reader.arguments
+        cursor <- reader.cursor
+        maxAgeMs <- reader.integer("maxAgeMs", 0L)
+        heartbeatMs <- reader.integer("heartbeatMs", 1L)
+      yield StreamRequest(name, arguments, cursor, maxAgeMs, heartbeatMs)
+
+  /** The params the subscription requests share. */
+  private final class ParamsReader(method: String, params: Json):
+    private def fail(reason: String) = Left(invalid(method, reason))
+
+    def name: Either[McpError, String] =
+      JsonFields.get(params, "name") match
+        case Some(Json.Str(value)) => Right(value)
+        case _ => fail("`name` must be a string")
+
+    def arguments: Either[McpError, Json.Obj] =
+      JsonFields.get(params, "arguments") match
+        case None => Right(Json.Obj())
+        case Some(value: Json.Obj) => Right(value)
+        case Some(_) => fail("`arguments` must be a JSON object")
+
+    /** Absent is the same as null: start from now. */
+    def cursor: Either[McpError, Option[String]] =
+      JsonFields.get(params, "cursor") match
+        case None | Some(Json.Null) => Right(None)
+        case Some(Json.Str(value)) => Right(Some(value))
+        case Some(_) => fail("`cursor` must be a string or null")
+
+    def integer(key: String, minimum: Long): Either[McpError, Option[Long]] =
+      JsonFields.get(params, key) match
+        case None => Right(None)
+        case Some(Json.Num(value)) if BigDecimal(value).isValidLong && value.longValue >= minimum =>
+          Right(Some(value.longValue))
+        case Some(_) => fail(s"`$key` must be an integer of at least $minimum")
 
   private def pollResult(event: McpEvent[?, ?, ?], batch: EventBatch[Json.Obj]): Json =
     val nextPollMs = math.max(0L, batch.nextPoll.getOrElse(event.pollInterval).toMillis)
@@ -250,24 +320,39 @@ private[fastmcp] object EventRegistry:
       "nextPollMs" -> Json.Num(java.math.BigDecimal.valueOf(nextPollMs))
     )
 
-  /** An `EventOccurrence`. A poll carries the cursor at the response level, not here. */
+  /** The members of an `EventOccurrence` but its `cursor` and `_meta`: a poll carries the cursor at
+    * the response level, a push notification adds both.
+    */
+  private[router] def occurrenceFields(
+      name: String,
+      event: EventOccurrence[Json.Obj]
+  ): Chunk[(String, Json)] =
+    Chunk(
+      "eventId" -> Json.Str(event.eventId),
+      "name" -> Json.Str(name),
+      "timestamp" -> Json.Str(event.timestamp.toString),
+      "data" -> event.data
+    )
+
   private def occurrence(name: String, event: EventOccurrence[Json.Obj]): Json =
     Json.Obj(
-      Chunk[(String, Json)](
-        "eventId" -> Json.Str(event.eventId),
-        "name" -> Json.Str(name),
-        "timestamp" -> Json.Str(event.timestamp.toString),
-        "data" -> event.data
-      ) ++ event.meta.map(meta => "_meta" -> Json.Obj(Chunk.fromIterable(meta)))
+      occurrenceFields(name, event) ++
+        event.meta.map(meta => "_meta" -> Json.Obj(Chunk.fromIterable(meta)))
     )
 
   def requestHandlers[R](
       registry: EventRegistry[R],
+      streams: EventStreams[R],
       changeHub: Option[ChangeHub]
   ): Map[String, RequestHandler[R]] =
     Map(
       McpEvents.MethodList -> ((_, params) => registry.list(params)),
       McpEvents.MethodPoll -> ((session, params) =>
         ExtensionSupport.contextFor(session, params, changeHub).flatMap(registry.poll(params, _))
+      ),
+      McpEvents.MethodStream -> ((session, params) =>
+        ExtensionSupport
+          .contextFor(session, params, changeHub)
+          .flatMap(streams.serve(session, params, _))
       )
     )

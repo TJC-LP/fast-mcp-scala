@@ -3,7 +3,7 @@ package com.tjclp.fastmcp.server.router
 import zio.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.ErrorCodes
+import com.tjclp.fastmcp.core.{ErrorCodes, McpEvents}
 import com.tjclp.fastmcp.core.wire.{NotificationMethods, ServerCapabilities}
 import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError}
 import com.tjclp.fastmcp.server.{ChangeNotificationSettings, McpServerSettings}
@@ -40,6 +40,14 @@ private[fastmcp] final class ChangeHub(serverSettings: McpServerSettings):
 
   def resourcesListChanged: UIO[Unit] =
     if settings.resources then registry.publish(Topic.ResourcesList) else ZIO.unit
+
+  /** Whether the server told its clients that its event types may change
+    * (`McpServerSettings.events.listChanged`). MCP 2026-07-28 only, like the Events extension.
+    */
+  val eventsListEnabled: Boolean = serverSettings.events.listChanged
+
+  def eventsListChanged: UIO[Unit] =
+    if eventsListEnabled then registry.publish(Topic.EventsList) else ZIO.unit
 
   /** Reaches the listeners acknowledged for `uri` and the legacy sessions subscribed to it; there
     * are none unless `resourceSubscriptions` or the legacy `resourcesSubscribe` is on.
@@ -80,7 +88,8 @@ private[fastmcp] final class ChangeHub(serverSettings: McpServerSettings):
       case other =>
         Topic.resourceUri(other) match
           case Some(uri) => session.isSubscribed(uri)
-          // `notifications/tasks` belongs to the 2026-07-28 extension.
+          // `notifications/tasks` and `notifications/events/list_changed` belong to 2026-07-28
+          // extensions.
           case None => ZIO.succeed(false)
 
   private def deliverLegacy(session: Session)(topics: Chunk[Topic]): UIO[Unit] =
@@ -137,6 +146,7 @@ private[fastmcp] object ChangeHub:
       case Topic.ToolsList => Some(listChanged(NotificationMethods.ToolsListChanged))
       case Topic.PromptsList => Some(listChanged(NotificationMethods.PromptsListChanged))
       case Topic.ResourcesList => Some(listChanged(NotificationMethods.ResourcesListChanged))
+      case Topic.EventsList => Some(listChanged(McpEvents.NotificationListChanged))
       case other =>
         Topic.resourceUri(other).map { uri =>
           JsonRpcMessage.Notification(

@@ -350,6 +350,46 @@ object ChangeNotificationSettings:
       resourceSubscriptions = true
     )
 
+/** The Events extension (`io.modelcontextprotocol/events`): push streams and the change
+  * notification of the list of event types. The event types themselves are registered with
+  * `McpServer.event`.
+  *
+  * @param listChanged
+  *   declare `listChanged` and send `notifications/events/list_changed` to the
+  *   `subscriptions/listen` streams that ask for it: after `event(...)`, and with
+  *   `McpServer.notifyEventsListChanged`. The extension is then declared, and `events/list`
+  *   answered, even when no event type is registered yet.
+  * @param heartbeat
+  *   how often an `events/stream` that has nothing to send sends a heartbeat, unless the client
+  *   suggests an interval
+  * @param minHeartbeat
+  *   the shortest interval a client is granted
+  * @param maxHeartbeat
+  *   the longest interval a client is granted. Keep it below the idle timeout of a load balancer in
+  *   front of the server, commonly 60 to 100 seconds.
+  * @param maxStreams
+  *   open `events/stream` requests, per server. A request beyond it is refused with `-32025`. The
+  *   streams are counted apart from every other request.
+  * @param maxStreamsPerClient
+  *   the same, per client: the peer address on HTTP (requests whose transport reports none share
+  *   one bucket), the one connection on stdio
+  */
+case class EventSettings(
+    listChanged: Boolean = false,
+    heartbeat: java.time.Duration = java.time.Duration.ofSeconds(30),
+    minHeartbeat: java.time.Duration = java.time.Duration.ofSeconds(1),
+    maxHeartbeat: java.time.Duration = java.time.Duration.ofSeconds(60),
+    maxStreams: Int = 1024,
+    maxStreamsPerClient: Int = 64
+):
+  require(minHeartbeat.toMillis >= 1L, "events.minHeartbeat must be at least one millisecond")
+  require(
+    heartbeat.compareTo(minHeartbeat) >= 0 && heartbeat.compareTo(maxHeartbeat) <= 0,
+    "events.heartbeat must lie between events.minHeartbeat and events.maxHeartbeat"
+  )
+  require(maxStreams >= 1, "events.maxStreams must be >= 1")
+  require(maxStreamsPerClient >= 1, "events.maxStreamsPerClient must be >= 1")
+
 /** Settings for an MCP server. HTTP-specific fields (`host`, `port`, `httpEndpoint`, `stateless`,
   * `keepAliveInterval`, `sessionIdleTimeout`, `disallowDelete`, `allowedHosts`, `allowedOrigins`,
   * `maxRequestBodyBytes`, `maxSessions`, `contextHeaders`, `dnsRebindingProtection`,
@@ -523,7 +563,10 @@ case class McpServerSettings(
     // `subscriptions/listen` streams (MCP 2026-07-28) and to legacy sessions. Everything is off by
     // default: nothing is advertised, `subscriptions/listen` declines every filter and the
     // publishers do nothing. See [[ChangeNotificationSettings]].
-    changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings()
+    changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings(),
+    // Optional io.modelcontextprotocol/events extension: heartbeats and caps of push streams, and
+    // `listChanged`. Event types are registered with `McpServer.event`. See [[EventSettings]].
+    events: EventSettings = EventSettings()
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger
@@ -547,6 +590,121 @@ case class McpServerSettings(
     */
   private[fastmcp] lazy val hostGuardPolicy: transport.HostGuard.Policy =
     transport.HostGuard.policy(this)
+
+  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events`, which takes
+  // its default.
+  private[fastmcp] def this(
+      host: String,
+      port: Int,
+      httpEndpoint: String,
+      exposeTemplatesEndpoint: Boolean,
+      stateless: Boolean,
+      keepAliveInterval: Option[java.time.Duration],
+      sessionIdleTimeout: Option[java.time.Duration],
+      disallowDelete: Boolean,
+      loggingEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      allowedHosts: Option[Set[String]],
+      allowedOrigins: Option[Set[String]],
+      maxRequestBodyBytes: Int,
+      maxSessions: Option[Int],
+      tasks: TaskSettings,
+      limits: LimitSettings,
+      instructions: Option[String],
+      skills: SkillSettings,
+      contextHeaders: Set[String],
+      validateToolInput: Boolean,
+      dnsRebindingProtection: Boolean,
+      stdioDrainTimeout: java.time.Duration,
+      sseRetryInterval: Option[java.time.Duration],
+      httpRoutes: List[HttpRoute],
+      changeNotifications: ChangeNotificationSettings
+  ) =
+    this(
+      host,
+      port,
+      httpEndpoint,
+      exposeTemplatesEndpoint,
+      stateless,
+      keepAliveInterval,
+      sessionIdleTimeout,
+      disallowDelete,
+      loggingEnabled,
+      resourcesSubscribe,
+      allowedHosts,
+      allowedOrigins,
+      maxRequestBodyBytes,
+      maxSessions,
+      tasks,
+      limits,
+      instructions,
+      skills,
+      contextHeaders,
+      validateToolInput,
+      dnsRebindingProtection,
+      stdioDrainTimeout,
+      sseRetryInterval,
+      httpRoutes,
+      changeNotifications,
+      events = EventSettings()
+    )
+
+  // Binary compatibility with 1.3.0: the 25-field `copy`. `events` keeps its value.
+  private[fastmcp] def copy(
+      host: String,
+      port: Int,
+      httpEndpoint: String,
+      exposeTemplatesEndpoint: Boolean,
+      stateless: Boolean,
+      keepAliveInterval: Option[java.time.Duration],
+      sessionIdleTimeout: Option[java.time.Duration],
+      disallowDelete: Boolean,
+      loggingEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      allowedHosts: Option[Set[String]],
+      allowedOrigins: Option[Set[String]],
+      maxRequestBodyBytes: Int,
+      maxSessions: Option[Int],
+      tasks: TaskSettings,
+      limits: LimitSettings,
+      instructions: Option[String],
+      skills: SkillSettings,
+      contextHeaders: Set[String],
+      validateToolInput: Boolean,
+      dnsRebindingProtection: Boolean,
+      stdioDrainTimeout: java.time.Duration,
+      sseRetryInterval: Option[java.time.Duration],
+      httpRoutes: List[HttpRoute],
+      changeNotifications: ChangeNotificationSettings
+  ): McpServerSettings =
+    copy(
+      host,
+      port,
+      httpEndpoint,
+      exposeTemplatesEndpoint,
+      stateless,
+      keepAliveInterval,
+      sessionIdleTimeout,
+      disallowDelete,
+      loggingEnabled,
+      resourcesSubscribe,
+      allowedHosts,
+      allowedOrigins,
+      maxRequestBodyBytes,
+      maxSessions,
+      tasks,
+      limits,
+      instructions,
+      skills,
+      contextHeaders,
+      validateToolInput,
+      dnsRebindingProtection,
+      stdioDrainTimeout,
+      sseRetryInterval,
+      httpRoutes,
+      changeNotifications,
+      events = events
+    )
 
   // Binary compatibility with 1.1.0 to 1.2.0: the 24-field constructor, from before
   // `changeNotifications`, which takes its default.
@@ -828,6 +986,62 @@ object McpServerSettings:
 
   /** Default of [[McpServerSettings.stdioDrainTimeout]]: five seconds. */
   val DefaultStdioDrainTimeout: java.time.Duration = java.time.Duration.ofSeconds(5)
+
+  // Binary compatibility with 1.3.0: the 25-field `apply`, from before `events`.
+  private[fastmcp] def apply(
+      host: String,
+      port: Int,
+      httpEndpoint: String,
+      exposeTemplatesEndpoint: Boolean,
+      stateless: Boolean,
+      keepAliveInterval: Option[java.time.Duration],
+      sessionIdleTimeout: Option[java.time.Duration],
+      disallowDelete: Boolean,
+      loggingEnabled: Boolean,
+      resourcesSubscribe: Boolean,
+      allowedHosts: Option[Set[String]],
+      allowedOrigins: Option[Set[String]],
+      maxRequestBodyBytes: Int,
+      maxSessions: Option[Int],
+      tasks: TaskSettings,
+      limits: LimitSettings,
+      instructions: Option[String],
+      skills: SkillSettings,
+      contextHeaders: Set[String],
+      validateToolInput: Boolean,
+      dnsRebindingProtection: Boolean,
+      stdioDrainTimeout: java.time.Duration,
+      sseRetryInterval: Option[java.time.Duration],
+      httpRoutes: List[HttpRoute],
+      changeNotifications: ChangeNotificationSettings
+  ): McpServerSettings =
+    new McpServerSettings(
+      host,
+      port,
+      httpEndpoint,
+      exposeTemplatesEndpoint,
+      stateless,
+      keepAliveInterval,
+      sessionIdleTimeout,
+      disallowDelete,
+      loggingEnabled,
+      resourcesSubscribe,
+      allowedHosts,
+      allowedOrigins,
+      maxRequestBodyBytes,
+      maxSessions,
+      tasks,
+      limits,
+      instructions,
+      skills,
+      contextHeaders,
+      validateToolInput,
+      dnsRebindingProtection,
+      stdioDrainTimeout,
+      sseRetryInterval,
+      httpRoutes,
+      changeNotifications
+    )
 
   // Binary compatibility with 1.1.0 to 1.2.0: the 24-field `apply`, from before
   // `changeNotifications`.

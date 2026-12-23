@@ -8,7 +8,8 @@ import zio.*
 import com.tjclp.fastmcp.jsonrpc.McpError
 
 /** Events extension (`io.modelcontextprotocol/events`) example, cross-platform: the event type
-  * `note.added`, read by polling, and the tool `add_note` that makes it happen.
+  * `note.added`, polled by the client or pushed to it, and the tool `add_note` that makes it
+  * happen.
   *
   * The cursor is the number of notes read so far. The source is an in-memory list, so a restart
   * forgets it; a real source is a table or an API with positions of its own.
@@ -62,6 +63,7 @@ object EventsServer extends McpServerApp[Stdio, EventsServer.type]:
             )
           }
       }
+      .pushFromPoll(1.second)
 
   override def tools: List[McpTool[?, ?]] = List(addNote)
   override def events: List[McpEvent[?, ?, Any]] = List(noteAdded)

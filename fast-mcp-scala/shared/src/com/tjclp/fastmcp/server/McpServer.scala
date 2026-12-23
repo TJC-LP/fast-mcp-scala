@@ -181,12 +181,15 @@ final class McpServer[R](
     }
 
   // The Events extension's event types; consulted by the router at each request.
-  private val eventRegistry = new router.EventRegistry[R](decodeContext)
+  private val eventRegistry =
+    new router.EventRegistry[R](decodeContext, settings = settings.events)
 
   override def event(event: McpEvent[?, ?, R]): ZIO[Any, Throwable, McpServerCore[R]] =
     ZIO
       .suspendSucceed(ZIO.fromEither(eventRegistry.register(event)))
-      .mapBoth(new IllegalArgumentException(_), _ => this)
+      .mapError(new IllegalArgumentException(_))
+      .zipLeft(changeHub.eventsListChanged)
+      .as(this)
 
   override def toolInputValidation: Map[String, ToolInputValidation] =
     toolManager.inputValidationReport
@@ -220,6 +223,7 @@ final class McpServer[R](
   override def notifyToolsListChanged: UIO[Unit] = changeHub.toolsListChanged
   override def notifyPromptsListChanged: UIO[Unit] = changeHub.promptsListChanged
   override def notifyResourcesListChanged: UIO[Unit] = changeHub.resourcesListChanged
+  override def notifyEventsListChanged: UIO[Unit] = changeHub.eventsListChanged
 
   // --- Lifecycle ---
 

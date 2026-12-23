@@ -16,14 +16,15 @@ is the whole of the evidence.
 ## Requirement → test matrix
 
 `EventsSpec` runs on the JVM, on Scala.js/Bun and in the Scala Native test binary.
-`EventsHttpHandlerTest` runs on the JVM and Scala Native, `JsEventsHttpTest` on Bun.
+`EventStreamsSpec` does too. `EventsHttpHandlerTest` runs on the JVM and Scala Native,
+`JsEventsHttpTest` on Bun.
 
 | # | Requirement (§) | Test(s) |
 |---|---|---|
 | 1 | Defined for 2026-07-28 and later (§Specification) | `EventsSpec` "server/discover declares the extension with empty settings; initialize does not" (`events/list` on a legacy session is `-32601`) |
 | 2 | Results carry `resultType: "complete"` (§Specification) | "events/list describes an event type", "a poll without a cursor…" |
 | 3 | Declared under `capabilities.extensions`; an empty object means no list-change notifications (§Capability Negotiation) | "server/discover declares the extension…" |
-| 4 | A server that does not offer the extension answers `events/*` with `-32601` (§Capability Negotiation) | "a server without event types declares nothing and answers -32601", "push and webhook methods are not served" |
+| 4 | A server that does not offer the extension answers `events/*` with `-32601` (§Capability Negotiation) | "a server without event types declares nothing and answers -32601", "webhook methods are not served" |
 | 5 | Event type descriptor; `delivery` is non-empty; `title` and `_meta` optional (§Listing Available Events) | "events/list describes an event type", "title and _meta are absent when not set", "registrations that cannot be served are refused" |
 | 6 | `events/list` is paginated like `tools/list` | "events/list is paginated by name, and refuses a cursor that is not its own" |
 | 7 | `EventOccurrence` fields; poll carries the cursor at the response level (§Event Occurrences) | "a poll with a cursor returns the occurrences after it", "a delivered payload conforms to the advertised payloadSchema", "payloads are delivered as JSON whatever McpEncoder the type has" |
@@ -35,6 +36,17 @@ is the whole of the evidence.
 | 13 | `Mcp-Name` is `params.name`, plain or Base64; missing or different is 400 `-32020`; `events/list` has none (§Routing Headers) | `EventsHttpHandlerTest`, `JsEventsHttpTest` |
 | 14 | `x-mcp-header` arguments are validated against `Mcp-Param-*` (§Custom headers) | `EventsHttpHandlerTest` "an annotated argument must be mirrored…", `JsEventsHttpTest` |
 | 15 | Error codes `-32602`, `-32023` to `-32026` (§Error Handling) | "an unknown event is -32023 with data.kind", "malformed params…", "a source refuses a subscription with forbidden…", "the general-purpose errors carry their typed data" |
+| 16 | A subscription that is not valid is an immediate error and no stream is opened (§Event delivery) | `EventStreamsSpec` "a subscription that is not valid is an error reply…"; `EventsHttpHandlerTest` "events/stream refuses with one JSON-RPC error…" |
+| 17 | `active` comes first with the granted `heartbeatMs`; every message carries the request id as `subscriptionId` (§Event delivery) | "a stream is confirmed first…", "an occurrence's _meta is kept beside the subscription id…" |
+| 18 | The stream carries this subscription's messages only (§Push-Based Delivery) | `EventsHttpHandlerTest` "events/stream answers with an SSE stream of the subscription's messages only" |
+| 19 | A heartbeat with the position checked so far whenever the interval passes without a message; the suggestion is clamped; 30 s by default (§Lifecycle) | "a heartbeat is sent after a quiet interval…", "a quiet poll moves the cursor of the next heartbeat", "the suggested heartbeat interval is granted within the server's bounds" |
+| 20 | The final frame is an empty result with the subscription id (§Lifecycle) | "a stream is confirmed first…" |
+| 21 | Cancellation stops delivery and releases resources; no reply on stdio (§Lifecycle) | "notifications/cancelled ends the stream…", "the end of stdin ends the stream…"; over HTTP `EventsHttpHandlerTest`, `JsEventsHttpTest` |
+| 22 | `events/stream` is exempt from any general cap on concurrent requests (§Lifecycle) | the server has no such cap; streams have a quota of their own, `-32025`: "streams are capped per server and per client…" |
+| 23 | `error` keeps the subscription, `terminated` ends it, both `{error, _meta}` (§Subscription Termination) | "a problem the source recovers from is reported…", "an error that revokes the subscription…", "any other failure is an error…" |
+| 24 | A gap is a fresh `active` with `truncated: true` on the same stream (§Cursor Lifecycle) | "a gap is a new confirmation with truncated…", "events older than maxAgeMs are not replayed…", "pushFromPoll resumes after the client's cursor…" |
+| 25 | `cursor: null` throughout for event types without replay (§Cursor Lifecycle) | "an event type without replay reports null cursors everywhere" |
+| 26 | `listChanged` and the `eventsListChanged` filter; omitted from the acknowledgement when not declared (§Dynamic event types) | "events.listChanged is declared, acknowledged and published by registration" |
 
 `-32027` (`CallbackEndpointError`) belongs to webhook delivery; only the constant exists.
 
@@ -43,6 +55,8 @@ is the whole of the evidence.
 - The permission check at subscribe time (server MUST when the caller is authenticated) and the
   refusal after a revocation: the library cannot know the policy. `McpError.forbidden` is the signal.
 - A stable `eventId`: it is a required field, and none is generated.
+- Checking permissions again while a stream is open (server SHOULD). `pushFromPoll` does it with
+  every poll; a feed fails with `McpError.forbidden`.
 - Payload minimality, additive schema evolution.
 
 ## Decisions
@@ -52,4 +66,11 @@ is the whole of the evidence.
   source does with `notBefore`.
 - **A cursor in a reply is always a string.** Replies with `cursor: null` are allowed for event
   types without replay; with polling alone those could never deliver an event.
-- **The extension's settings are `{}`**: `listChanged` is optional with the default `false`.
+- **The extension's settings are `{}`** unless `EventSettings.listChanged` is on: `listChanged` is
+  optional with the default `false`.
+- **A cursor is never ahead of what was delivered.** An event without a position of its own repeats the
+  last one known. A gap found by `pushFromPoll` together with events is reported with the old cursor,
+  because the poll source only says where it is after them; a reconnect in between reads them again.
+- **An error the author did not choose does not end a subscription.** Only an `McpError` with one of
+  four codes is sent as `terminated`; an exception that would map to `-32602` closes the stream.
+- **Consecutive gaps are one gap.** No second `active` is sent until an event was delivered.

@@ -105,8 +105,9 @@ object RouterBuilder:
       changeHub: Option[ChangeHub] = None,
       eventRegistry: Option[EventRegistry[R]] = None
   ): McpRouter[R] =
-    // Events extension: declared and routed when the server has an event type.
-    val events = eventRegistry.filter(_.nonEmpty)
+    // Events extension: declared and routed when the server has an event type, or said that its
+    // event types will change.
+    val events = eventRegistry.filter(registry => registry.nonEmpty || registry.listChanged)
     val tasksOn = settings.tasks.enabled && taskManager.isDefined
     val changes =
       if changeHub.isDefined then settings.changeNotifications
@@ -189,7 +190,7 @@ object RouterBuilder:
         capabilities,
         tasksOn,
         changes.resourceSubscriptions,
-        events.isDefined
+        events.map(_.declaration)
       )
 
     val builtins = new Builtins[R](
@@ -223,7 +224,10 @@ object RouterBuilder:
     // Extension methods first: a built-in of the same name, which registration refuses, would win.
     val requestHandlers: Map[String, RequestHandler[R]] =
       ExtensionSupport.requestHandlers(extensions, changeHub) ++
-        events.fold(Map.empty)(EventRegistry.requestHandlers(_, changeHub)) ++ Map(
+        events.fold(Map.empty)(registry =>
+          EventRegistry
+            .requestHandlers(registry, new EventStreams(registry, settings, clock), changeHub)
+        ) ++ Map(
           Methods.ServerDiscover -> builtins.discover,
           Methods.SubscriptionsListen -> builtins.subscriptionsListen,
           Methods.Ping -> builtins.ping,

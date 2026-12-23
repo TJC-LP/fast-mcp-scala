@@ -420,6 +420,12 @@ trait McpServerCore[R]:
   def notifyResourcesListChanged: UIO[Unit] =
     McpServerCore.publisherUnsupported(this, "notifyResourcesListChanged")
 
+  /** Tell clients that the event types changed: `notifications/events/list_changed` (Events
+    * extension). With `McpServerSettings.events.listChanged` on, `event(...)` already sends it.
+    */
+  def notifyEventsListChanged: UIO[Unit] =
+    McpServerCore.publisherUnsupported(this, "notifyEventsListChanged")
+
   // --- Server lifecycle ---
 
   def runStdio(): ZIO[R, Throwable, Unit]

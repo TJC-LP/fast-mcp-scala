@@ -18,7 +18,7 @@ compiles and runs on all three platforms (JVM, Scala.js/Bun, Scala Native):
 | `ContextEchoServer.scala` | `McpContext` introspection inside a tool handler |
 | `SkillsServer.scala` | Skills extension: an in-memory skill (text reference, binary asset, nested directory, empty directory), a nested skill entry, an unlisted skill, a dynamic `SkillProvider`, next to a `@Tool` |
 | `AppsServer.scala` | MCP Apps: a `ui://` view built with `McpUiResource`, a tool linked to it with `withUi`, an app-only tool, a text fallback read from `McpContext.clientSupportsUi` |
-| `EventsServer.scala` | Events: the event type `note.added` read by polling (`McpEvent.poll`), and a tool that makes it happen |
+| `EventsServer.scala` | Events: the event type `note.added`, polled or pushed (`McpEvent.poll`, `pushFromPoll`), and a tool that makes it happen |
 | `conformance/ConformanceServer.scala` | The server the official conformance suite runs against, with the SEP-2575 / SEP-2322 diagnostic fixtures |
 
 ## JVM-only

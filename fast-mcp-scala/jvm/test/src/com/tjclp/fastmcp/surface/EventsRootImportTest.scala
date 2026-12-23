@@ -4,12 +4,13 @@ import scala.compiletime.testing.typeCheckErrors
 
 import org.scalatest.funsuite.AnyFunSuite
 
-/** The `docs/events.md` snippet, compiled as ordinary code with the root import alone: a case class
+/** The `docs/events.md` snippets, compiled as ordinary code with the root import alone: a case class
   * declared inside `typeCheckErrors` cannot be derived under `-Xcheck-macros`.
   */
 object EventsGuideSnippet:
   import com.tjclp.fastmcp.{*, given}
   import zio.*
+  import zio.stream.ZStream
 
   case class IncidentFilter(@Param("Only this severity") severity: Option[String])
   case class Incident(id: String, severity: String)
@@ -30,6 +31,23 @@ object EventsGuideSnippet:
     val server = McpServer("Incidents")
     server.event(incidentCreated(log)) *> server.runStdio()
 
+  case class Created(id: String, at: java.time.Instant, severity: String)
+
+  def pushed(created: Hub[Created]): McpEvent[IncidentFilter, Incident, Any] =
+    McpEvent[IncidentFilter, Incident]("incident.created", "Fires when an incident is created")
+      .push { (subscription, _) =>
+        ZStream.fromHubScoped(created).map { incidents =>
+          EventFeed.live(
+            incidents
+              .filter(i => subscription.arguments.severity.forall(_ == i.severity))
+              .map(i => EventOccurrence(i.id, i.at, Incident(i.id, i.severity)))
+          )
+        }
+      }
+
+  def both(log: IncidentLog): McpEvent[IncidentFilter, Incident, Any] =
+    incidentCreated(log).pushFromPoll(2.seconds)
+
   trait Store
 
   val needsStore: McpEvent[Unit, Incident, Store] =
@@ -45,6 +63,7 @@ class EventsRootImportTest extends AnyFunSuite:
       def after(cursor: String, severity: Option[String], max: Int) =
         zio.ZIO.succeed(com.tjclp.fastmcp.EventBatch(Nil, cursor))
     assert(incidentCreated(log).name == "incident.created")
+    assert(both(log).delivery.map(_.wireName) == List("poll", "push"))
   }
 
   test("an event source that needs an environment does not register on a server without it") {
