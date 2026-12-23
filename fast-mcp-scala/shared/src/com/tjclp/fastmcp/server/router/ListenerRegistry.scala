@@ -16,6 +16,7 @@ private[fastmcp] object Topic:
   val ToolsList: Topic = Topic("tools/list", "")
   val PromptsList: Topic = Topic("prompts/list", "")
   val ResourcesList: Topic = Topic("resources/list", "")
+  val EventsList: Topic = Topic("events/list", "")
 
   private val ResourceKind = "resource"
   private val TaskKind = "task"

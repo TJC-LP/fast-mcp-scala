@@ -7,8 +7,10 @@ import scala.scalajs.js
 import org.scalatest.flatspec.AsyncFlatSpec
 import org.scalatest.matchers.should.Matchers
 import zio.*
+import zio.stream.ZStream
 
 import com.tjclp.fastmcp.server.transport.startStatefulHttp
+import com.tjclp.fastmcp.testkit.Eventually
 
 case class JsEventArgs(region: Option[String])
 case class JsEventData(id: String)
@@ -17,7 +19,7 @@ case class JsEventData(id: String)
   * listener. The twin of `EventsHttpHandlerTest`: `Mcp-Name` and `Mcp-Param-*` are checked against
   * the body.
   *
-  * Port 28997: no other Scala.js suite uses it.
+  * Ports 28997 and 28998: no other Scala.js suite uses them.
   */
 class JsEventsHttpTest extends AsyncFlatSpec with Matchers:
 
@@ -46,7 +48,15 @@ class JsEventsHttpTest extends AsyncFlatSpec with Matchers:
     )
     .poll((_, _) => ZIO.succeed("0"))((_, _) => ZIO.succeed(EventBatch(Nil, "0")))
 
-  private def post(method: String, params: String, extra: (String, String)*): Future[(Int, String)] =
+  private def runZio[A](effect: ZIO[Any, Throwable, A]): Future[A] =
+    Unsafe.unsafe(implicit unsafe => Runtime.default.unsafe.runToFuture(effect))
+
+  private def send(
+      port: Int,
+      method: String,
+      params: String,
+      extra: (String, String)*
+  ): Future[js.Dynamic] =
     val headers = Seq(
       "content-type" -> "application/json",
       "accept" -> "application/json, text/event-stream",
@@ -59,12 +69,15 @@ class JsEventsHttpTest extends AsyncFlatSpec with Matchers:
       body =
         s"""{"jsonrpc":"2.0","id":7,"method":"$method","params":{$params"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"""
     )
+    fromJsPromise(
+      js.Dynamic.global
+        .fetch(s"http://127.0.0.1:$port/mcp", init)
+        .asInstanceOf[js.Promise[js.Dynamic]]
+    )
+
+  private def post(method: String, params: String, extra: (String, String)*): Future[(Int, String)] =
     for
-      resp <- fromJsPromise(
-        js.Dynamic.global
-          .fetch(s"http://127.0.0.1:$port/mcp", init)
-          .asInstanceOf[js.Promise[js.Dynamic]]
-      )
+      resp <- send(port, method, params, extra*)
       text <- fromJsPromise(resp.text().asInstanceOf[js.Promise[String]])
     yield (resp.status.asInstanceOf[Int], text)
 
@@ -94,4 +107,54 @@ class JsEventsHttpTest extends AsyncFlatSpec with Matchers:
         }
         succeed
     checks.andThen { case _ => handle.stop() }
+  }
+
+  /** One SSE event: each is written in one piece, and read before the next is caused. */
+  private def readEvent(reader: js.Dynamic, read: String = ""): Future[String] =
+    if read.contains("\n\n") then Future.successful(read)
+    else
+      fromJsPromise(reader.read().asInstanceOf[js.Promise[js.Dynamic]]).flatMap { chunk =>
+        if chunk.done.asInstanceOf[Boolean] then
+          Future.failed(new RuntimeException(s"the stream ended early; read so far: $read"))
+        else
+          val piece = js.Dynamic
+            .newInstance(js.Dynamic.global.TextDecoder)()
+            .decode(chunk.value)
+            .asInstanceOf[String]
+          readEvent(reader, read + piece)
+      }
+
+  "events/stream (Bun)" should "push events, and release the source when the client cancels" in {
+    val streamPort = 28998
+    val server = com.tjclp.fastmcp.server
+      .McpServer("JsStream", "0.1.0", McpServerSettings(host = "127.0.0.1", port = streamPort))
+    val setup =
+      for
+        events <- Queue.unbounded[EventOccurrence[JsEventData]]
+        released <- Ref.make(false)
+        _ <- server.event(McpEvent[Unit, JsEventData]("pushed", "An event").push { (_, _) =>
+          ZIO
+            .acquireRelease(ZIO.unit)(_ => released.set(true))
+            .as(EventFeed.live(ZStream.fromQueue(events)))
+        })
+      yield (events, released)
+    runZio(setup).flatMap { (events, released) =>
+      val handle = server.startStatefulHttp()
+      val checks =
+        for
+          resp <- send(streamPort, "events/stream", """"name":"pushed",""", "mcp-name" -> "pushed")
+          reader = resp.body.getReader()
+          confirmed <- readEvent(reader)
+          _ <- runZio(
+            events.offer(EventOccurrence("e1", java.time.Instant.EPOCH, JsEventData("i1")))
+          )
+          event <- readEvent(reader)
+          _ <- fromJsPromise(reader.cancel().asInstanceOf[js.Promise[js.Any]])
+          _ <- runZio(Eventually("the source is released")(released.get)(identity))
+        yield
+          resp.status.asInstanceOf[Int] shouldBe 200
+          confirmed should include("notifications/events/active")
+          event should include(""""eventId":"e1"""")
+      checks.andThen { case _ => handle.stop() }
+    }
   }

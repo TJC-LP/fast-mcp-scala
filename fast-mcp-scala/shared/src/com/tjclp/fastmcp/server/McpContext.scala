@@ -66,6 +66,9 @@ open class McpContext private[fastmcp] (
   /** `notifications/resources/list_changed`, as `McpServer.notifyResourcesListChanged`. */
   def notifyResourcesListChanged: UIO[Unit] = changeHub.fold(ZIO.unit)(_.resourcesListChanged)
 
+  /** `notifications/events/list_changed`, as `McpServer.notifyEventsListChanged`. */
+  def notifyEventsListChanged: UIO[Unit] = changeHub.fold(ZIO.unit)(_.eventsListChanged)
+
   /** The legacy connection/session id, or a stand-in: the ephemeral request id used by the modern
     * transport, `"stateless"` on the legacy stateless adapter, `"stdio"` on stdio. Use
     * [[protocolSessionId]] for "the protocol session, if there is one".

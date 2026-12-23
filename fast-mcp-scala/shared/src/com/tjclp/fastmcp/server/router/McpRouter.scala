@@ -146,7 +146,7 @@ final class McpRouter[R] private[fastmcp] (
       capabilities,
       tasksEnabled,
       changes.resourceSubscriptions,
-      events.isDefined
+      events.map(_.declaration)
     )
 
   def hasModernMethod(method: String): Boolean =
@@ -443,7 +443,7 @@ object McpRouter:
       capabilities: ServerCapabilities,
       tasksEnabled: Boolean,
       resourceSubscriptions: Boolean,
-      events: Boolean = false
+      events: Option[Json] = None
   ): ServerCapabilities =
     val declared = capabilities.copy(
       tasks = None,
@@ -454,13 +454,7 @@ object McpRouter:
           ExtensionSupport.declare(capabilities, Tasks.ExtensionId, Json.Obj()).extensions
         else capabilities.extensions
     )
-    if events then
-      ExtensionSupport.declare(
-        declared,
-        EventRegistry.declaration._1,
-        EventRegistry.declaration._2
-      )
-    else declared
+    events.fold(declared)(ExtensionSupport.declare(declared, McpEvents.ExtensionId, _))
 
   /** The `io.modelcontextprotocol/skills` extension settings object: `{}` declares the extension
     * with no optional features; `{"directoryRead": true}` additionally commits the server to

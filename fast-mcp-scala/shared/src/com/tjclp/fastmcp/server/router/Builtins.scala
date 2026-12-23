@@ -514,9 +514,10 @@ final class Builtins[R](
         case (Some(snapshot), ids) if ids.nonEmpty =>
           ZIO.filter(budget.admit(ids))(id => snapshot(id).map(_.isDefined))
         case _ => ZIO.succeed(Nil)
+      eventsList = changeHub.exists(_.eventsListEnabled) && requestsEventsList(params)
       acknowledgement = JsonRpcMessage.Notification(
         NotificationMethods.SubscriptionsAcknowledged,
-        Some(acknowledged(agreed, taskIds, subscriptionId))
+        Some(acknowledged(agreed, eventsList, taskIds, subscriptionId))
       )
       topics = Set
         .newBuilder[Topic]
@@ -524,6 +525,7 @@ final class Builtins[R](
         .addAll(agreed.promptsListChanged.map(_ => Topic.PromptsList))
         .addAll(agreed.resourcesListChanged.map(_ => Topic.ResourcesList))
         .addAll(agreed.resourceSubscriptions.getOrElse(Nil).map(Topic.resource))
+        .addAll(Option.when(eventsList)(Topic.EventsList))
         .addAll(taskIds.map(Topic.task))
         .result()
       result <- changeHub match
@@ -543,16 +545,30 @@ final class Builtins[R](
       .collect { case Json.Arr(ids) => ids.collect { case Json.Str(id) => id }.toList }
       .getOrElse(Nil)
 
-  /** The acknowledgement's params: the agreed filter (plus `taskIds`, which is the extension's
-    * field and not part of the base filter type) and the subscription id.
+  /** The Events extension's field of the filter. */
+  private def requestsEventsList(params: Json): Boolean =
+    JsonFields
+      .get(params, "notifications")
+      .flatMap(JsonFields.get(_, "eventsListChanged"))
+      .contains(Json.Bool(true))
+
+  /** The acknowledgement's params: the agreed filter (plus `eventsListChanged` and `taskIds`, which
+    * are fields of extensions and not part of the base filter type) and the subscription id.
     */
-  private def acknowledged(agreed: SubscriptionFilter, taskIds: List[String], id: Json): Json =
+  private def acknowledged(
+      agreed: SubscriptionFilter,
+      eventsList: Boolean,
+      taskIds: List[String],
+      id: Json
+  ): Json =
     val filter = agreed.toJsonAST.toOption.collect { case Json.Obj(fields) => fields }
+    val events =
+      if eventsList then Chunk("eventsListChanged" -> Json.Bool(true)) else Chunk.empty
     val tasks =
       if taskIds.isEmpty then Chunk.empty
       else Chunk("taskIds" -> Json.Arr(taskIds.map(Json.Str(_))*))
     Json.Obj(
-      "notifications" -> Json.Obj(filter.getOrElse(Chunk.empty) ++ tasks),
+      "notifications" -> Json.Obj(filter.getOrElse(Chunk.empty) ++ events ++ tasks),
       "_meta" -> ChangeHub.subscriptionMeta(id)
     )
 

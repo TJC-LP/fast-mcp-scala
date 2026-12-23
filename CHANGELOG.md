@@ -14,7 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `server.event(...)` or `McpServerApp.events` registers it. The server then declares the extension
   in `server/discover` and serves `events/list` and `events/poll` on MCP 2026-07-28, on the JVM,
   Scala.js/Bun and Scala Native. Over HTTP, `Mcp-Name` and `x-mcp-header` arguments are checked as
-  for `tools/call`. Push and webhook delivery are not implemented. See `docs/events.md`.
+  for `tools/call`. Webhook delivery is not implemented. See `docs/events.md`.
+- **Events extension, push** (`events/stream`; TJC-7023). `McpEvent.push` serves a source that is told
+  about events, `McpEvent.pushFromPoll(every)` offers push on top of a poll source. Heartbeats, gaps,
+  errors and termination follow the extension, over stdio and HTTP on all three platforms.
+  `McpServerSettings.events` (`EventSettings`) bounds the heartbeat interval and the number of open
+  streams, and `listChanged` turns on `notifications/events/list_changed`
+  (`McpServer.notifyEventsListChanged`, `McpContext.notifyEventsListChanged`).
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
 
@@ -23,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
+- `McpServerSettings` gained a 26th field, `events`. The 25-field constructor, `apply` and `copy` of
+  1.3.0 stay as hidden forwarders. Source code that uses `McpServerSettings.apply` as a function
+  value, or matches all 25 fields in a pattern, needs the new field.
 - `McpServerApp` has a new member `events`. An application object that already defines a member of
   that name must rename it.
 
