@@ -949,6 +949,51 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(ended == 0 && left == 0 && engine.cursors.isEmpty))
   }
 
+  test("what ends while the store is being read is not resumed from it") {
+    run(for
+      to <- endpoint
+      from <- source()
+      memory <- Ref.make(Map.empty[String, StoredWebhook]).map(new Memory(_))
+      // Two subscriptions as an earlier server stored them.
+      before <- client(to, List(from.event), _.withStore(memory))
+      kept <- before.subscribe(arguments = """{"only":"kept"}""")
+      _ <- before.subscribe(arguments = """{"only":"unseen"}""")
+      _ <- before.subscribe(arguments = """{"only":"renewed"}""")
+      again <- before.subscribe(arguments = """{"only":"again"}""")
+      _ <- ZIO.foreachDiscard(before.server.webhooks)(e => e.start *> e.stop)
+      _ <- memory.saved.update(all =>
+        all.map((id, w) =>
+          id -> (if str(id) == ok(again, "id") then w.copy(expiresAt = Some(Instant.EPOCH)) else w)
+        )
+      )
+      asked <- Promise.make[Nothing, Unit]
+      answer <- Promise.make[Nothing, Unit]
+      slow = new WebhookStore:
+        def load: Task[List[StoredWebhook]] =
+          memory.load <* asked.succeed(()) <* answer.await
+        def save(webhook: StoredWebhook): Task[Unit] = memory.save(webhook)
+        def delete(id: String): Task[Unit] = memory.delete(id)
+      c <- client(to, List(from.event), _.withStore(slow))
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      _ <- engine.startInBackground
+      _ <- asked.await
+      unseen <- c.unsubscribe("""{"only":"unseen"}""")
+      _ <- c.subscribe(arguments = """{"only":"renewed"}""")
+      renewed <- c.unsubscribe("""{"only":"renewed"}""")
+      _ <- c.subscribe(arguments = """{"only":"again"}""")
+      _ <- answer.succeed(())
+      gap <- to.next
+      // From when everything is resumed, an unknown subscription is unknown again.
+      _ <- Eventually("resumed")(c.unsubscribe("""{"only":"unseen"}"""))(r =>
+        JsonFields.get(r, "error").isDefined
+      )
+      left <- memory.saved.get
+    yield
+      assert(List(unseen, renewed).forall(at(_, "result", "resultType") == str("complete")))
+      assert(str(gap.headers("X-MCP-Subscription-Id")) == ok(kept, "id"))
+      assert(engine.cursors.size == 2 && left.keySet.map(str) == Set(ok(kept, "id"), ok(again, "id"))))
+  }
+
   test("a stored subscription that no longer fits is ended, an expired one dropped") {
     run(for
       to <- endpoint
@@ -960,7 +1005,7 @@ class WebhooksSpec extends AsyncFunSuite:
       c <- client(to, List(from.event), _.withStore(store))
       _ <- ZIO.foreachDiscard(c.server.webhooks)(_.start)
       last <- to.next
-      left <- store.saved.get
+      left <- Eventually("both are deleted")(store.saved.get)(_.isEmpty)
     yield
       assert(at(last.json, "error", "code") == Json.Num(-32023))
       assert(at(last.json, "error", "data", "kind") == str("event"))
