@@ -13,6 +13,7 @@ import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
 import com.tjclp.fastmcp.server.{EventSettings, McpContext}
 import com.tjclp.fastmcp.server.skills.SkillCursor
 import com.tjclp.fastmcp.server.transport.HttpHeaderValidation
+import com.tjclp.fastmcp.server.webhook.{WebhookSignature, WebhookSubscriptions, WebhookUrl}
 
 /** The event types of one server (Events extension). Read at each request, like the managers. */
 private[fastmcp] final class EventRegistry[R](
@@ -47,7 +48,7 @@ private[fastmcp] final class EventRegistry[R](
 
   /** Add an event type, or say why it cannot be added. Check and insertion are one step. */
   def register(event: McpEvent[?, ?, R]): Either[String, Unit] =
-    EventRegistry.problem(event) match
+    EventRegistry.problem(event, settings.webhooks.isDefined) match
       case Some(problem) => Left(problem)
       case None =>
         val entry = new Entry[R](event)
@@ -87,7 +88,7 @@ private[fastmcp] final class EventRegistry[R](
     }
 
   /** The event type a request names, once the arguments of the request were found valid for it. */
-  private[router] def resolve(
+  private[fastmcp] def resolve(
       name: String,
       arguments: Json.Obj,
       mode: EventDeliveryMode
@@ -211,13 +212,13 @@ private[fastmcp] object EventRegistry:
     )
 
   /** `maxAgeMs` as the instant before which nothing is replayed. */
-  private[router] def floor(maxAgeMs: Option[Long]): UIO[Option[Instant]] =
+  private[fastmcp] def floor(maxAgeMs: Option[Long]): UIO[Option[Instant]] =
     Clock.instant.map(now =>
       // The age is not negative, so the difference cannot overflow; time starts at the epoch.
       maxAgeMs.map(age => Instant.ofEpochMilli(math.max(0L, now.toEpochMilli - age)))
     )
 
-  private def problem(event: McpEvent[?, ?, ?]): Option[String] =
+  private def problem(event: McpEvent[?, ?, ?], webhooks: Boolean): Option[String] =
     val schema = event.inputSchema.toAst
     if event.name.isEmpty then Some("an event must have a name")
     else if event.description.isEmpty then Some(s"event '${event.name}' must have a description")
@@ -228,6 +229,16 @@ private[fastmcp] object EventRegistry:
         case _ => false
       }
     then Some(s"event '${event.name}': `pushFromPoll` needs a source attached with `poll`")
+    else if event.webhook.isDefined && event.webhookFeed.isEmpty then
+      Some(
+        s"event '${event.name}': `withWebhook` needs a source attached with `push` or " +
+          "`pushFromPoll`, and `webhookFromPoll` one attached with `poll`"
+      )
+    else if event.webhook.isDefined && !webhooks then
+      Some(
+        s"event '${event.name}' offers webhook delivery, and the server has no " +
+          "EventSettings.webhooks"
+      )
     else if !JsonFields.get(schema, "type").contains(Json.Str("object")) then
       Some(s"event '${event.name}': the root of inputSchema must have the type \"object\"")
     // The macro refuses these at compile time; a hand-written `McpSchema` is trusted there.
@@ -281,9 +292,80 @@ private[fastmcp] object EventRegistry:
         heartbeatMs <- reader.integer("heartbeatMs", 1L)
       yield StreamRequest(name, arguments, cursor, maxAgeMs, heartbeatMs)
 
+  final case class SubscribeRequest(
+      name: String,
+      arguments: Json.Obj,
+      cursor: Option[String],
+      maxAgeMs: Option[Long],
+      url: WebhookUrl,
+      secret: String,
+      key: Chunk[Byte],
+      ttl: SubscribeRequest.Ttl
+  )
+
+  object SubscribeRequest:
+
+    /** The lifetime a client suggests. */
+    enum Ttl:
+      case Default
+      case Unlimited
+      case Millis(value: Long)
+
+    def decode(params: Json): Either[McpError, SubscribeRequest] =
+      val reader = new ParamsReader(McpEvents.MethodSubscribe, params)
+      for
+        name <- reader.name
+        arguments <- reader.arguments
+        cursor <- reader.cursor
+        maxAgeMs <- reader.integer("maxAgeMs", 0L)
+        delivery <- reader.delivery
+        _ <- JsonFields.get(delivery, "mode") match
+          case Some(Json.Str(mode)) if mode == EventDeliveryMode.Webhook.wireName => Right(())
+          case _ => reader.fail("`delivery.mode` must be \"webhook\"")
+        url <- reader.callback(delivery)
+        // Neither the secret nor what is wrong with it goes into a message.
+        secret <- JsonFields.get(delivery, "secret") match
+          case Some(Json.Str(text)) =>
+            WebhookSignature
+              .key(text)
+              .map(text -> _)
+              .toRight(invalid(McpEvents.MethodSubscribe, SecretRule))
+          case _ => reader.fail(SecretRule)
+        ttl <- JsonFields.get(params, "ttlMs") match
+          case Some(Json.Null) => Right(Ttl.Unlimited)
+          case _ => reader.integer("ttlMs", 1L).map(_.fold(Ttl.Default)(Ttl.Millis(_)))
+      yield SubscribeRequest(name, arguments, cursor, maxAgeMs, url, secret._1, secret._2, ttl)
+
+    private val SecretRule =
+      "`delivery.secret` must be \"whsec_\" and the base64 of 24 to 64 random bytes"
+
+  final case class UnsubscribeRequest(name: String, arguments: Json.Obj, url: WebhookUrl)
+
+  object UnsubscribeRequest:
+
+    def decode(params: Json): Either[McpError, UnsubscribeRequest] =
+      val reader = new ParamsReader(McpEvents.MethodUnsubscribe, params)
+      for
+        name <- reader.name
+        arguments <- reader.arguments
+        delivery <- reader.delivery
+        url <- reader.callback(delivery)
+      yield UnsubscribeRequest(name, arguments, url)
+
   /** The params the subscription requests share. */
   private final class ParamsReader(method: String, params: Json):
-    private def fail(reason: String) = Left(invalid(method, reason))
+    def fail(reason: String): Either[McpError, Nothing] = Left(invalid(method, reason))
+
+    def delivery: Either[McpError, Json.Obj] =
+      JsonFields.get(params, "delivery") match
+        case Some(value: Json.Obj) => Right(value)
+        case _ => fail("`delivery` must be a JSON object")
+
+    def callback(delivery: Json.Obj): Either[McpError, WebhookUrl] =
+      JsonFields.get(delivery, "url") match
+        case Some(Json.Str(raw)) =>
+          WebhookUrl.parse(raw).left.map(reason => invalid(method, s"`delivery.url` $reason"))
+        case _ => fail("`delivery.url` must be a string")
 
     def name: Either[McpError, String] =
       JsonFields.get(params, "name") match
@@ -323,7 +405,7 @@ private[fastmcp] object EventRegistry:
   /** The members of an `EventOccurrence` but its `cursor` and `_meta`: a poll carries the cursor at
     * the response level, a push notification adds both.
     */
-  private[router] def occurrenceFields(
+  private[fastmcp] def occurrenceFields(
       name: String,
       event: EventOccurrence[Json.Obj]
   ): Chunk[(String, Json)] =
@@ -343,16 +425,33 @@ private[fastmcp] object EventRegistry:
   def requestHandlers[R](
       registry: EventRegistry[R],
       streams: EventStreams[R],
+      webhooks: Option[WebhookSubscriptions[R]],
       changeHub: Option[ChangeHub]
   ): Map[String, RequestHandler[R]] =
-    Map(
+    /** The context of a request, with who sent it when the server can tell. */
+    def context(session: Session, params: Json): IO[McpError, McpContext] =
+      ExtensionSupport
+        .contextFor(session, params, changeHub)
+        .flatMap(context =>
+          webhooks.fold(ZIO.succeed(context))(
+            _.principalOf(context).map(context.withPrincipal(_))
+          )
+        )
+    Map[String, RequestHandler[R]](
       McpEvents.MethodList -> ((_, params) => registry.list(params)),
       McpEvents.MethodPoll -> ((session, params) =>
-        ExtensionSupport.contextFor(session, params, changeHub).flatMap(registry.poll(params, _))
+        context(session, params).flatMap(registry.poll(params, _))
       ),
       McpEvents.MethodStream -> ((session, params) =>
-        ExtensionSupport
-          .contextFor(session, params, changeHub)
-          .flatMap(streams.serve(session, params, _))
+        context(session, params).flatMap(streams.serve(session, params, _))
+      )
+    ) ++ webhooks.fold(Map.empty[String, RequestHandler[R]])(engine =>
+      Map[String, RequestHandler[R]](
+        McpEvents.MethodSubscribe -> ((session, params) =>
+          context(session, params).flatMap(ctx => engine.subscribe(params, ctx.principal))
+        ),
+        McpEvents.MethodUnsubscribe -> ((session, params) =>
+          context(session, params).flatMap(ctx => engine.unsubscribe(params, ctx.principal))
+        )
       )
     )

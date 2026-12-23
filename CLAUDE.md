@@ -314,8 +314,8 @@ deprecated flat `ui/resourceUri` key is not written. Reference: `docs/apps.md`, 
 
 ### Events (`io.modelcontextprotocol/events`, SEP-3415, Beta)
 
-Poll (TJC-7022) and push (TJC-7023) delivery; `ext-events@537c03d0`, blob `a9550a57`; webhooks are
-TJC-7024. `McpEvent[Args, Payload, R]` (`core/Events.scala`, final class + builders, root-exported)
+Poll (TJC-7022), push (TJC-7023) and webhook (TJC-7024) delivery; `ext-events@537c03d0`, blob
+`a9550a57`. `McpEvent[Args, Payload, R]` (`core/Events.scala`, final class + builders, root-exported)
 gets a source with `.poll(start)(fetch)`: `start` answers a null cursor ("from now", never events),
 `fetch` an `EventPoll`. Payloads go through `EventPayloadEncoder` (`JsonEncoder` or derived), never
 `McpEncoder`, whose structured form is optional. `server.event(e)` / `McpServerApp.events` → `EventRegistry`
@@ -338,7 +338,19 @@ the last); `McpError` with `-32602` / `-32023` / `-32024` / `-32026` = `terminat
 `error` and the stream closes; HTTP waits for room up to one heartbeat when `sinkBacklog` reaches
 `limits.maxOutboundMessages`, then closes; time is the `ServerClock`. Streams have caps of their own
 (`EventSettings`, `-32025`), admitted by a second `ListenerRegistry`. `EventSettings.listChanged` declares
-`listChanged` and publishes `Topic.EventsList` through `ChangeHub` (2026-07-28 only). Reference:
+`listChanged` and publishes `Topic.EventsList` through `ChangeHub` (2026-07-28 only).
+
+Webhooks (`server/webhook/`, `WebhookSettings`, `WebhookStore`), off unless `EventSettings.webhooks` is
+set: `WebhookSubscriptions` is the engine (`McpServer.servingWebhooks` starts and stops it around
+`runStdio` / `runHttp`; on Bun `startHttpHandleOn`), `WebhookSubscription` one subscription,
+`WebhookSender` one request, `WebhookTransport` the platform's HTTPS client (`SSLSocket`, `node:https`,
+libcurl; `given webhookInstance`, root-exported). Rules: the address is checked for EVERY request and
+that address is connected to (never hand the host to a client that resolves by itself), no redirects, no
+proxy, certificate checked against the host; the source is opened before the endpoint is contacted, and
+again at each refresh (`permitted`); errors to the client carry a category, never a response, an address
+or a store's message; background fibers run with the server's `FiberRefs` (`detached`), never a
+request's; a subscription is never closed from one of its own fibers (`endLater`); the Native transport
+is reached only through `WebhookSettings`, so other programs do not link libcurl. Reference:
 `docs/events.md`, pins + matrix `docs/events-conformance.md`.
 
 ### Tasks (experimental, off by default)
@@ -555,6 +567,7 @@ Key test classes:
 - `JsonSchemaValidatorTest` / `ToolInputValidationTest` (JVM), `ToolInputValidationJsTest` (JS), `ToolInputValidationNativeTest` (Native) - the `inputSchema` validator (keywords, unenforced reporting, cost bounds) and its enforcement on `tools/call` (both registration paths, wire shape, opt-outs)
 - `McpAppsSpec` (`shared/test/src`, all three platforms; fixtures `downstream/AppsFixtures.scala`) - MCP Apps: the UI resource and tool `_meta.ui` on the wire (both eras), unlisted, both merge orders of `withUi` / `withMeta`, the reference check (tool first, resource first, `McpServerApp`, dangling, wrong MIME), the reserved id, the declaration and its absence, `clientSupportsUi`; `AppsRootImportTest` (the `docs/apps.md` snippets), `AppsServerExampleTest`
 - `EventsSpec` (`shared/test/src`, all three platforms) - the Events extension at the router: declaration, `events/list` paging, `events/poll` (cursors, `maxEvents`, `maxAgeMs`), errors, refused registrations; `EventStreamsSpec` (all three platforms, on `ManualClock`) - `events/stream`: messages, heartbeats, endings, gaps, `pushFromPoll`, caps, the unread backlog, `notifications/events/list_changed`; `EventsHttpHandlerTest` (`jvm-native/test`, JVM + Native) and `JsEventsHttpTest` (Bun) - `Mcp-Name` / `Mcp-Param-*`, a stream and its release when the client leaves; `EventsRootImportTest` (JVM) - the `docs/events.md` snippets
+- `WebhookPartsSpec` / `WebhooksSpec` (`shared/test/src/.../server/webhook`, all three platforms: address ranges, URL parser, signature, watermark; the engine on `ManualClock` against a scripted endpoint), `WebhookTransportContract` (`JvmWebhookTransportTest`, `JsWebhookTransportTest`, `NativeWebhookTransportTest`: real TLS with `testkit.TestTls`; the Native one starts `python3`), `WebhookLifecycleTest` (JVM: `runHttp()` resumes and stops stored subscriptions)
 - `McpExtensionSpec` (`shared/test/src`, all three platforms) - registered extensions: declaration in `server/discover` and `initialize`, dispatch on both paths, `-32601` when unregistered, the `-32021` gate, the revision rule, `McpContext.clientExtension` from a tool, registration refusals, unchanged capabilities with none registered (literals from before the registry); `ExtensionHttpHandlerTest` (`jvm-native/test`, JVM + Native) and `JsExtensionHttpTest` (Bun) - an extension method behind `Mcp-Method` on a 2026-07-28 POST, 400 for `-32021`, 404 unregistered; `ExtensionsRootImportTest` (JVM) - the `docs/extensions.md` snippets with the root import, the environment check
 - `JsServerLimitsTest` / `FromJsonAstDecodeTest` (JS), `JsonLimitsNativeTest` (Native) - limits and decode path on the other platforms
 - Skills extension: `SkillUriTest` / `Sha256AndUtf8Test` / `SkillFrontmatterReaderTest` / `SkillsWireCodecTest` / `McpSkillSnapshotTest` / `SkillVerifierTest` (core), `SkillRegistryTest` / `SkillsRouterTest` / `SkillDirectoryLoaderTest` (server), `SkillsStdioTranscriptTest` / `SkillsHttpTransportTest` (transports), `SkillsRootImportTest`, `SkillsServerExampleTest`; `SkillsConformanceTest` + `SkillsJsTest` (JS: TS SDK client over stdio, Bun stdio callbacks, Bun HTTP), `SkillsNativeTest` (Native stdio transcript)

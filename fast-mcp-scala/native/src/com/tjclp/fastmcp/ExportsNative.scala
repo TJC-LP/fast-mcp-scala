@@ -13,6 +13,7 @@ import scala.annotation.experimental
   * macros — is shared.
   */
 export server.transport.NativeTransportBackend.given
+export server.webhook.NativeWebhookTransport.given
 
 /** The Scala Native HTTP backend as the root-import given, so `McpServerApp[Http]` and `runHttp()`
   * resolve it — in experimental mode only.

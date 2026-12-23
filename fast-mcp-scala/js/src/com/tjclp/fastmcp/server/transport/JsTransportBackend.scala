@@ -1180,9 +1180,20 @@ private[fastmcp] def startHttpHandleOn(server: McpServer[Any], clock: ServerCloc
   val (router, taskManager) = Unsafe.unsafe(implicit u =>
     Runtime.default.unsafe.run(server.buildRouterWithTasksOn(clock)).getOrThrowFiberFailure()
   )
+  // On a fiber: reading a webhook store may be asynchronous, and this function is not.
+  server.webhooks.foreach(webhooks =>
+    Unsafe.unsafe(implicit u =>
+      Runtime.default.unsafe.fork(
+        webhooks.start.catchAllCause(
+          ZIO.logErrorCause("cannot resume the webhook subscriptions", _)
+        )
+      )
+    )
+  )
   JsTransportBackend.startBun(
     router,
     Runtime.default,
     server.settings,
-    onStop = taskManager.fold(ZIO.unit)(_.shutdown)
+    onStop = taskManager.fold(ZIO.unit)(_.shutdown) *>
+      ZIO.foreachDiscard(server.webhooks)(_.stop)
   )

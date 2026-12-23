@@ -3,9 +3,9 @@
 ← [README](../README.md) · see also [Extensions](./extensions.md) · [Transports](./transports.md) · [Events conformance](./events-conformance.md) · [Spec coverage](./spec-coverage.md)
 
 The Events extension (SEP-3415, **Beta**) lets a client subscribe to things that happen on the
-server's side: an email arrives, an incident is opened. The specification has three delivery modes.
-fast-mcp-scala serves **poll** and **push** (`events/stream`); webhooks (`events/subscribe`) are not
-implemented and answer `-32601`. It works on the JVM, Scala.js/Bun and Scala Native, over stdio and
+server's side: an email arrives, an incident is opened. fast-mcp-scala serves the three delivery
+modes of the specification: **poll**, **push** (`events/stream`) and, when you turn them on,
+**webhooks** (`events/subscribe`). It works on the JVM, Scala.js/Bun and Scala Native, over stdio and
 HTTP, for MCP 2026-07-28 requests only: the extension is not defined for earlier revisions.
 
 The upstream page is Beta, so its wire format, and this API with it, may still change.
@@ -151,6 +151,103 @@ over HTTP, because the stream carries the subscription's messages only.
 
 Behind a reverse proxy every client may share one peer address, and then one `maxStreamsPerClient`.
 
+## Webhooks
+
+With webhooks the client names an HTTPS endpoint, and the server posts each event to it. No
+connection stays open. Two things turn them on: `EventSettings.webhooks`, and an event type that
+offers them.
+
+```scala 3 raw
+def hooks(log: IncidentLog): ZIO[Any, Throwable, Unit] =
+  val server = McpServer(
+    "Incidents",
+    settings = McpServerSettings(
+      contextHeaders = Set("x-user"),
+      events = EventSettings(webhooks =
+        Some(
+          WebhookSettings(ctx => ZIO.succeed(ctx.header("x-user")))
+            .withAllowedUrls(_.startsWith("https://hooks.example.com/"))
+        )
+      )
+    )
+  )
+  server.event(incidentCreated(log).webhookFromPoll(10.seconds)) *> server.runHttp()
+```
+
+- `.webhookFromPoll(every)` polls the `poll` source for each subscription, like `pushFromPoll`.
+- `.withWebhook` offers webhooks with the source of `push` or `pushFromPoll`.
+
+Registering such an event type on a server without `EventSettings.webhooks` fails, and without that
+setting `events/subscribe` and `events/unsubscribe` answer `-32601`.
+
+**Who is calling.** The function given to `WebhookSettings` names the caller of a request, and the
+two methods refuse with `-32024` when it returns `None`. Return an identity something trustworthy
+established: a header your authenticating proxy sets *and removes from incoming requests*, or a token
+you verified. Subscriptions belong to that identity, and anyone who can claim it can end them or
+replace their secret. Event sources read it as `McpContext.principal`. For a webhook that is all the
+context has: there is no request behind it, so no headers, no session and no client to send to.
+
+**The permission check** is the one in your source (see [below](#refusing-a-subscriber)). The source is
+opened before anything is sent to the endpoint. At each refresh it is opened a second time, from now,
+and closed at once: `McpError.forbidden` then ends the subscription.
+
+### What the server does
+
+| | |
+| --- | --- |
+| **Asks the endpoint first** | a new endpoint gets a signed `verification` message and has to return its `challenge`; otherwise `-32027`, with only a category such as `timeout` or `http_4xx` as the reason. At most ten of these per host and minute |
+| **Signs** | [Standard Webhooks](https://www.standardwebhooks.com/) headers with the client's `whsec_` secret, and `X-MCP-Subscription-Id`. After a change of secret both sign for ten minutes |
+| **Retries** | anything but a 2xx, after 5 s, 30 s, 2 min and 5 min, then the event is given up. `410` and `413` are final at once. Events may arrive out of order |
+| **Keeps the cursor safe** | the `cursor` of a message never passes an event that is still being delivered, so a client may always store the last one |
+| **Reports gaps** | a `gap` message, or `truncated` in the next reply to `events/subscribe` when it could not be delivered |
+| **Ends** | when the client does not refresh in time, silently; when the source refuses, with a `terminated` message |
+| **Suspends** | after 95 % of at least 100 attempts within an hour failed. A refresh resumes it, and `deliveryStatus` in its reply says what went wrong |
+| **Reopens the source** | after 1 s, 5 s, 15 s and then every minute, when it ends or fails |
+
+### Where requests go
+
+A client chooses the address, so the server must not be a way into your network:
+
+- Only `https`, and the certificate has to match the host. Redirects are not followed and proxy
+  settings of the environment are not used.
+- The host is resolved for every request, and only globally routable addresses are used: not
+  loopback, private, link-local (cloud metadata) or other special ranges. The connection goes to the
+  address that was checked, so a name that changes in between gains nothing.
+- `withAllowedUrls` narrows it further. Compare whole origins with their final slash:
+  `startsWith("https://hooks.example.com")` also matches `https://hooks.example.com.attacker.net/`.
+- `withPrivateAddresses` lifts the address rule, for a server whose clients are all trusted with your
+  network. `withTrustedUrls` skips the challenge for endpoints you know.
+
+If the server can only reach the internet through a proxy, webhooks do not work.
+
+### Settings
+
+| `WebhookSettings` | Default | |
+| --- | --- | --- |
+| `withTtl(default, min, max)` | 1 h, 1 min, 1 h | how long a subscription lasts without a refresh |
+| `withStore(store)` | none | see below |
+| `withMaxSubscriptions(total, perPrincipal)` | 1024, 64 | `-32025` beyond |
+| `withMaxInFlight(n)` | 16 | events of one subscription under way at once, waiting for a retry included. The source is not read further meanwhile |
+| `withRequestTimeout(d)` | 5 s | for one request |
+| `withRetryDelays(delays)` | 5 s, 30 s, 2 min, 5 min | one attempt more than there are delays |
+
+### Restarts
+
+Subscriptions are in memory. A restart loses them until the clients refresh, which is why the longest
+lifetime is an hour. With a `WebhookStore` (`load`, `save`, `delete`) they survive, and a client may
+ask for one without expiry. The store does not keep cursors: a resumed subscription starts from now
+and the client is told of a `gap`. One without expiry is dropped after 24 hours of suspension.
+
+- A stored subscription contains the client's secret. Protect the store like a credential.
+- One running server per store: two would both deliver every event. Without a store too, several
+  instances behind a load balancer need sticky routing, or a refresh creates a second subscription.
+
+### Platforms
+
+The JVM uses its TLS sockets and trust store, Bun `node:https`. Scala Native uses **libcurl** 7.85 or
+newer: a program that uses `WebhookSettings` links against it (`libcurl4-openssl-dev` on Debian and
+Ubuntu, part of macOS), any other does not.
+
 ## When the event types change
 
 With `EventSettings(listChanged = true)` the server declares `listChanged`, and sends
@@ -167,14 +264,15 @@ When the caller is authenticated, the specification requires a permission check 
 with `McpError.forbidden` (`-32024`). On a later poll, or as the failure of a feed, that error is also
 how a subscription ends after access was revoked. `pushFromPoll` repeats the check with every poll; a
 feed of your own has to look again by itself.
-`McpContext.header` reads the request headers `contextHeaders` allows.
+`McpContext.header` reads the request headers `contextHeaders` allows. With webhooks on, use
+`McpContext.principal`, which is there in all three modes.
 
 Two other rules are the author's to follow: keep payloads to what identifies the event, and treat
 payloads as untrusted text, as tool results are.
 
 ## HTTP headers
 
-`events/poll` and `events/stream` carry the event name in `Mcp-Name`. An argument whose schema has an `x-mcp-header`
+`events/poll`, `events/stream`, `events/subscribe` and `events/unsubscribe` carry the event name in `Mcp-Name`. An argument whose schema has an `x-mcp-header`
 annotation is mirrored in `Mcp-Param-{Name}`; state the schema with `withInputSchema`. A missing or
 different header is a 400 with `-32020`, as for `tools/call`. An invalid annotation fails
 registration.
@@ -184,10 +282,11 @@ registration.
 | Code | Constructor | When |
 | --- | --- | --- |
 | `-32602` | `McpError.invalidParams` | malformed params, arguments that do not match `inputSchema`, a cursor the source refuses |
-| `-32023` | `McpError.notFound` | unknown event name (`data.kind: "event"`) |
-| `-32024` | `McpError.forbidden` | raised by the event source |
-| `-32025` | `McpError.resourceExhausted` | too many open streams (`data.limit: "subscriptions"`); also for event sources with a quota |
+| `-32023` | `McpError.notFound` | unknown event name (`data.kind: "event"`), or no such webhook subscription (`"subscription"`) |
+| `-32024` | `McpError.forbidden` | raised by the event source; a webhook request without a principal, or with a URL that is not allowed |
+| `-32025` | `McpError.resourceExhausted` | too many open streams or webhooks (`data.limit: "subscriptions"`), too many challenges for one host (`"verifications"`); also for event sources with a quota |
 | `-32026` | `McpError.unsupported` | a delivery mode or option the event type does not offer |
+| `-32027` | | the webhook endpoint did not confirm; `data.reason` is a category |
 
 The runnable example is
 [`examples/EventsServer.scala`](../fast-mcp-scala/shared/src/com/tjclp/fastmcp/examples/EventsServer.scala)
@@ -195,7 +294,8 @@ The runnable example is
 
 ## Not implemented
 
-- Webhook delivery (`events/subscribe`, `events/unsubscribe`).
+- For webhooks: signing with a server key (`v1a`), the receiver's well-known document as a substitute
+  for the challenge, and a limit on the size of a payload (the specification recommends 256 KiB).
 - Removing an event type, and with it ending its streams.
 - Closing open streams with a result when the server stops: they end with the connection.
 - Poll-only event types without replay (`cursor: null` in a reply): with polling alone such a type

@@ -1,0 +1,109 @@
+package com.tjclp.fastmcp.server.webhook
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+
+import zio.*
+
+import com.tjclp.fastmcp.server.{ServerClock, WebhookSettings}
+
+/** Sends one signed request to a callback URL. The address is chosen, checked and connected to for
+  * every request anew: a name that was fine at the last one may point inside the network at this
+  * one.
+  */
+private[fastmcp] final class WebhookSender(
+    settings: WebhookSettings,
+    clock: ServerClock,
+    sha256: Array[Byte] => Array[Byte]
+):
+  import WebhookSender.*
+
+  def send(
+      url: WebhookUrl,
+      subscriptionId: String,
+      keys: List[Chunk[Byte]],
+      messageId: String,
+      body: String
+  ): IO[ErrorCategory, WebhookTransport.Response] =
+    val bytes = body.getBytes(UTF_8)
+    for
+      now <- Clock.instant
+      timestamp = now.getEpochSecond
+      headers = List(
+        "Content-Type" -> "application/json",
+        "webhook-id" -> messageId,
+        "webhook-timestamp" -> timestamp.toString,
+        "webhook-signature" -> WebhookSignature.header(sha256, keys, messageId, timestamp, bytes),
+        "X-MCP-Subscription-Id" -> subscriptionId
+      )
+      response <- addresses(url)
+        .flatMap(post(_, url, headers, bytes))
+        .raceFirst(clock.sleep(settings.requestTimeout) *> ZIO.fail(ErrorCategory.Timeout))
+    yield response
+
+  /** Where `url` may be connected to, IPv4 first. */
+  private def addresses(url: WebhookUrl): IO[ErrorCategory, List[IpAddress]] =
+    for
+      all <- url.address match
+        case Some(address) => ZIO.succeed(List(address))
+        case None =>
+          settings.transport
+            .resolve(url.host)
+            .orElseFail(ErrorCategory.ConnectionRefused)
+      allowed = all.filter(address => settings.privateAddresses || address.isGlobal)
+      // The client is told the same as when nothing listens there: it must not learn what names
+      // mean inside this network.
+      _ <- ZIO
+        .logWarning(
+          s"webhook delivery to '${url.host}' refused: it has no globally routable address " +
+            "(WebhookSettings.withPrivateAddresses)"
+        )
+        .when(all.nonEmpty && allowed.isEmpty)
+      _ <- ZIO.fail(ErrorCategory.ConnectionRefused).when(allowed.isEmpty)
+    yield (allowed.filter(_.isV4) ++ allowed.filterNot(_.isV4)).take(MaxAddresses)
+
+  private def post(
+      addresses: List[IpAddress],
+      url: WebhookUrl,
+      headers: List[(String, String)],
+      body: Array[Byte]
+  ): IO[ErrorCategory, WebhookTransport.Response] =
+    addresses match
+      case Nil => ZIO.fail(ErrorCategory.ConnectionRefused)
+      case address :: rest =>
+        settings.transport.post(address, url, headers, body, settings.requestTimeout).catchAll {
+          case WebhookTransport.Failure.Unreachable => post(rest, url, headers, body)
+          case WebhookTransport.Failure.Timeout => ZIO.fail(ErrorCategory.Timeout)
+          case WebhookTransport.Failure.Tls => ZIO.fail(ErrorCategory.TlsError)
+        }
+
+private[fastmcp] object WebhookSender:
+
+  /** How many addresses of one host are tried for one request. */
+  private val MaxAddresses = 3
+
+  /** All a client is ever told about its endpoint. */
+  enum ErrorCategory(val wireName: String):
+    case ConnectionRefused extends ErrorCategory("connection_refused")
+    case Timeout extends ErrorCategory("timeout")
+    case TlsError extends ErrorCategory("tls_error")
+    case Http4xx extends ErrorCategory("http_4xx")
+    case Http5xx extends ErrorCategory("http_5xx")
+    case ChallengeFailed extends ErrorCategory("challenge_failed")
+
+  def isSuccess(status: Int): Boolean = status >= 200 && status < 300
+
+  /** The category of a response that is no success. The protocol has none for a redirect, which is
+    * not followed: like a 4xx, it is the endpoint's configuration that has to change.
+    */
+  def categoryOf(status: Int): ErrorCategory =
+    if status >= 500 then ErrorCategory.Http5xx else ErrorCategory.Http4xx
+
+  /** The health of a subscription's endpoint. `lastError` and `failedSince` are of the failures
+    * since the last delivery.
+    */
+  final case class Status(
+      lastDeliveryAt: Option[Instant] = None,
+      lastError: Option[ErrorCategory] = None,
+      failedSince: Option[Instant] = None
+  )
