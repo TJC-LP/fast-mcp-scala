@@ -11,7 +11,13 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
-import com.tjclp.fastmcp.server.{McpContext, ServerClock, StoredWebhook, WebhookSettings}
+import com.tjclp.fastmcp.server.{
+  McpContext,
+  ServerClock,
+  StoredWebhook,
+  WebhookSettings,
+  WebhookStore
+}
 import com.tjclp.fastmcp.server.router.{ChangeHub, EventFeeds, EventRegistry}
 import com.tjclp.fastmcp.server.webhook.WebhookSender.ErrorCategory
 
@@ -51,7 +57,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
     settings.principal(context).mapError(McpError.fromThrowable)
 
   /** The position of each live subscription. For tests. */
-  def cursors: List[String] = subscriptions.get().values.flatMap(_.cursor).toList
+  def cursors: List[Option[String]] = subscriptions.get().values.map(_.cursor).toList
 
   // ---- the server's lifecycle ----
 
@@ -62,6 +68,29 @@ private[fastmcp] final class WebhookSubscriptions[R](
       .when(runs.getAndUpdate(_ + 1) == 0)
       .onError(_ => stop)
       .unit
+
+  /** [[start]] for a transport that serves before the store was read and cannot fail any more: the
+    * store is read on a fiber, again and again until it answers. [[stop]] ends that too.
+    */
+  def startInBackground: URIO[R, Unit] =
+    def loading(store: WebhookStore, failures: Int): URIO[R, Unit] =
+      store.load
+        .catchAllDefect(ZIO.fail(_))
+        .foldZIO(
+          error =>
+            val delay = ReopenDelays(math.min(failures, ReopenDelays.length - 1))
+            ZIO.logError(s"cannot load the webhook subscriptions, will try again: $error") *>
+              clock.sleep(delay) *> loading(store, failures + 1)
+          ,
+          ZIO.foreachDiscard(_)(resume)
+        )
+    ZIO.suspendSucceed {
+      stopped.set(false)
+      val first = runs.getAndUpdate(_ + 1) == 0
+      ZIO.foreachDiscard(settings.store.filter(_ => first))(store =>
+        background.fork(detached(loading(store, 0)))
+      )
+    }
 
   /** Stop delivering when the last transport ends. What is stored stays stored. */
   def stop: UIO[Unit] =
@@ -93,6 +122,11 @@ private[fastmcp] final class WebhookSubscriptions[R](
         case _ if remaining.exists(_ <= 0L) => forget(stored.id)
         case None =>
           ZIO.logError(s"stored webhook ${stored.id} is not one this server wrote; ignored")
+        // Kept in the store: the setting may be a mistake, and deleting cannot be undone.
+        case Some((key, _)) if !settings.allowsUrl(key.url.raw) =>
+          ZIO.logWarning(
+            s"stored webhook ${stored.id} is not resumed: its URL is not allowed any more"
+          )
         case Some((key, secret)) =>
           val grant = Grant(remaining.map(clock.monotonicMs() + _), stored.expiresAt)
           background.fork(
@@ -104,13 +138,16 @@ private[fastmcp] final class WebhookSubscriptions[R](
                   ZIO.uninterruptible {
                     val _ = admit(key.principal, limited = false)
                     markVerified(key, grant)
-                    insert(subscription) *>
-                      registry
-                        .resolve(key.event, key.arguments, EventDeliveryMode.Webhook)
-                        .foldZIO(
-                          error => endLater(subscription, Some(outdated(error))),
-                          event => begin(subscription, event, None)
-                        )
+                    insertUnlessStopped(subscription).flatMap {
+                      case false => ZIO.unit
+                      case true =>
+                        registry
+                          .resolve(key.event, key.arguments, EventDeliveryMode.Webhook)
+                          .foldZIO(
+                            error => endLater(subscription, Some(outdated(error))),
+                            event => begin(subscription, event, None)
+                          )
+                    }
                   }
                 }
               yield ()
@@ -207,12 +244,8 @@ private[fastmcp] final class WebhookSubscriptions[R](
           markVerified(key, grant)
           for
             subscription <- make(key, request.key, grant, feed.cursor)
-            _ <- insert(subscription)
-            // From here on `stop` finds it, or it finds that the server stopped.
-            _ <- ZIO.whenDiscard(stopped.get()) {
-              ZIO.succeed(subscriptions.updateAndGet(_ - key.id)) *>
-                ZIO.fail(McpError.internalError("The server is stopping"))
-            }
+            inserted <- insertUnlessStopped(subscription)
+            _ <- ZIO.fail(McpError.internalError("The server is stopping")).unless(inserted)
             _ = if feed.truncated then subscription.startsWithGap()
             _ <- begin(
               subscription,
@@ -307,9 +340,15 @@ private[fastmcp] final class WebhookSubscriptions[R](
       changed
     )
 
-  private def insert(subscription: WebhookSubscription): UIO[Unit] =
+  /** Either [[stop]] finds the subscription, or this finds that the server stopped. */
+  private def insertUnlessStopped(subscription: WebhookSubscription): UIO[Boolean] =
     ZIO.succeed {
-      val _ = subscriptions.updateAndGet(_.updated(subscription.key.id, subscription))
+      val id = subscription.key.id
+      val _ = subscriptions.updateAndGet(_.updated(id, subscription))
+      val serving = !stopped.get()
+      if !serving then
+        val _ = subscriptions.updateAndGet(_ - id)
+      serving
     }
 
   private def begin(

@@ -120,7 +120,11 @@ object JvmWebhookTransport:
         if headers.get("transfer-encoding").exists(_.toLowerCase.contains("chunked")) then
           chunked(in, Array.emptyByteArray)
         else
-          val length = headers.get("content-length").flatMap(_.toLongOption)
+          val length = headers
+            .get("content-length")
+            .map(
+              _.toLongOption.filter(_ >= 0L).getOrElse(throw new IOException("malformed length"))
+            )
           in.readNBytes(
             math
               .min(length.getOrElse(Long.MaxValue), WebhookTransport.MaxResponseBytes.toLong)

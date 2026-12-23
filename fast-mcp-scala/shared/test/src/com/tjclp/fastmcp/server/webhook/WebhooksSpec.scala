@@ -53,6 +53,7 @@ class WebhooksSpec extends AsyncFunSuite:
     def answer(status: Int, body: String = ""): UIO[Unit] =
       reply.succeed(Response(status, body.getBytes(UTF_8))).unit
     def refuse(failure: Failure): UIO[Unit] = reply.fail(failure).unit
+    def crash: UIO[Unit] = reply.die(new IllegalArgumentException("a defect")).unit
 
     /** Whether the header has exactly the signatures of `secrets`. */
     def signedBy(secrets: String*): Boolean =
@@ -459,6 +460,22 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(at(done, "result", "deliveryStatus", "lastError") == str("http_4xx")))
   }
 
+  test("a defect of the HTTPS client is a failed attempt") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event))
+      _ <- c.subscribe()
+      _ <- from.emit(happened("e1", Some("c1")))
+      one <- to.next
+      _ <- one.crash
+      _ <- c.quiet(5.seconds)
+      again <- to.next
+      _ <- again.answer(200)
+      _ <- Eventually("the cursor moves on")(c.subscribe())(ok(_, "cursor") == str("c1"))
+    yield assert(again.id == one.id))
+  }
+
   test("the source is read no further than the endpoint keeps up") {
     run(for
       to <- endpoint
@@ -715,7 +732,7 @@ class WebhooksSpec extends AsyncFunSuite:
       _ <- ZIO.foreachDiscard(1 to 100)(n =>
         from.emit(happened(s"e$n", Some(s"c$n"))) *> to.next.flatMap(_.answer(500))
       )
-      _ <- Eventually("the expected state")(ZIO.succeed(c.server.webhooks.flatMap(_.cursors.headOption)))(
+      _ <- Eventually("the expected state")(ZIO.succeed(c.server.webhooks.flatMap(_.cursors.headOption.flatten)))(
         _.contains("c100")
       )
       _ <- from.emit(happened("late", Some("c101")))
@@ -870,6 +887,66 @@ class WebhooksSpec extends AsyncFunSuite:
     yield
       assert(left.filter(_ != 0) == Nil && saved.size == 20)
       assert(code(stopped) == -32603))
+  }
+
+  test("a stored subscription to a URL that is not allowed any more is not resumed") {
+    run(for
+      to <- endpoint
+      from <- source()
+      store <- Ref.make(Map.empty[String, StoredWebhook]).map(new Memory(_))
+      allowed = StoredWebhook("sub_a", "alice", Url, Secret, "thing", Json.Obj(), None)
+      _ <- store.save(allowed)
+      _ <- store.save(allowed.copy(id = "sub_b", url = "https://gone.test/"))
+      c <- client(
+        to,
+        List(from.event),
+        _.withStore(store).withAllowedUrls(_.startsWith("https://hooks.test/"))
+      )
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      _ <- engine.start
+      gap <- to.next
+      live = engine.cursors.size
+      saved <- store.saved.get
+    yield
+      assert(gap.headers("X-MCP-Subscription-Id") == "sub_a" && live == 1)
+      assert(saved.size == 2))
+  }
+
+  test("a server that serves before its store answers: retried, and ended by stop") {
+    run(for
+      to <- endpoint
+      from <- source()
+      asked <- Queue.unbounded[Promise[Throwable, List[StoredWebhook]]]
+      store = new WebhookStore:
+        def load: Task[List[StoredWebhook]] =
+          Promise.make[Throwable, List[StoredWebhook]].flatMap(p => asked.offer(p) *> p.await)
+        def save(webhook: StoredWebhook): Task[Unit] = ZIO.unit
+        def delete(id: String): Task[Unit] = ZIO.unit
+      stored = StoredWebhook("sub_a", "alice", Url, Secret, "thing", Json.Obj(), None)
+      c <- client(to, List(from.event), _.withStore(store))
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      _ <- engine.startInBackground
+      first <- asked.take
+      _ <- first.fail(new RuntimeException("not yet"))
+      _ <- c.clock.awaitSleeping(1.second)
+      // The failure does not keep clients from subscribing.
+      other <- c.subscribe(arguments = """{"only":"x"}""")
+      _ <- c.clock.advance(1.second)
+      second <- asked.take
+      _ <- second.succeed(List(stored))
+      gap <- to.next
+      _ <- engine.stop
+      ended <- from.active.get
+      // Stopped while the store is being read.
+      _ <- engine.startInBackground
+      third <- asked.take
+      _ <- engine.stop
+      _ <- third.succeed(List(stored))
+      left <- from.active.get
+    yield
+      assert(ok(other, "cursor") == str("c0"))
+      assert(gap.headers("X-MCP-Subscription-Id") == "sub_a")
+      assert(ended == 0 && left == 0 && engine.cursors.isEmpty))
   }
 
   test("a stored subscription that no longer fits is ended, an expired one dropped") {

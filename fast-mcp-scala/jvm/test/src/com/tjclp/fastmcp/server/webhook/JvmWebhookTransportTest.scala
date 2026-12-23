@@ -35,6 +35,18 @@ class JvmWebhookTransportTest extends WebhookTransportContract:
       })(socket => ZIO.attemptBlocking(socket.close()).orDie)
       .map(_.getLocalPort)
 
+  test("a malformed response is no defect") {
+    def read(text: String) =
+      val response = JvmWebhookTransport.readResponse(new ByteArrayInputStream(text.getBytes(US_ASCII)))
+      (response.status, response.body.length)
+    List("Content-Length: -1", "Content-Length: x", "Transfer-Encoding: chunked").foreach(header =>
+      assert(read(s"HTTP/1.1 200 OK\r\n$header\r\n\r\n-5\r\nbody") == (200, 0))
+    )
+    List("", "garbage\r\n\r\n", "HTTP/1.1 9999 x\r\n\r\n", "HTTP/1.1 200 OK\r\n: x\r\n\r\n")
+      .foreach(text => assertThrows[IOException](read(text)))
+    succeed
+  }
+
 object JvmWebhookTransportTest:
 
   @SuppressWarnings(Array("org.wartremover.warts.Null")) // an empty KeyStore is loaded from null

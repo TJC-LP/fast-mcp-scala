@@ -71,11 +71,19 @@ private[fastmcp] final class WebhookSender(
     addresses match
       case Nil => ZIO.fail(ErrorCategory.ConnectionRefused)
       case address :: rest =>
-        settings.transport.post(address, url, headers, body, settings.requestTimeout).catchAll {
-          case WebhookTransport.Failure.Unreachable => post(rest, url, headers, body)
-          case WebhookTransport.Failure.Timeout => ZIO.fail(ErrorCategory.Timeout)
-          case WebhookTransport.Failure.Tls => ZIO.fail(ErrorCategory.TlsError)
-        }
+        settings.transport
+          .post(address, url, headers, body, settings.requestTimeout)
+          // Whatever an endpoint can provoke is a failed attempt: a delivery that died would never
+          // be settled, and hold back the cursor for good.
+          .catchAllDefect(defect =>
+            ZIO.logError(s"webhook request to '${url.host}' failed: $defect") *>
+              ZIO.fail(WebhookTransport.Failure.Unreachable)
+          )
+          .catchAll {
+            case WebhookTransport.Failure.Unreachable => post(rest, url, headers, body)
+            case WebhookTransport.Failure.Timeout => ZIO.fail(ErrorCategory.Timeout)
+            case WebhookTransport.Failure.Tls => ZIO.fail(ErrorCategory.TlsError)
+          }
 
 private[fastmcp] object WebhookSender:
 
