@@ -529,6 +529,8 @@ class EventStreamsSpec extends AsyncFunSuite:
       c <- client(EventSettings(), event)
       reply <- c.open()
       _ <- c.next
+      // The heartbeat timer too: one that parks after an advance would sleep from the new reading.
+      _ <- c.clock.awaitSleeping(30.seconds)
       _ <- c.quiet(20.seconds)
       // Back asleep: the first poll is over, and its position was handed on before.
       _ <- c.clock.awaitSleeping(20.seconds)
@@ -557,6 +559,20 @@ class EventStreamsSpec extends AsyncFunSuite:
       assert(reply.contains("-32025"))
       assert(reply.contains(""""data":{"limit":"subscriptions","max":1}"""))
     })
+  }
+
+  test("the caps are the server's, whichever of its transports a stream was opened on") {
+    run(for
+      from <- source
+      c <- client(EventSettings(maxStreams = 1), from.event(None))
+      first <- c.open("one")
+      _ <- c.next
+      // A second transport of the same server: a router and a session of its own.
+      router <- c.server.buildRouterOn(c.clock)
+      session <- Session.make("elsewhere")
+      second <- router.dispatch(session, request("two", """"name":"thing""""))
+      _ <- first.interrupt
+    yield assert(second.exists(_.toJson.contains("-32025"))))
   }
 
   test("a client that stops reading its reply stream is waited for, then let go") {

@@ -182,7 +182,7 @@ final class McpServer[R](
 
   // The Events extension's event types; consulted by the router at each request.
   private val eventRegistry =
-    new router.EventRegistry[R](decodeContext, listChanged = settings.events.listChanged)
+    new router.EventRegistry[R](decodeContext, settings = settings.events)
 
   override def event(event: McpEvent[?, ?, R]): ZIO[Any, Throwable, McpServerCore[R]] =
     ZIO

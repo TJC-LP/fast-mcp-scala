@@ -10,7 +10,7 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
-import com.tjclp.fastmcp.server.McpContext
+import com.tjclp.fastmcp.server.{EventSettings, McpContext}
 import com.tjclp.fastmcp.server.skills.SkillCursor
 import com.tjclp.fastmcp.server.transport.HttpHeaderValidation
 
@@ -18,12 +18,20 @@ import com.tjclp.fastmcp.server.transport.HttpHeaderValidation
 private[fastmcp] final class EventRegistry[R](
     private[router] val decodeContext: McpDecodeContext,
     pageSize: Int = EventRegistry.PageSize,
-    /** The server tells its clients when the event types change (`EventSettings.listChanged`). */
-    val listChanged: Boolean = false
+    settings: EventSettings = EventSettings()
 ):
   import EventRegistry.Entry
 
   private val entries = new AtomicReference[Map[String, Entry[R]]](Map.empty)
+
+  /** The server tells its clients when the event types change. */
+  val listChanged: Boolean = settings.listChanged
+
+  /** The open `events/stream` requests, used for its admission only. Here and not in
+    * [[EventStreams]], because a router is built per run and the caps are the server's.
+    */
+  val openStreams: ListenerRegistry =
+    new ListenerRegistry(settings.maxStreams, settings.maxStreamsPerClient)
 
   /** The extension's settings, declared under `capabilities.extensions` on 2026-07-28 only: the
     * extension is not defined for earlier revisions. An absent `listChanged` means false.

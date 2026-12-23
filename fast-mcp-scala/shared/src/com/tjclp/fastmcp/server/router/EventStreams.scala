@@ -19,8 +19,7 @@ import com.tjclp.fastmcp.server.{EventSettings, McpContext, McpServerSettings, S
   * source, one says when a heartbeat may be due, one watches for the end of stdin. The mailbox
   * holds one element, so a source is pulled no faster than the client is written to.
   *
-  * The streams are counted by a [[ListenerRegistry]] of their own, apart from
-  * `subscriptions/listen`; it is used for its admission only.
+  * The streams are counted by [[EventRegistry.openStreams]], apart from `subscriptions/listen`.
   */
 private[fastmcp] final class EventStreams[R](
     registry: EventRegistry[R],
@@ -31,10 +30,6 @@ private[fastmcp] final class EventStreams[R](
 
   private val settings: EventSettings = serverSettings.events
   private val maxBacklog: Int = serverSettings.limits.maxOutboundMessages
-
-  /** The open streams. */
-  val open: ListenerRegistry =
-    new ListenerRegistry(settings.maxStreams, settings.maxStreamsPerClient)
 
   def serve(session: Session, params: Json, context: McpContext): ZIO[R, McpError, Json] =
     for
@@ -48,8 +43,8 @@ private[fastmcp] final class EventStreams[R](
       )
       // Without a cursor delivery starts now, and there is nothing to bound.
       floor <- EventRegistry.floor(request.maxAgeMs.filter(_ => request.cursor.isDefined))
-      result <- ZIO.acquireReleaseWith(open.open(session.clientKey, Set.empty))(admitted =>
-        ZIO.foreachDiscard(admitted.toOption)(open.close)
+      result <- ZIO.acquireReleaseWith(registry.openStreams.open(session.clientKey, Set.empty))(
+        admitted => ZIO.foreachDiscard(admitted.toOption)(registry.openStreams.close)
       ) {
         case Left(refusal) => ZIO.fail(refused(refusal)): ZIO[R, McpError, Json]
         case Right(_) =>
@@ -250,8 +245,8 @@ private[fastmcp] final class EventStreams[R](
       def attempt(deadlineMs: Long): UIO[Boolean] =
         session.sinkBacklog.flatMap { backlog =>
           if backlog < maxBacklog then
-            session.send(message) *>
-              ZIO.succeed { lastSentMs.set(clock.monotonicMs()); true }
+            // Noted before the message can be read: what happens because of it is later.
+            ZIO.succeed(lastSentMs.set(clock.monotonicMs())) *> session.send(message).as(true)
           else if clock.monotonicMs() >= deadlineMs then
             ZIO
               .logWarning(
