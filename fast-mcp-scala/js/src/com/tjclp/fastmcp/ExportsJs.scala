@@ -9,3 +9,4 @@ package com.tjclp.fastmcp
   * macros — is shared.
   */
 export server.transport.JsTransportBackend.given
+export server.webhook.JsWebhookTransport.given

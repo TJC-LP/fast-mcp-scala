@@ -1180,9 +1180,17 @@ private[fastmcp] def startHttpHandleOn(server: McpServer[Any], clock: ServerCloc
   val (router, taskManager) = Unsafe.unsafe(implicit u =>
     Runtime.default.unsafe.run(server.buildRouterWithTasksOn(clock)).getOrThrowFiberFailure()
   )
-  JsTransportBackend.startBun(
+  val handle = JsTransportBackend.startBun(
     router,
     Runtime.default,
     server.settings,
-    onStop = taskManager.fold(ZIO.unit)(_.shutdown)
+    onStop = taskManager.fold(ZIO.unit)(_.shutdown) *>
+      ZIO.foreachDiscard(server.webhooks)(_.stop)
   )
+  // Only now: had the settings been refused, nobody would stop it.
+  Unsafe.unsafe(implicit u =>
+    Runtime.default.unsafe
+      .run(ZIO.foreachDiscard(server.webhooks)(_.startInBackground))
+      .getOrThrowFiberFailure()
+  )
+  handle

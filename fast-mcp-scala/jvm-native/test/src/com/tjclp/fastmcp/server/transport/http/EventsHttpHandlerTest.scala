@@ -102,6 +102,36 @@ class EventsHttpHandlerTest extends AnyFunSuite with Matchers:
     }
   }
 
+  test("the webhook methods are routed by Mcp-Name too, and know the caller by a header") {
+    val settings = McpServerSettings(
+      contextHeaders = Set("x-user"),
+      events =
+        EventSettings(webhooks = Some(WebhookSettings(ctx => ZIO.succeed(ctx.header("x-user")))))
+    )
+    val server = McpServer("EventsHttp", "1", settings)
+    val hooks = runUnsafe(
+      server.event(event.webhookFromPoll(10.seconds)) *> server.buildRouter.flatMap(
+        StreamableHttpHandler.make(_, server.settings, summon[TransportBackend].randomId())
+      )
+    )
+    def unsubscribe(extra: (String, String)*): (Int, String) =
+      reply(
+        hooks,
+        "events/unsubscribe",
+        named + """"delivery":{"url":"https://hooks.test/"},""",
+        extra*
+      ) match
+        case HttpReply.Json(status, json, _) => (status, json)
+        case done @ HttpReply.SseComplete(_, sse) => (done.status, sse.encode)
+        case other => fail(s"unexpected $other")
+    val name = "mcp-name" -> "incident.created"
+    val (missing, mismatch) = unsubscribe("x-user" -> "alice")
+    missing shouldBe 400
+    mismatch should include("-32020")
+    unsubscribe(name)._2 should include("-32024")
+    unsubscribe(name, "x-user" -> "alice")._2 should include("-32023")
+  }
+
   test("an unknown event is a JSON-RPC error, -32023") {
     val (_, body) = post("events/poll", """"name":"nope",""", "mcp-name" -> "nope")
     body should include("-32023")

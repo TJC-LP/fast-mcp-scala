@@ -129,8 +129,11 @@ export server.{
   McpServerSettings,
   SkillSettings,
   Stdio,
+  StoredWebhook,
   TaskSettings,
   Transport,
-  TransportRunner
+  TransportRunner,
+  WebhookSettings,
+  WebhookStore
 }
 export server.McpServer.given

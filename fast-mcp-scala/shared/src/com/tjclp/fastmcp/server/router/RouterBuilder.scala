@@ -2,6 +2,7 @@ package com.tjclp.fastmcp.server.router
 
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.core.wire.Implementation
+import com.tjclp.fastmcp.server.webhook.WebhookSubscriptions
 import com.tjclp.fastmcp.server.{CompletionHandler, McpExtension, McpServerSettings, ServerClock}
 import com.tjclp.fastmcp.server.manager.{PromptManager, ResourceManager, TaskManager, ToolManager}
 import com.tjclp.fastmcp.server.skills.SkillRegistry
@@ -103,7 +104,8 @@ object RouterBuilder:
       // The server's change notifications (`McpServer` owns the hub). Without one nothing is
       // delivered, so nothing is advertised either, whatever the settings say.
       changeHub: Option[ChangeHub] = None,
-      eventRegistry: Option[EventRegistry[R]] = None
+      eventRegistry: Option[EventRegistry[R]] = None,
+      webhooks: Option[WebhookSubscriptions[R]] = None
   ): McpRouter[R] =
     // Events extension: declared and routed when the server has an event type, or said that its
     // event types will change.
@@ -226,7 +228,12 @@ object RouterBuilder:
       ExtensionSupport.requestHandlers(extensions, changeHub) ++
         events.fold(Map.empty)(registry =>
           EventRegistry
-            .requestHandlers(registry, new EventStreams(registry, settings, clock), changeHub)
+            .requestHandlers(
+              registry,
+              new EventStreams(registry, new EventFeeds(registry, clock), settings, clock),
+              webhooks,
+              changeHub
+            )
         ) ++ Map(
           Methods.ServerDiscover -> builtins.discover,
           Methods.SubscriptionsListen -> builtins.subscriptionsListen,

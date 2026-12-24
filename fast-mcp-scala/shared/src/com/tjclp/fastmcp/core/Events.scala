@@ -29,7 +29,7 @@ object McpEvents:
   val NotificationTerminated = "notifications/events/terminated"
   val NotificationListChanged = "notifications/events/list_changed"
 
-  // Reserved by the extension and not served yet: webhook delivery.
+  // Webhook delivery, served with `EventSettings.webhooks`.
   val MethodSubscribe = "events/subscribe"
   val MethodUnsubscribe = "events/unsubscribe"
 
@@ -39,9 +39,7 @@ object McpEvents:
   /** How many events one poll returns at most unless the event type states its own limit. */
   val DefaultMaxEvents: Int = 100
 
-/** How an event type can be delivered. This release serves [[EventDeliveryMode.Poll]] and
-  * [[EventDeliveryMode.Push]].
-  */
+/** How an event type can be delivered. */
 enum EventDeliveryMode(val wireName: String):
   case Poll extends EventDeliveryMode("poll")
   case Push extends EventDeliveryMode("push")
@@ -267,6 +265,7 @@ final class McpEvent[Args, Payload, -R] private (
     val maxEvents: Int,
     private[fastmcp] val pollSource: Option[McpEvent.PollSource[R]],
     private[fastmcp] val pushSource: Option[McpEvent.PushSource[R]],
+    private[fastmcp] val webhook: Option[McpEvent.WebhookSource],
     decoder: McpDecoder[Args],
     encoder: EventPayloadEncoder[Payload]
 ):
@@ -274,7 +273,8 @@ final class McpEvent[Args, Payload, -R] private (
   /** The delivery modes this event type offers: those a source was attached for. */
   def delivery: List[EventDeliveryMode] =
     pollSource.map(_ => EventDeliveryMode.Poll).toList ++
-      pushSource.map(_ => EventDeliveryMode.Push)
+      pushSource.map(_ => EventDeliveryMode.Push) ++
+      webhook.map(_ => EventDeliveryMode.Webhook)
 
   /** Serve this event type by polling. The two functions are the two kinds of poll the protocol
     * has:
@@ -356,6 +356,34 @@ final class McpEvent[Args, Payload, -R] private (
     require(every.toMillis >= 1L, "the interval must be at least one millisecond")
     withSources(pollSource, Some(new McpEvent.PushSource.Polling(every)))
 
+  /** Offer webhook delivery of what [[push]] or [[pushFromPoll]] provides: the client names a URL
+    * and the server posts each event to it. Needs `EventSettings.webhooks`.
+    *
+    * The source is read for as long as the subscription lasts, which outlives the request that
+    * created it, and may be read again after a restart. Its `McpContext` therefore has nothing of
+    * that request: only `McpContext.principal`, which it must check the subscriber's permission by.
+    * A feed that ends or fails is opened again from the last position it reported, unless its error
+    * ends the subscription ([[EventFeed]]).
+    */
+  def withWebhook: McpEvent[Args, Payload, R] = updated(webhook = Some(McpEvent.WebhookSource.Push))
+
+  /** Offer webhook delivery on top of [[poll]], without offering push: the server polls the event's
+    * own source every `every` for each subscription. See [[withWebhook]].
+    *
+    * Throws `IllegalArgumentException` unless `every` is at least a millisecond.
+    */
+  def webhookFromPoll(every: Duration): McpEvent[Args, Payload, R] =
+    require(every.toMillis >= 1L, "the interval must be at least one millisecond")
+    updated(webhook = Some(McpEvent.WebhookSource.Polling(every)))
+
+  /** Where the events of a webhook subscription come from. */
+  private[fastmcp] def webhookFeed: Option[McpEvent.PushSource[R]] =
+    webhook.flatMap {
+      case McpEvent.WebhookSource.Push => pushSource
+      case McpEvent.WebhookSource.Polling(every) =>
+        pollSource.map(_ => new McpEvent.PushSource.Polling(every))
+    }
+
   private def decode(arguments: Json.Obj, context: McpDecodeContext): Task[Args] =
     ZIO
       .attempt(McpServerCore.decodeArguments(decoder, name, arguments.fields.toMap, context))
@@ -387,6 +415,7 @@ final class McpEvent[Args, Payload, -R] private (
       maxEvents,
       poll,
       push,
+      webhook,
       decoder,
       encoder
     )
@@ -421,7 +450,8 @@ final class McpEvent[Args, Payload, -R] private (
       inputSchema: ToolInputSchema = inputSchema,
       meta: Option[Map[String, Json]] = meta,
       pollInterval: Duration = pollInterval,
-      maxEvents: Int = maxEvents
+      maxEvents: Int = maxEvents,
+      webhook: Option[McpEvent.WebhookSource] = webhook
   ): McpEvent[Args, Payload, R] =
     new McpEvent(
       name,
@@ -434,6 +464,7 @@ final class McpEvent[Args, Payload, -R] private (
       maxEvents,
       pollSource,
       pushSource,
+      webhook,
       decoder,
       encoder
     )
@@ -462,6 +493,7 @@ object McpEvent:
       None,
       McpEvents.DefaultPollInterval,
       McpEvents.DefaultMaxEvents,
+      None,
       None,
       None,
       decoder,
@@ -503,6 +535,11 @@ object McpEvent:
 
     /** The event type's poll source, asked by the server. */
     final class Polling(val every: Duration) extends PushSource[Any]
+
+  /** Which of the event type's sources webhook subscriptions read. */
+  private[fastmcp] enum WebhookSource:
+    case Push
+    case Polling(every: Duration)
 
   /** Arguments a decoder refused are the request's fault (`-32602`), whatever it threw. */
   private def argumentError(event: String, error: Throwable): Throwable =

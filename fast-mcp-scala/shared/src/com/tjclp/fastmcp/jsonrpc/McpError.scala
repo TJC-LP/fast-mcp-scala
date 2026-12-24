@@ -72,6 +72,16 @@ object McpError:
     */
   def forbidden(message: String): McpError = McpError(ErrorCodes.Forbidden, message)
 
+  /** `-32027`: a callback endpoint could not be reached or did not confirm that it wants to be
+    * called; `reason` is one of the fixed categories of the Events extension.
+    */
+  private[fastmcp] def callbackEndpoint(message: String, reason: String): McpError =
+    McpError(
+      ErrorCodes.CallbackEndpointError,
+      message,
+      Some(Json.Obj("reason" -> Json.Str(reason)))
+    )
+
   /** `-32025`: a limit or quota of the server was reached; `limit` names it. */
   def resourceExhausted(message: String, limit: String, max: Option[Long] = None): McpError =
     McpError(

@@ -185,6 +185,8 @@ Caveats (experimental):
 - HTTP requires the `-experimental` compiler flag (see the matrix footnote): it is not yet
   production-ready — plaintext only, no orderly shutdown on SIGTERM (below), and no long-running
   or fault-injection testing on this platform yet;
+- webhook delivery of the [Events extension](./events.md#platforms) uses libcurl (7.85 or newer), linked
+  only into programs that use `WebhookSettings`;
 - link with Scala Native 0.5.14 or newer (clang/LLVM ≥ 15). Scala Native 0.5.12 and earlier can
   abort the process under concurrent requests or replies of 8 KiB and up
   ([scala-native#4916](https://github.com/scala-native/scala-native/issues/4916)) and leak memory

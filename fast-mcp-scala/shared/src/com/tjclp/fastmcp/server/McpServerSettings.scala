@@ -373,6 +373,9 @@ object ChangeNotificationSettings:
   * @param maxStreamsPerClient
   *   the same, per client: the peer address on HTTP (requests whose transport reports none share
   *   one bucket), the one connection on stdio
+  * @param webhooks
+  *   serve `events/subscribe` and `events/unsubscribe` for the event types that offer webhook
+  *   delivery. Off unless set: it needs to know who is calling. See [[WebhookSettings]].
   */
 case class EventSettings(
     listChanged: Boolean = false,
@@ -380,7 +383,8 @@ case class EventSettings(
     minHeartbeat: java.time.Duration = java.time.Duration.ofSeconds(1),
     maxHeartbeat: java.time.Duration = java.time.Duration.ofSeconds(60),
     maxStreams: Int = 1024,
-    maxStreamsPerClient: Int = 64
+    maxStreamsPerClient: Int = 64,
+    webhooks: Option[WebhookSettings] = None
 ):
   require(minHeartbeat.toMillis >= 1L, "events.minHeartbeat must be at least one millisecond")
   require(

@@ -14,13 +14,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `server.event(...)` or `McpServerApp.events` registers it. The server then declares the extension
   in `server/discover` and serves `events/list` and `events/poll` on MCP 2026-07-28, on the JVM,
   Scala.js/Bun and Scala Native. Over HTTP, `Mcp-Name` and `x-mcp-header` arguments are checked as
-  for `tools/call`. Webhook delivery is not implemented. See `docs/events.md`.
+  for `tools/call`. See `docs/events.md`.
 - **Events extension, push** (`events/stream`; TJC-7023). `McpEvent.push` serves a source that is told
   about events, `McpEvent.pushFromPoll(every)` offers push on top of a poll source. Heartbeats, gaps,
   errors and termination follow the extension, over stdio and HTTP on all three platforms.
   `McpServerSettings.events` (`EventSettings`) bounds the heartbeat interval and the number of open
   streams, and `listChanged` turns on `notifications/events/list_changed`
   (`McpServer.notifyEventsListChanged`, `McpContext.notifyEventsListChanged`).
+- **Events extension, webhooks** (`events/subscribe`, `events/unsubscribe`; TJC-7024), off by default.
+  `EventSettings(webhooks = Some(WebhookSettings(ctx => ...)))` turns them on and says who is calling;
+  `McpEvent.webhookFromPoll(every)` or `.withWebhook` offers them for an event type. The server
+  verifies the endpoint, signs per Standard Webhooks, retries, and connects to globally routable
+  addresses only. A `WebhookStore` keeps subscriptions across restarts. On Scala Native a program that
+  uses `WebhookSettings` links against libcurl (7.85 or newer).
+- `McpContext.principal`: the caller as `WebhookSettings` identified it, in event sources.
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
 

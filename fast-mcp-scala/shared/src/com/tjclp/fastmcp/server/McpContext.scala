@@ -46,8 +46,27 @@ open class McpContext private[fastmcp] (
     private val requestMeta: Option[Map[String, Json]] = None,
     private val requestStateSnapshot: Option[String] = None,
     private val requestHeaders: Map[String, String] = Map.empty,
-    private val changeHub: Option[ChangeHub] = None
+    private val changeHub: Option[ChangeHub] = None,
+    private val principalSnapshot: Option[String] = None
 ):
+
+  /** Who is calling, as `WebhookSettings` identifies the caller. Set for the sources of event types
+    * on a server with webhooks, and `None` everywhere else. For a webhook subscription it is all
+    * the context has: the source runs outside of any request.
+    */
+  def principal: Option[String] = principalSnapshot
+
+  private[fastmcp] def withPrincipal(principal: Option[String]): McpContext =
+    new McpContext(
+      session,
+      clientInfoSnapshot,
+      clientCapabilitiesSnapshot,
+      requestMeta,
+      requestStateSnapshot,
+      requestHeaders,
+      changeHub,
+      principal
+    )
 
   /** Tell the clients that are listening for it that the resource `uri` changed
     * (`notifications/resources/updated`): the same as `McpServer.notifyResourceUpdated`, for a
@@ -409,6 +428,13 @@ object McpContext:
 
   /** Default empty context — used by macros / direct calls when no session is available. */
   def empty: McpContext = new McpContext
+
+  /** The context of an event source that works for a webhook subscription. */
+  private[fastmcp] def forPrincipal(
+      principal: String,
+      changeHub: Option[ChangeHub]
+  ): McpContext =
+    new McpContext(changeHub = changeHub, principalSnapshot = Some(principal))
 
   /** Context bound to a request's session (used by the built-in handlers). The client info /
     * capabilities are snapshotted so handlers can read them synchronously.

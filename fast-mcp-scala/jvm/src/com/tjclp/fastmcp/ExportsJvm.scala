@@ -11,3 +11,4 @@ package com.tjclp.fastmcp
   */
 export server.transport.JvmTransportBackend.given
 export server.transport.JvmHttpBackend.given
+export server.webhook.JvmWebhookTransport.given

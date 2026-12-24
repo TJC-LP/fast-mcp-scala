@@ -48,6 +48,21 @@ object EventsGuideSnippet:
   def both(log: IncidentLog): McpEvent[IncidentFilter, Incident, Any] =
     incidentCreated(log).pushFromPoll(2.seconds)
 
+  def hooks(log: IncidentLog): ZIO[Any, Throwable, Unit] =
+    val server = McpServer(
+      "Incidents",
+      settings = McpServerSettings(
+        contextHeaders = Set("x-user"),
+        events = EventSettings(webhooks =
+          Some(
+            WebhookSettings(ctx => ZIO.succeed(ctx.header("x-user")))
+              .withAllowedUrls(_.startsWith("https://hooks.example.com/"))
+          )
+        )
+      )
+    )
+    server.event(incidentCreated(log).webhookFromPoll(10.seconds)) *> server.runHttp()
+
   trait Store
 
   val needsStore: McpEvent[Unit, Incident, Store] =
@@ -64,6 +79,7 @@ class EventsRootImportTest extends AnyFunSuite:
         zio.ZIO.succeed(com.tjclp.fastmcp.EventBatch(Nil, cursor))
     assert(incidentCreated(log).name == "incident.created")
     assert(both(log).delivery.map(_.wireName) == List("poll", "push"))
+    assert(both(log).withWebhook.delivery.map(_.wireName) == List("poll", "push", "webhook"))
   }
 
   test("an event source that needs an environment does not register on a server without it") {

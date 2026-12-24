@@ -184,6 +184,43 @@ final class McpServer[R](
   private val eventRegistry =
     new router.EventRegistry[R](decodeContext, settings = settings.events)
 
+  // Belongs to the server and not to a router: a subscription outlives requests, and is the same one
+  // on every transport. Built with the clock of the first router.
+  private val webhooksRef =
+    new java.util.concurrent.atomic.AtomicReference[Option[webhook.WebhookSubscriptions[R]]](None)
+
+  private def webhooksOn(
+      clock: ServerClock,
+      fiberRefs: FiberRefs
+  ): Option[webhook.WebhookSubscriptions[R]] =
+    settings.events.webhooks.flatMap(webhooks =>
+      webhooksRef.updateAndGet(
+        _.orElse(
+          Some(
+            new webhook.WebhookSubscriptions[R](
+              eventRegistry,
+              new router.EventFeeds(eventRegistry, clock),
+              webhooks,
+              clock,
+              backend.randomId(),
+              backend.sha256,
+              changeHub,
+              fiberRefs
+            )
+          )
+        )
+      )
+    )
+
+  /** The webhook subscriptions, once a router was built. */
+  private[fastmcp] def webhooks: Option[webhook.WebhookSubscriptions[R]] = webhooksRef.get()
+
+  /** Webhook subscriptions are resumed when the server starts to serve and stopped when it ends. */
+  private def servingWebhooks[A](serve: ZIO[R, Throwable, A]): ZIO[R, Throwable, A] =
+    webhooks.fold(serve)(webhooks =>
+      ZIO.acquireReleaseWith(webhooks.start)(_ => webhooks.stop)(_ => serve)
+    )
+
   override def event(event: McpEvent[?, ?, R]): ZIO[Any, Throwable, McpServerCore[R]] =
     ZIO
       .suspendSucceed(ZIO.fromEither(eventRegistry.register(event)))
@@ -262,7 +299,7 @@ final class McpServer[R](
           case Nil => ZIO.unit
           case problems => ZIO.fail(new IllegalArgumentException(problems.mkString("; ")))
       }
-    (uiReferences *> taskMgr).map { tm =>
+    (uiReferences *> taskMgr <*> ZIO.getFiberRefs).map { (tm, fiberRefs) =>
       val router = RouterBuilder.buildOn[R](
         clock = clock,
         serverInfo = Implementation(name = name, version = version),
@@ -279,7 +316,8 @@ final class McpServer[R](
         skillRegistry = Some(skillRegistry),
         extensions = extensionsRef.get().toList,
         changeHub = Some(changeHub),
-        eventRegistry = Some(eventRegistry)
+        eventRegistry = Some(eventRegistry),
+        webhooks = webhooksOn(clock, fiberRefs)
       )
       (router, tm)
     }
@@ -292,13 +330,14 @@ final class McpServer[R](
   override def runStdio(): ZIO[R, Throwable, Unit] =
     StdioLogging.redirectDefaultLoggers {
       buildRouterWithTasks.flatMap { (router, tm) =>
-        backend.serveStdio(router, settings).ensuring(tm.fold(ZIO.unit)(_.shutdown))
+        servingWebhooks(backend.serveStdio(router, settings))
+          .ensuring(tm.fold(ZIO.unit)(_.shutdown))
       }
     }
 
   override def runHttp()(using http: HttpTransportBackend): ZIO[R, Throwable, Unit] =
     buildRouterWithTasks.flatMap { (router, tm) =>
-      http.serveHttp(router, settings).ensuring(tm.fold(ZIO.unit)(_.shutdown))
+      servingWebhooks(http.serveHttp(router, settings)).ensuring(tm.fold(ZIO.unit)(_.shutdown))
     }
 
 /** The public `McpServer` factory — one definition for both platforms (replaces the per-platform

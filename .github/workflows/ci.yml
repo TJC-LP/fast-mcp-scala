@@ -161,6 +161,10 @@ jobs:
         with:
           cache-prefix: scala-native
 
+      # NativeWebhookTransport links against libcurl; the test server for it is a python3 process.
+      - name: Install libcurl (webhook delivery on Scala Native)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+
       - name: Test (Scala Native)
         run: ./mill -i fast-mcp-scala.scalaNative.test
         env:
