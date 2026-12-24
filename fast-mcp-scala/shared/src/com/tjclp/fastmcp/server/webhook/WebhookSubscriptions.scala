@@ -214,7 +214,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
       event: McpEvent[?, ?, R]
   ): ZIO[R, McpError, Unit] =
     ZIO
-      .acquireReleaseWith(Scope.make)(_.close(Exit.unit))(open(event, live.key, None, None, _))
+      .acquireReleaseWith(Scope.make)(closed(_, Exit.unit))(open(event, live.key, None, None, _))
       .unit
       .mapError(McpError.fromThrowable)
       .catchAll { error =>
@@ -285,7 +285,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
           yield result(key.id, grant, feed.cursor, feed.truncated, None)
         }.onError(cause =>
           // It may have been saved before the request was cancelled.
-          scope.close(Exit.failCause(cause)) *> forget(key.id) *>
+          closed(scope, Exit.failCause(cause)) *> forget(key.id) *>
             ZIO.succeed(release(key.principal))
         )
       yield result
@@ -343,7 +343,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
     yield Json.Obj()
 
   private def deleteStored(id: String): IO[McpError, Unit] =
-    ZIO.foreachDiscard(settings.store)(s => guarded(s.delete(id))).catchAll(storeFailed)
+    ZIO.foreachDiscard(settings.store)(s => written(s.delete(id))).catchAll(storeFailed)
 
   private def noteEnd(id: String): Unit =
     val _ = ended.updateAndGet(_.map(_ + id))
@@ -398,7 +398,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
     subscription.fibers.fork(
       reading,
       // Also when the reader never ran.
-      after = ZIO.foreachDiscard(first)(_.scope.close(Exit.unit))
+      after = ZIO.foreachDiscard(first)(opened => closed(opened.scope, Exit.unit))
     ) *> subscription.fibers.fork(
       detached(subscription.awaitEnd.flatMap(expired(subscription, _)))
     )
@@ -423,7 +423,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
         }
         .exit
         .map(exit => (progressed.get(), exit.causeOption.map(_.squash)))
-        .ensuring(opened.scope.close(Exit.unit))
+        .ensuring(closed(opened.scope, Exit.unit))
 
     def reopen(failures: Int): URIO[R, Unit] =
       val from = subscription.position
@@ -441,7 +441,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
                     .when(feed.cursor.isDefined && (from.isEmpty || feed.truncated))
                     .zipRight(consume(Opened(feed, None, scope)))
               )
-            ).onExit(scope.close(_))
+            ).onExit(closed(scope, _))
           yield round
         )
         .flatMap((progressed, error) => again(if progressed then 0 else failures, error))
@@ -656,7 +656,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
   private def save(key: SubscriptionKey, secret: String, grant: Grant): IO[McpError, Unit] =
     ZIO
       .foreachDiscard(settings.store)(store =>
-        guarded(
+        written(
           store.save(
             StoredWebhook(
               key.id,
@@ -674,7 +674,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   private def forget(id: String): UIO[Unit] =
     ZIO.foreachDiscard(settings.store)(store =>
-      guarded(store.delete(id))
+      written(store.delete(id))
         .catchAll(error => ZIO.logError(s"webhook $id is still in the store: $error"))
     )
 
@@ -690,6 +690,24 @@ private[fastmcp] final class WebhookSubscriptions[R](
     */
   private def guarded[R1, A](effect: => RIO[R1, A]): RIO[R1, A] =
     ZIO.suspend(effect).catchAllDefect(ZIO.fail(_))
+
+  /** A write to the store. It is awaited where nothing may be interrupted, and with the lock of its
+    * subscription held, so it has a limit: a store that hangs is one that failed.
+    */
+  private def written(effect: => zio.Task[Unit]): zio.Task[Unit] =
+    // Both sides can be interrupted wherever this runs: the one that loses is waited for.
+    guarded(effect).disconnect.interruptible.raceFirst(
+      (clock.sleep(StoreTimeout) *>
+        ZIO.fail(
+          new java.io.IOException(s"no answer within ${StoreTimeout.toSeconds} s")
+        )).interruptible
+    )
+
+  /** Close the scope of a source, whose cleanup may fail like the rest of it. */
+  private def closed(scope: Scope.Closeable, exit: Exit[Any, Any]): UIO[Unit] =
+    scope
+      .close(exit)
+      .catchAllDefect(defect => ZIO.logError(s"the cleanup of an event source failed: $defect"))
 
   /** A rule about URLs that throws does not hold. */
   private def holds(rule: String => Boolean, url: WebhookUrl): UIO[Boolean] =
@@ -749,6 +767,8 @@ private[fastmcp] object WebhookSubscriptions:
   /** Challenges sent to one host in [[ChallengeWindowMs]]. */
   private val MaxChallenges = 10
   private val ChallengeWindowMs = 60_000L
+
+  private val StoreTimeout: Duration = 10.seconds
 
   private val ReopenDelays: Vector[Duration] =
     Vector(1.second, 5.seconds, 15.seconds, 1.minute)

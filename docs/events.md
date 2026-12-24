@@ -240,6 +240,8 @@ and the client is told of a `gap`. One without expiry is dropped after 24 hours 
 
 - A stored subscription whose URL `withAllowedUrls` no longer allows is not resumed; it stays in the
   store, so a wrong setting can be put right.
+- `save` and `delete` have ten seconds to answer; after that they count as failed, and the request that
+  needed them is refused.
 - A stored subscription contains the client's secret. Protect the store like a credential.
 - One running server per store: two would both deliver every event. Without a store too, several
   instances behind a load balancer need sticky routing, or a refresh creates a second subscription.

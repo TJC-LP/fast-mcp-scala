@@ -34,7 +34,7 @@ class WebhooksSpec extends AsyncFunSuite:
 
   private def run[A](effect: ZIO[Any, Throwable, A]): Future[A] =
     // Not a measure of anything: a hang fails its test, not the whole run.
-    val bounded = effect.timeoutFail(new RuntimeException("the test did not finish"))(60.seconds)
+    val bounded = effect.disconnect.timeoutFail(new RuntimeException("the test did not finish"))(60.seconds)
     Unsafe.unsafe(implicit unsafe => Runtime.default.unsafe.runToFuture(bounded))
 
   // ---- the endpoint ----
@@ -118,6 +118,7 @@ class WebhooksSpec extends AsyncFunSuite:
       val active: Ref[Int],
       val refusal: Ref[Option[Throwable]],
       val defect: Ref[Boolean],
+      val messy: Ref[Boolean],
       val start: Ref[EventFeed[HookData]]
   ):
     def emit(update: Update): UIO[Unit] = queue.offer(Some(Right(update))).unit
@@ -131,7 +132,8 @@ class WebhooksSpec extends AsyncFunSuite:
           _ <- refusal.get.flatMap(ZIO.foreachDiscard(_)(ZIO.fail(_)))
           _ <- opened.offer((request.cursor, ctx.principal))
           _ <- ZIO.acquireRelease(active.update(_ + 1))(_ =>
-            closed.update(_ + 1) *> active.update(_ - 1)
+            closed.update(_ + 1) *> active.update(_ - 1) *>
+              ZIO.die(new RuntimeException("cleanup")).whenZIO(messy.get)
           )
           feed <- start.get
         yield feed.copy(updates =
@@ -147,8 +149,9 @@ class WebhooksSpec extends AsyncFunSuite:
       active <- Ref.make(0)
       refusal <- Ref.make(Option.empty[Throwable])
       defect <- Ref.make(false)
+      messy <- Ref.make(false)
       start <- Ref.make(EventFeed[HookData](cursor, ZStream.empty, truncated))
-    yield new Source(queue, opened, closed, active, refusal, defect, start)
+    yield new Source(queue, opened, closed, active, refusal, defect, messy, start)
 
   private def happened(id: String, cursor: Option[String] = None): Update =
     EventUpdate.Event(EventOccurrence(id, Instant.EPOCH, HookData(id), cursor = cursor))
@@ -1061,6 +1064,59 @@ class WebhooksSpec extends AsyncFunSuite:
       _ <- from.emit(happened("e1", Some("c1")))
       call <- to.next
     yield assert(call.text("eventId") == "e1"))
+  }
+
+  test("a source whose cleanup throws is opened again, and costs no slot") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event), _.withMaxSubscriptions(1, 1))
+      _ <- from.messy.set(true)
+      _ <- to.echo.set(false)
+      refused <- ZIO.foreach(List(1, 2)) { _ =>
+        c.subscribe().forkDaemon.flatMap(reply => to.next.flatMap(_.answer(404)) *> reply.join)
+      }
+      _ <- to.echo.set(true)
+      subscribed <- c.subscribe()
+      refreshed <- c.subscribe()
+      _ <- from.opened.takeAll
+      _ <- from.end
+      _ <- c.quiet(1.second)
+      _ <- from.opened.take
+      _ <- from.emit(happened("e1", Some("c1")))
+      call <- to.next
+      _ <- c.unsubscribe()
+      again <- c.subscribe()
+    yield
+      assert(refused.map(code) == List(-32027, -32027))
+      assert(List(subscribed, refreshed, again).forall(ok(_, "id") != Json.Null))
+      assert(call.text("eventId") == "e1"))
+  }
+
+  test("a store that does not answer has failed, and holds nothing up") {
+    run(for
+      to <- endpoint
+      from <- source()
+      hangs <- Ref.make(false)
+      store = new WebhookStore:
+        def load: Task[List[StoredWebhook]] = ZIO.succeed(Nil)
+        def save(webhook: StoredWebhook): Task[Unit] = ZIO.never.whenZIO(hangs.get).unit
+        def delete(id: String): Task[Unit] = ZIO.never.whenZIO(hangs.get).unit
+      c <- client(to, List(from.event), _.withStore(store))
+      _ <- c.subscribe()
+      _ <- hangs.set(true)
+      calls = List(c.subscribe(secret = secret(2)), c.unsubscribe())
+      failed <- ZIO.foreach(calls)(call =>
+        call.forkDaemon.flatMap(reply => c.quiet(10.seconds) *> reply.join)
+      )
+      _ <- from.emit(happened("e1"))
+      call <- to.next
+      _ <- hangs.set(false)
+      _ <- c.unsubscribe()
+    yield
+      assert(failed.map(code) == List(-32603, -32603))
+      // The refresh failed as a whole: the old secret still signs.
+      assert(call.signedBy(Secret)))
   }
 
   test("a stored subscription that no longer fits is ended, an expired one dropped") {

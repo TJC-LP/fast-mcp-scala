@@ -12,6 +12,8 @@ import zio.json.ast.Json
   * ([[WebhookSettings.withTtl]]). Every subscription is written when it is created and at each
   * refresh, and all of them are read once when the server starts.
   *
+  * `save` and `delete` have ten seconds to answer; after that they count as failed.
+  *
   * One running server owns a store. Two that share one both deliver every event.
   *
   * A stored subscription contains the client's signing secret: protect it like a credential.
