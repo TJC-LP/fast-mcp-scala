@@ -12,7 +12,8 @@ import zio.json.ast.Json
   * ([[WebhookSettings.withTtl]]). Every subscription is written when it is created and at each
   * refresh, and all of them are read once when the server starts.
   *
-  * `save` and `delete` have ten seconds to answer; after that they count as failed.
+  * `save` and `delete` have ten seconds to answer; after that they are interrupted and count as
+  * failed. The next write for the same id waits until that one has ended.
   *
   * One running server owns a store. Two that share one both deliver every event.
   *

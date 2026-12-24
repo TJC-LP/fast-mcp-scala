@@ -47,6 +47,9 @@ private[fastmcp] final class WebhookSubscriptions[R](
   private val verified = new AtomicReference(Map.empty[(String, String), Long])
   private val challenges = new AtomicReference(Map.empty[String, List[Long]])
   private val locks = new KeyedLock[String]
+
+  /** The last write to the store for an id, while it is under way. */
+  private val writes = new AtomicReference(Map.empty[String, Promise[Nothing, Unit]])
   private val verifying = new KeyedLock[(String, String)]
   // Ends subscriptions, tells their endpoints, resumes stored ones.
   private val background = new FiberBag
@@ -343,7 +346,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
     yield Json.Obj()
 
   private def deleteStored(id: String): IO[McpError, Unit] =
-    ZIO.foreachDiscard(settings.store)(s => written(s.delete(id))).catchAll(storeFailed)
+    ZIO.foreachDiscard(settings.store)(s => written(id)(s.delete(id))).catchAll(storeFailed)
 
   private def noteEnd(id: String): Unit =
     val _ = ended.updateAndGet(_.map(_ + id))
@@ -656,7 +659,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
   private def save(key: SubscriptionKey, secret: String, grant: Grant): IO[McpError, Unit] =
     ZIO
       .foreachDiscard(settings.store)(store =>
-        written(
+        written(key.id)(
           store.save(
             StoredWebhook(
               key.id,
@@ -674,7 +677,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   private def forget(id: String): UIO[Unit] =
     ZIO.foreachDiscard(settings.store)(store =>
-      written(store.delete(id))
+      written(id)(store.delete(id))
         .catchAll(error => ZIO.logError(s"webhook $id is still in the store: $error"))
     )
 
@@ -693,10 +696,36 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   /** A write to the store. It is awaited where nothing may be interrupted, and with the lock of its
     * subscription held, so it has a limit: a store that hangs is one that failed.
+    *
+    * What was given up may still happen. The writes for one id are therefore made one after the
+    * other, each when the one before has really ended: a save that comes late is still followed by
+    * the delete that was to undo it.
     */
-  private def written(effect: => zio.Task[Unit]): zio.Task[Unit] =
+  private def written(id: String)(effect: => zio.Task[Unit]): zio.Task[Unit] =
+    ZIO
+      .uninterruptible(
+        for
+          ended <- Promise.make[Nothing, Unit]
+          answer <- Promise.make[Throwable, Unit]
+          before <- ZIO.succeed(writes.getAndUpdate(_.updated(id, ended)).get(id))
+          write =
+            for
+              _ <- ZIO.foreachDiscard(before)(_.await)
+              running <- guarded(effect).interruptible.fork
+              result <- withinLimit(running.await).flatMap(ZIO.done(_)).sandbox.either
+              _ <- answer.done(result.fold(cause => Exit.fail(cause.squash), Exit.succeed(_)))
+              _ <- running.interrupt
+              _ = writes.updateAndGet(all => if all.get(id).contains(ended) then all - id else all)
+              _ <- ended.succeed(())
+            yield ()
+          _ <- write.forkDaemon
+        yield ZIO.foreachDiscard(before)(earlier => withinLimit(earlier.await)) *> answer.await
+      )
+      .flatten
+
+  private def withinLimit[A](effect: zio.Task[A]): zio.Task[A] =
     // Both sides can be interrupted wherever this runs: the one that loses is waited for.
-    guarded(effect).disconnect.interruptible.raceFirst(
+    effect.interruptible.raceFirst(
       (clock.sleep(StoreTimeout) *>
         ZIO.fail(
           new java.io.IOException(s"no answer within ${StoreTimeout.toSeconds} s")

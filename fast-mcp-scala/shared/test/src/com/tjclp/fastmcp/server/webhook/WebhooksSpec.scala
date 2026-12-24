@@ -200,6 +200,10 @@ class WebhooksSpec extends AsyncFunSuite:
 
     def quiet(duration: Duration): UIO[Unit] = clock.awaitSleeping(duration) *> clock.advance(duration)
 
+    /** The reply to a call that waits for a store: ten seconds pass as often as it needs them. */
+    def waitedFor(reply: Fiber[Nothing, Json]): Task[Json] =
+      reply.join.raceFirst(quiet(10.seconds).forever)
+
   private def client(
       to: Endpoint,
       events: List[McpEvent[?, ?, Any]],
@@ -1107,7 +1111,7 @@ class WebhooksSpec extends AsyncFunSuite:
       _ <- hangs.set(true)
       calls = List(c.subscribe(secret = secret(2)), c.unsubscribe())
       failed <- ZIO.foreach(calls)(call =>
-        call.forkDaemon.flatMap(reply => c.quiet(10.seconds) *> reply.join)
+        call.forkDaemon.flatMap(c.waitedFor)
       )
       _ <- from.emit(happened("e1"))
       call <- to.next
@@ -1117,6 +1121,29 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(failed.map(code) == List(-32603, -32603))
       // The refresh failed as a whole: the old secret still signs.
       assert(call.signedBy(Secret)))
+  }
+
+  test("a save that comes after its limit is still undone") {
+    run(for
+      to <- endpoint
+      from <- source()
+      begun <- Promise.make[Nothing, Unit]
+      late <- Promise.make[Nothing, Unit]
+      done <- Ref.make(List.empty[String])
+      store = new WebhookStore:
+        def load: Task[List[StoredWebhook]] = ZIO.succeed(Nil)
+        def save(webhook: StoredWebhook): Task[Unit] =
+          (begun.succeed(()) *> late.await *> done.update(_ :+ "save")).uninterruptible
+        def delete(id: String): Task[Unit] = done.update(_ :+ "delete")
+      c <- client(to, List(from.event), _.withStore(store))
+      refused <- c.subscribe().forkDaemon.flatMap(begun.await *> c.waitedFor(_))
+      before <- done.get
+      _ <- late.succeed(())
+      _ <- Eventually.holds("the delete after the save")(done.get.map(_.size == 2))
+      after <- done.get
+    yield
+      assert(code(refused) == -32603)
+      assert(before.isEmpty && after == List("save", "delete")))
   }
 
   test("a stored subscription that no longer fits is ended, an expired one dropped") {
