@@ -50,6 +50,9 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   /** The last write to the store for an id, while it is under way. */
   private val writes = new AtomicReference(Map.empty[String, Promise[Nothing, Unit]])
+
+  /** What a client ended and the store would not delete. */
+  private val undeleted = new AtomicReference(Set.empty[String])
   private val verifying = new KeyedLock[(String, String)]
   // Ends subscriptions, tells their endpoints, resumes stored ones.
   private val background = new FiberBag
@@ -333,13 +336,20 @@ private[fastmcp] final class WebhookSubscriptions[R](
         ZIO
           .suspendSucceed(subscriptions.get().get(key.id) match
             // It may be one that is not resumed yet; the store does not say whether it had it.
-            case None if ended.get().isDefined =>
-              deleteStored(key.id) *> ZIO.succeed(noteEnd(key.id))
+            // Or one that ended, and is still in the store.
+            case None if ended.get().isDefined || undeleted.get().contains(key.id) =>
+              deleteStored(key.id) *> ZIO.succeed {
+                noteEnd(key.id)
+                val _ = undeleted.updateAndGet(_ - key.id)
+              }
             case None =>
               ZIO.fail(McpError.notFound("No such subscription", Some("subscription")))
             case Some(live) =>
-              // Deleted first: a subscription that cannot be deleted would come back.
-              deleteStored(key.id) *> close(live)
+              // Whatever the store does, nothing more is delivered. The client hears of a failure,
+              // since the subscription would be back after a restart, and may try again.
+              close(live) *> deleteStored(key.id).tapError(_ =>
+                ZIO.succeed(undeleted.updateAndGet(_ + key.id))
+              )
           )
           .uninterruptible
       )

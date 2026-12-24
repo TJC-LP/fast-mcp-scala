@@ -1097,30 +1097,41 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(call.text("eventId") == "e1"))
   }
 
-  test("a store that does not answer has failed, and holds nothing up") {
+  test("a store that does not answer has failed, and unsubscribing stops delivery all the same") {
     run(for
       to <- endpoint
       from <- source()
       hangs <- Ref.make(false)
+      released <- Promise.make[Nothing, Unit]
+      deleted <- Ref.make(0)
       store = new WebhookStore:
         def load: Task[List[StoredWebhook]] = ZIO.succeed(Nil)
-        def save(webhook: StoredWebhook): Task[Unit] = ZIO.never.whenZIO(hangs.get).unit
-        def delete(id: String): Task[Unit] = ZIO.never.whenZIO(hangs.get).unit
+        // As a blocking driver does: it cannot be interrupted, and what comes after it waits.
+        def save(webhook: StoredWebhook): Task[Unit] =
+          released.await.uninterruptible.whenZIO(hangs.get).unit
+        def delete(id: String): Task[Unit] = deleted.update(_ + 1)
       c <- client(to, List(from.event), _.withStore(store))
       _ <- c.subscribe()
       _ <- hangs.set(true)
-      calls = List(c.subscribe(secret = secret(2)), c.unsubscribe())
-      failed <- ZIO.foreach(calls)(call =>
-        call.forkDaemon.flatMap(c.waitedFor)
-      )
+      refresh <- c.subscribe(secret = secret(2)).forkDaemon.flatMap(c.waitedFor)
       _ <- from.emit(happened("e1"))
       call <- to.next
-      _ <- hangs.set(false)
-      _ <- c.unsubscribe()
+      _ <- call.answer(200)
+      unsubscribed <- c.unsubscribe().forkDaemon.flatMap(c.waitedFor)
+      active <- from.active.get
+      early <- deleted.get
+      _ <- released.succeed(())
+      // The delete that was given up is still made.
+      _ <- Eventually.holds("the delete")(deleted.get.map(_ == 1))
+      again <- c.unsubscribe()
+      late <- deleted.get
+      gone <- c.unsubscribe()
     yield
-      assert(failed.map(code) == List(-32603, -32603))
+      assert(code(refresh) == -32603 && code(unsubscribed) == -32603)
       // The refresh failed as a whole: the old secret still signs.
-      assert(call.signedBy(Secret)))
+      assert(call.signedBy(Secret))
+      assert(active == 0 && early == 0)
+      assert(at(again, "result") != Json.Null && late == 2 && code(gone) == -32023))
   }
 
   test("a save that comes after its limit is still undone") {
