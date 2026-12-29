@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 import zio.*
 import zio.stream.*
 
-import com.tjclp.fastmcp.server.transport.HttpRequestGuards
+import com.tjclp.fastmcp.server.transport.{HostGuard, HttpRequestGuards}
 import com.tjclp.fastmcp.server.transport.http.Http1.{Framing, Head, Rejection, Version}
 
 /** A minimal HTTP/1.1 + SSE server over `java.net.ServerSocket`, sufficient for MCP streamable HTTP
@@ -190,6 +190,18 @@ private[fastmcp] object SocketHttpServer:
   private def debugLog(message: => String): Unit =
     if debug then java.lang.System.err.println(s"[fastmcp-http] $message")
 
+  /** The address to bind for `host`, an IPv6 literal with or without brackets. A host that does not
+    * resolve is an error here: Scala Native would bind every interface instead, a bracketed literal
+    * included.
+    */
+  private[fastmcp] def bindAddress(host: String, port: Int): InetSocketAddress =
+    val bare =
+      if host.startsWith("[") && host.endsWith("]") then host.drop(1).dropRight(1) else host
+    val address = new InetSocketAddress(bare, port)
+    if Option(address.getAddress).isEmpty then
+      throw new SocketException(s"Cannot resolve the bind address '$host'")
+    address
+
   /** Bind `host:port` (port `0` picks a free port — see the returned [[Bound]]) and fork the accept
     * loop into the enclosing `Scope`. Closing the scope closes the listener and every open
     * connection, which ends their threads and interrupts whatever handler fiber each was waiting
@@ -216,7 +228,7 @@ private[fastmcp] object SocketHttpServer:
         ZIO.attemptBlocking {
           val server = new ServerSocket()
           server.setReuseAddress(true)
-          server.bind(new InetSocketAddress(host, port), Backlog)
+          server.bind(bindAddress(host, port), Backlog)
           server.setSoTimeout(AcceptPollMs)
           config.keepAlive.listening(server.getLocalPort, config.writeStallTimeoutMs)
           new Listener[R](server, runtime, executor, app, config)
@@ -491,6 +503,10 @@ private[fastmcp] object SocketHttpServer:
     /** The TCP peer address — the default owner key for bearer-task buckets. */
     private val peer: Option[String] = Option(socket.getInetAddress).map(_.getHostAddress)
 
+    /** Whether the client connected to a loopback address, for the Host/Origin guard. */
+    private val onLoopback: Boolean =
+      Option(socket.getLocalAddress).exists(a => HostGuard.isLoopbackAddress(a.getHostAddress))
+
     /** The signal this thread is currently parked on, for [[wake]]. */
     @volatile private var parkedOn: Option[Signal[?]] = None
 
@@ -552,7 +568,7 @@ private[fastmcp] object SocketHttpServer:
           case Left(rejection) => reject(rejection)
           case Right(None) => false // clean EOF between requests
           case Right(Some(headBytes)) =>
-            Http1.parseHead(headBytes) match
+            Http1.parseHead(headBytes).flatMap(Http1.requireHost) match
               case Left(rejection) => reject(rejection)
               case Right(head) => dispatch(head)
       finally input.endRequest()
@@ -571,7 +587,8 @@ private[fastmcp] object SocketHttpServer:
               head.headerJoined,
               NoBody,
               peer,
-              () => head.headerNames
+              () => head.headerNames,
+              onLoopback
             )
           admit(request) match
             case Some(reply) =>

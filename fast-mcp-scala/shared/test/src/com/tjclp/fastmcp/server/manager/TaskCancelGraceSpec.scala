@@ -212,6 +212,78 @@ class TaskCancelGraceSpec extends AsyncFunSuite:
     )
   }
 
+  /** Ends a running task that does not stop: how, and the TTL to create it with. */
+  private val endings: List[(String, Option[Long], (TaskManager[Any], ManualClock, String) => UIO[Any])] =
+    List(
+      ("tasks/cancel", None, (tm, _, id) => tm.cancel(id, Session)),
+      (
+        "the TTL sweep",
+        Some(1_000L),
+        // See the test above for why the sweeper must be asleep first.
+        (_, clock, _) => clock.awaitSleeping(250.millis) *> clock.advance(2.seconds)
+      ),
+      ("session release", None, (tm, _, _) => tm.releaseScope(TaskScope.session("s1"))),
+      ("shutdown", None, (tm, _, _) => tm.shutdown)
+    )
+
+  for (ending, ttl, end) <- endings do
+    test(s"$ending: a body that is still running stays charged for its request until it returns") {
+      val requestBytes = 600L
+      run(
+        for
+          ids <- Ref.make(0)
+          clock = new ManualClock
+          tm = TaskManager.makeUnsafe[Any](
+            TaskSettings(
+              enabled = true,
+              sweepIntervalMs = 250L,
+              cancelGraceMs = 0L,
+              maxRequestBytes = 1_000L,
+              maxResultBytes = 1_000L,
+              maxBytesPerOwner = 1_000L,
+              maxBytesTotal = 1_500L
+            ),
+            ids.updateAndGet(_ + 1).map(n => s"task-$n"),
+            _ => ZIO.unit,
+            clock
+          )
+          started <- Promise.make[Nothing, Unit]
+          release <- Promise.make[Nothing, Unit]
+          scope = TaskScope.session("s1")
+          create = (owner: TaskScope, ttlMs: Option[Long], body: ZIO[Any, Throwable, Any]) =>
+            tm.createSized(owner, ttlMs, requestBytes, body, _ => ZIO.unit)
+          first <- create(scope, ttl, synchronousBody(started, release, "late"))
+          _ <- started.await
+          _ <- end(tm, clock, first.task.taskId)
+          ended <- Eventually("the task is no longer a running one")(tm.stats)(_.lingering == 1)
+          sameOwner <- create(scope, None, ZIO.never).exit
+          // The pool has room for one more request, not for two.
+          other <- create(TaskScope.session("s2"), None, ZIO.never).exit
+          third <- create(TaskScope.session("s3"), None, ZIO.never).exit
+          _ <- tm.releaseScope(TaskScope.session("s2"))
+          _ <- release.succeed(())
+          after <- Eventually("the body's fiber has ended")(tm.stats)(_.lingering == 0)
+          admitted <- create(scope, None, ZIO.never).exit
+          _ <- tm.shutdown
+          empty <- Eventually("every body has ended")(tm.stats)(_.lingering == 0)
+        yield
+          def refusedFor(exit: Exit[Throwable, Any], setting: String): Boolean =
+            exit.causeOption.flatMap(_.failureOption).exists {
+              case e: TaskByteBudgetExceeded => e.setting == setting
+              case _ => false
+            }
+          assert(ended.perOwner(scope.ownerKey).bytes == requestBytes, ended)
+          assert(ended.perPool(PoolKind.Session).bytes == requestBytes, ended)
+          assert(refusedFor(sameOwner, "maxBytesPerOwner"), sameOwner)
+          assert(other.isSuccess, other)
+          assert(refusedFor(third, "maxBytesTotal"), third)
+          assert(after.perPool.values.map(_.bytes).sum == 0L, after)
+          assert(after.perOwner.values.map(_.bytes).sum == 0L, after)
+          assert(admitted.isSuccess, admitted)
+          assert(empty.perOwner.isEmpty && empty.perPool.isEmpty, empty)
+      )
+    }
+
   test("a body that does not stop: the cancel is answered when the grace has passed, not before") {
     run(
       for
@@ -258,10 +330,12 @@ class TaskCancelGraceSpec extends AsyncFunSuite:
         assert(cancelledError(waited), s"a parked tasks/result waiter got $waited")
         assert(shown.map(_.status).contains(TaskStatus.Cancelled))
         assert(cancelledError(after))
-        // The entry is a stored result like any other: not running, no fiber, no request charge.
+        // The entry is a stored result like any other: not running, no fiber.
         assert(stats.running == 0 && stats.total == 1 && stats.heldFibers == 0)
         assert(running.perPool.values.map(_.bytes).sum == 1024L)
-        assert(stats.perPool.values.map(_.bytes).sum == 0L)
+        // The body still holds the request, so its charge stays until the body has returned.
+        assert(stats.perPool.values.map(_.bytes).sum == 1024L)
+        assert(lateStats.perPool.values.map(_.bytes).sum == 0L)
         assert(told == List(TaskStatus.Cancelled))
         // What the body returned is dropped: same status, same answer, no second notification.
         assert(lateShown.map(_.status).contains(TaskStatus.Cancelled))

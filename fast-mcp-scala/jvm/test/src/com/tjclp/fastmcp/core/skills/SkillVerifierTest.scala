@@ -140,3 +140,45 @@ class SkillVerifierTest extends AnyFunSuite with Matchers:
     held.sameContentSet(added.entry) shouldBe false
     held.sameContentSet(snap.entry.copy(resources = SkillResources.Dynamic)) shouldBe false
   }
+
+  test("an entry that lists a file twice has no approval key, equals nothing and verifies nothing") {
+    val uri = "skill://acme/billing/refunds/references/policy.md"
+    val (reviewed, swapped) = (utf8("reviewed"), utf8("swapped!"))
+    val others = snap.entry.resources.staticEntries.filterNot(_.uri == uri)
+    def listing(versions: Array[Byte]*): Skill =
+      val listed = versions.map(b => SkillResource(uri, jdkDigest(b), b.length.toLong)).toList
+      snap.entry.copy(resources = SkillResources.Static(others ++ listed))
+    val (one, other) = (listing(reviewed, swapped), listing(swapped, reviewed))
+    for entry <- List(one, other) do
+      val twice = HeldEntry("docs-server", entry)
+      twice.approvalKey shouldBe None
+      twice.sameContentSet(one) shouldBe false
+      twice.sameContentSet(other) shouldBe false
+      for bytes <- List(reviewed, swapped) do
+        SkillVerifier.verifyFile(twice, uri, bytes) should matchPattern {
+          case VerificationOutcome.Failed(VerificationFailure.InvalidEntry(_, _)) =>
+        }
+      SkillVerifier.verifySkillMd(twice, utf8(refundsMarkdown)).isVerified shouldBe false
+    HeldEntry("docs-server", listing(reviewed)).sameContentSet(one) shouldBe false
+  }
+
+  test("a refreshed entry of another skill, or an invalid one, is not the same content set") {
+    val root = "skill://acme/billing/refunds"
+    val nested = SkillResource(s"$root/refunds/SKILL.md", jdkDigest(utf8("nested")), 6L)
+    val parent = snap.entry.copy(resources =
+      SkillResources.Static(snap.entry.resources.staticEntries :+ nested)
+    )
+    val holding = HeldEntry("docs-server", parent)
+    holding.sameContentSet(parent) shouldBe true
+    holding.sameContentSet(parent.copy(uri = nested.uri)) shouldBe false
+    // The nested entry put into the parent's identity: still not the parent.
+    holding.copy(entry = parent.copy(uri = nested.uri)).sameContentSet(parent) shouldBe false
+    holding.sameContentSet(
+      parent.copy(frontmatter = fm("name" -> Json.Str("other"), "description" -> Json.Str("d")))
+    ) shouldBe false
+    // More files than the interoperability limit: the host's choice, not a different skill.
+    val large = parent.copy(resources =
+      SkillResources.Static(parent.resources.staticEntries ++ List.tabulate(600)(i => SkillResource(s"$root/f$i", nested.digest, 1L)))
+    )
+    HeldEntry("docs-server", large).sameContentSet(large) shouldBe true
+  }

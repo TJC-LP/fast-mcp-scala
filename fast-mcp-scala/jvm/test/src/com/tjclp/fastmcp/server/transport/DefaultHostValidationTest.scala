@@ -74,7 +74,7 @@ class DefaultHostValidationTest extends AnyFunSuite with Matchers:
     do withClue(s"Host: $host")(post(routes, "host" -> host) shouldBe 403)
   }
 
-  test("default settings: loopback Hosts on any port pass, as does an absent Host") {
+  test("default settings: loopback Hosts on any port pass; an absent Host does not") {
     val routes = routesFor(defaults)
     for host <- List(
         "127.0.0.1:8000",
@@ -85,7 +85,7 @@ class DefaultHostValidationTest extends AnyFunSuite with Matchers:
         "[::1]:8000"
       )
     do withClue(s"Host: $host")(post(routes, "host" -> host) shouldBe 200)
-    post(routes) shouldBe 200
+    post(routes) shouldBe 403
   }
 
   test("default settings: a present Origin must be same-origin with the request's Host") {
@@ -121,6 +121,9 @@ class DefaultHostValidationTest extends AnyFunSuite with Matchers:
     // A loopback Host reaches the session lookup (unknown session → 404), not the guard.
     val local = List("host" -> "localhost:8000", "mcp-session-id" -> "whatever")
     send(routes, Request.delete(URL(Path.root / "mcp")), local*) shouldBe 404
+    // No Host is refused like a foreign one.
+    send(routes, Request.get(URL(Path.root / "mcp"))) shouldBe 403
+    send(routes, Request.delete(URL(Path.root / "mcp"))) shouldBe 403
   }
 
   test("default settings on other loopback bind addresses are guarded too") {

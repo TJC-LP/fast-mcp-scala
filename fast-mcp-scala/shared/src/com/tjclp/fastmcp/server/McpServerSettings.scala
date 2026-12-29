@@ -14,13 +14,13 @@ import com.tjclp.fastmcp.core.Tasks
   * adapter — where all clients share one session identity — legacy task requests are refused with
   * `-32601`.
   *
-  * Store bounds. Every task is charged to an OWNER (the legacy protocol session id, or the modern
-  * client key derived by `ownerKey`) and to a POOL (legacy-session tasks and modern bearer tasks
-  * are counted separately, so a flood of freely minted legacy sessions can never starve bearer
-  * clients and vice versa). Running caps reject; stored caps first evict the oldest completed entry
-  * older than `minResultRetentionMs` and reject only when nothing is evictable. A legacy session's
-  * tasks are released (running ones interrupted) when the transport terminates the session
-  * (`DELETE`, idle eviction).
+  * Store bounds. Every task is charged to an OWNER (the client key derived by `ownerKey`, by
+  * default the peer address, however many legacy sessions that client opens) and to a POOL
+  * (legacy-session tasks and modern bearer tasks are counted separately, so legacy traffic can
+  * never starve bearer clients and vice versa). Running caps reject; stored caps first evict the
+  * oldest completed entry older than `minResultRetentionMs` and reject only when nothing is
+  * evictable. A legacy session's tasks are released (running ones interrupted) when the transport
+  * terminates the session (`DELETE`, idle eviction).
   *
   * @param enabled
   *   Master switch. When false, `tasks` capability is not advertised and `params.task` is ignored.
@@ -31,9 +31,9 @@ import com.tjclp.fastmcp.core.Tasks
   * @param pollIntervalMs
   *   `pollInterval` value advertised back to clients in `tasks/get` responses.
   * @param maxConcurrentPerSession
-  *   Running (non-terminal) tasks per OWNER: the legacy protocol session id, or the modern client
-  *   key derived by `ownerKey`; keyless modern requests share one anonymous bucket under this same
-  *   limit. Exceeding it is the caller's own fault: `-32602`.
+  *   Running (non-terminal) tasks per OWNER, the client key derived by `ownerKey`, in each pool.
+  *   Keyless modern requests share one anonymous bucket under this same limit; a keyless legacy
+  *   session (stdio) is an owner of its own. Exceeding it is the caller's own fault: `-32602`.
   * @param maxConcurrentTotal
   *   Ceiling on running tasks per POOL (legacy-session pool and modern-bearer pool, counted
   *   separately). Must be >= the per-owner cap and should be well above it — equal values let one
@@ -42,8 +42,8 @@ import com.tjclp.fastmcp.core.Tasks
   *   peer addresses (16 at the defaults) can still hold a pool at its ceiling (or, via
   *   `maxStoredTotal`, keep it full of fresh stored entries inside the retention grace), answering
   *   `-32003` to everyone else until its traffic stops; pair the peer-address key with edge rate
-  *   limiting / per-IP connection limits, or use `TaskOwnerKey.Custom` with an authenticated
-  *   principal.
+  *   limiting / per-IP connection limits, or use `TaskOwnerKey.CustomWithHeaders` with an
+  *   authenticated principal.
   * @param maxStoredPerOwner
   *   Stored entries per owner, terminal included. At the cap the owner's oldest terminal entry
   *   older than `minResultRetentionMs` is evicted to admit the new task (its result becomes
@@ -62,11 +62,12 @@ import com.tjclp.fastmcp.core.Tasks
   *   Upper bound on the single TTL sweeper's sleep; a TTL is honoured within this slack. Expiry and
   *   the retention grace are measured on the monotonic clock (wire timestamps stay wall-clock).
   * @param ownerKey
-  *   How modern bearer tasks are bucketed per client. `Transport` (default) uses the
-  *   transport-supplied `Session.clientKey` (the peer address on the shipped HTTP backends; `None`
-  *   -> one anonymous bucket). `Custom(f)` lets an operator behind an authenticating proxy derive a
-  *   key; `_meta`/`clientInfo` are client-controlled and must not be used as a key unless the proxy
-  *   rewrites them.
+  *   How tasks are bucketed per client, legacy and modern. `Transport` (default) uses the
+  *   transport-supplied `Session.clientKey` (the peer address on the shipped HTTP backends). Behind
+  *   an authenticating proxy, where all clients share the proxy's address, `CustomWithHeaders(f)`
+  *   derives the key from a header the proxy sets (listed in `contextHeaders`). `Custom(f)` sees no
+  *   header; `_meta`/`clientInfo` are client-controlled and must not be used as a key unless the
+  *   proxy rewrites them.
   * @param maxRequestBytes
   *   Byte budget for what ONE running task keeps of the request that created it: the `tools/call`
   *   params (arguments, `_meta`, `inputResponses`, `requestState`), the decoded client capabilities
@@ -82,11 +83,12 @@ import com.tjclp.fastmcp.core.Tasks
   *   Byte budget for ONE stored result (or stored failure). A task whose result is larger ends
   *   `failed` with a message naming this setting and the result is not kept. Default 8 MiB.
   * @param maxBytesPerOwner
-  *   Byte budget for everything the store holds for one owner: the request of each running task
-  *   plus each stored result. A create that does not fit evicts the owner's oldest results older
-  *   than `minResultRetentionMs` and is otherwise refused with `-32003`; a finishing task whose
-  *   result does not fit evicts the same way and otherwise ends `failed` with its result discarded.
-  *   Must be >= `maxRequestBytes` and >= `maxResultBytes`. Default 16 MiB.
+  *   Byte budget for everything the store holds for one owner: the request of each task whose body
+  *   is still running, also after the task was cancelled or removed, plus each stored result. A
+  *   create that does not fit evicts the owner's oldest results older than `minResultRetentionMs`
+  *   and is otherwise refused with `-32003`; a finishing task whose result does not fit evicts the
+  *   same way and otherwise ends `failed` with its result discarded. Must be >= `maxRequestBytes`
+  *   and >= `maxResultBytes`. Default 16 MiB.
   * @param maxBytesTotal
   *   The same budget per POOL (legacy-session tasks and modern bearer tasks are counted
   *   separately), with the stored-cap eviction order: the creating owner's own stale results first,
@@ -451,9 +453,9 @@ object ConnectionSettings:
 /** Settings for an MCP server. HTTP-specific fields (`host`, `port`, `httpEndpoint`, `stateless`,
   * `keepAliveInterval`, `sessionIdleTimeout`, `disallowDelete`, `allowedHosts`, `allowedOrigins`,
   * `maxRequestBodyBytes`, `maxSessions`, `contextHeaders`, `dnsRebindingProtection`,
-  * `sseRetryInterval`, `httpRoutes`, `connections`) are ignored under stdio transports;
-  * `stdioDrainTimeout` applies to stdio only. `limits`, `tasks` and `validateToolInput` apply on
-  * every transport.
+  * `sseRetryInterval`, `httpRoutes`, `sessionPrincipal`, `connections`) are ignored under stdio
+  * transports; `stdioDrainTimeout` applies to stdio only. `limits`, `tasks` and `validateToolInput`
+  * apply on every transport.
   */
 case class McpServerSettings(
     // Spec: HTTP servers SHOULD bind to localhost by default (DNS-rebinding surface). Deployments
@@ -496,8 +498,10 @@ case class McpServerSettings(
     // `None` (default) = AUTOMATIC. When `host` is a loopback bind address (`127.0.0.0/8`, `::1`,
     // `localhost`) the guard is ON with the loopback names `localhost`, `127.0.0.1`, `[::1]` and
     // the bound address itself, on any port. On any other bind address (`0.0.0.0`, a LAN address,
-    // a host name) nothing can be inferred, so the guard is off and `runHttp()` logs a WARN at
-    // startup until an allow-list is set here or in `allowedOrigins`.
+    // a host name) nothing can be inferred for clients elsewhere, so only a request that arrives
+    // on a loopback address is held to those names, and `runHttp()` logs a WARN at startup until an
+    // allow-list is set here or in `allowedOrigins`. A reverse proxy on the same machine arrives
+    // on loopback: list the name it forwards here.
     //
     // `Some(names)` = exactly these names, whatever the bind address: a request whose `Host`
     // hostname (port ignored; a verbatim `host:port` entry also matches) is not listed is refused
@@ -510,7 +514,7 @@ case class McpServerSettings(
     // default port per scheme): it must appear in `allowedOrigins`, or its hostname must be an
     // allowed `Host` name AND its host:port must equal the request's `Host` authority. `null`,
     // empty, malformed, cross-port and cross-scheme-default-port origins are refused; an absent
-    // `Host`/`Origin` passes (not the browser threat this guards). To turn the guard off, see
+    // `Origin` passes, an absent `Host` does not. To turn the guard off, see
     // `dnsRebindingProtection`.
     allowedHosts: Option[Set[String]] = None,
     // Explicit browser origins (`https://app.example.com`, `http://localhost:5173`) admitted in
@@ -624,6 +628,29 @@ case class McpServerSettings(
     // Optional io.modelcontextprotocol/events extension: heartbeats and caps of push streams, and
     // `listChanged`. Event types are registered with `McpServer.event`. See [[EventSettings]].
     events: EventSettings = EventSettings(),
+    // Names of tools (and event types) whose `inputSchema` may declare constraints the server does not enforce
+    // (`pattern`, `format`, `uniqueItems`, a `$ref` that leads nowhere, ...). When the server
+    // starts it logs one WARN for every other such tool, because clients are told of the constraint
+    // and the handler receives values that break it. List a tool here once its handler or decoder
+    // checks what the schema only advertises. See `McpServer.toolInputValidation`.
+    acknowledgedUnenforcedSchemas: Set[String] = Set.empty,
+    // What a client reads when a tool fails with an exception. `false` (default): the exception's
+    // message, from which a model can often correct its call. `true`: the fixed text "Tool '<name>'
+    // failed", for tools whose exceptions may name paths, hosts or statements. Either way an
+    // `McpError`, an error with an `McpErrorCarrier` form and a refusal of the call's arguments keep
+    // their message, an exception without a message gives the fixed text, and the exception is in the
+    // server's log. Prompts, resources, completions, skill providers, extensions and event sources
+    // always answer with a fixed text.
+    maskToolErrors: Boolean = false,
+    // Legacy HTTP sessions only: who is calling, named from the request's `contextHeaders` (the
+    // context the function gets holds those headers and nothing else), as `WebhookSettings` does:
+    // `Some(ctx => ZIO.succeed(ctx.header("x-forwarded-user")))`. `None` (default): a session id
+    // alone grants access to its session. When set, a session belongs to the caller named at its
+    // `initialize`, and any other caller that presents its id gets the answer an unknown id gets,
+    // on every method, without touching the session. Name a stable identity, not a token that is
+    // renewed. A caller the function does not name (`None`, an empty string, a failure) is refused.
+    // The function runs for every request of the session adapter. Requires `contextHeaders`.
+    sessionPrincipal: Option[McpContext => zio.Task[Option[String]]] = None,
     // HTTP only: idle, request-read and stalled-write timeouts, and the connection ceiling. See
     // [[ConnectionSettings]].
     connections: ConnectionSettings = ConnectionSettings()
@@ -651,8 +678,8 @@ case class McpServerSettings(
   private[fastmcp] lazy val hostGuardPolicy: transport.HostGuard.Policy =
     transport.HostGuard.policy(this)
 
-  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events` and
-  // `connections`, which take their defaults.
+  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events`. It and the
+  // later fields take their defaults.
   private[fastmcp] def this(
       host: String,
       port: Int,
@@ -710,8 +737,7 @@ case class McpServerSettings(
       connections = ConnectionSettings()
     )
 
-  // Binary compatibility with 1.3.0: the 25-field `copy`. Later fields keep their
-  // values.
+  // Binary compatibility with 1.3.0: the 25-field `copy`. The later fields keep their values.
   private[fastmcp] def copy(
       host: String,
       port: Int,
@@ -1246,8 +1272,10 @@ object McpServerSettings:
   * `maxValues`, `maxNumberDigits`, `maxNumberExponent`) answer JSON-RPC `-32700` (HTTP 400) before
   * any dispatch work and never mint a session; the URI and subscription bounds answer `-32602`. The
   * same JSON bounds apply to JSON embedded in string arguments and, for numbers, in front of every
-  * argument decoder (`-32602` there). Limits cannot be disabled, only moved inside the documented
-  * bounds — the constructor `require`s make a misconfiguration fail fast at construction.
+  * argument decoder (`-32602` there), for typed contracts and annotated methods; only handlers in a
+  * jar whose annotations were expanded by 1.0.0 to 1.3.0 decode under the default limits. Limits
+  * cannot be disabled, only moved inside the documented bounds — the constructor `require`s make a
+  * misconfiguration fail fast at construction.
   *
   * The frame check is one linear pass over the raw text before the parser allocates anything (about
   * a nanosecond per character on the JVM, less for long strings, with two small scratch arrays per

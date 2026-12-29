@@ -9,7 +9,7 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.ResourceDefinition
 import com.tjclp.fastmcp.jsonrpc.{McpError, McpErrorCarrier}
-import com.tjclp.fastmcp.server.McpContext
+import com.tjclp.fastmcp.server.{HandlerFailure, McpContext}
 
 /** Function type for resource handlers.
   *
@@ -38,11 +38,12 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
   private val staticResources =
     new ConcurrentHashMap[String, (ResourceDefinition, ResourceHandler[R])]()
 
+  // Most specific first (`ResourceTemplatePattern.bySpecificity`), then in registration order: the
+  // first match serves a URI. At most one entry per placeholder shape.
   private val templateResources =
-    new ConcurrentHashMap[
-      String,
-      (ResourceTemplatePattern, ResourceDefinition, ResourceTemplateHandler[R])
-    ]()
+    new java.util.concurrent.atomic.AtomicReference[
+      Vector[(ResourceTemplatePattern, ResourceDefinition, ResourceTemplateHandler[R])]
+    ](Vector.empty)
 
   // Mounted read-only trees (the Skills registry). Resolved after the static map and before the
   // templates; see [[ResourceSource]].
@@ -126,26 +127,21 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
         }
 
         val templateDefinition = definition.copy(isTemplate = true)
-        if templateResources.containsKey(uriPattern) then
+        // Same shape under different placeholder names (`users://{id}` vs `users://{userId}`)
+        // matches the same URIs, so it is the same template.
+        val shape = ResourceManager.placeholderShape(pattern)
+        val entry = (pattern, templateDefinition, handler)
+        val before = templateResources.getAndUpdate { current =>
+          current.indexWhere(t => ResourceManager.placeholderShape(t._1) == shape) match
+            case -1 => (current :+ entry).sortBy(_._1)(using ResourceTemplatePattern.bySpecificity)
+            case at => current.updated(at, entry)
+        }
+        before.map(_._1).find(ResourceManager.placeholderShape(_) == shape).foreach { existing =>
           java.lang.System.err.println(
-            s"[ResourceManager] Warning: Resource template with pattern '$uriPattern' already exists. Overwriting."
+            s"[ResourceManager] Warning: Resource template '$uriPattern' matches the same URIs as " +
+              s"already-registered '${existing.pattern}'. Overwriting."
           )
-        else
-          // Same shape under different placeholder names (`users://{id}` vs `users://{userId}`)
-          // matches the same URIs; whichever the map iterates first wins at read time.
-          val shape = ResourceManager.placeholderShape(uriPattern)
-          templateResources
-            .keySet()
-            .asScala
-            .find(ResourceManager.placeholderShape(_) == shape)
-            .foreach { existing =>
-              java.lang.System.err.println(
-                s"[ResourceManager] Warning: Resource template '$uriPattern' matches the same URIs as " +
-                  s"already-registered '$existing'."
-              )
-            }
-        templateResources.put(uriPattern, (pattern, templateDefinition, handler))
-        ()
+        }
       }
       // The reason is part of the message, not only the cause: a server that fails to start
       // because of an invalid template (`x://{a}{b}`) should say why in the one line most
@@ -168,13 +164,13 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
   override def listDefinitions(): List[ResourceDefinition] =
     (staticResources.values().asScala.map(_._1) ++
       sources.get().flatMap(_.listDefinitions()) ++
-      templateResources.values().asScala.map(_._2)).toList
+      templateResources.get().map(_._2)).toList
 
   def listStaticResources(): List[ResourceDefinition] =
     staticResources.values().asScala.map(_._1).toList
 
   def listTemplateResources(): List[ResourceDefinition] =
-    templateResources.values().asScala.map(_._2).toList
+    templateResources.get().map(_._2).toList
 
   def getStaticResourceHandler(uri: String): Option[ResourceHandler[R]] =
     Option(staticResources.get(uri)).map(_._2)
@@ -183,7 +179,7 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
   def getResourceHandler(uri: String): Option[ResourceHandler[R]] = getStaticResourceHandler(uri)
 
   def getTemplateResourceHandler(uriPattern: String): Option[ResourceTemplateHandler[R]] =
-    Option(templateResources.get(uriPattern)).map(_._3)
+    templateResources.get().find(_._1.pattern == uriPattern).map(_._3)
 
   def getResourceDefinition(uri: String): Option[ResourceDefinition] =
     Option(staticResources.get(uri))
@@ -201,13 +197,16 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
   ): Option[Map[String, String]] =
     ResourceTemplatePattern.parse(template).toOption.flatMap(_.matches(uri))
 
-  /** Find the registered template matching `uri`, using the patterns compiled at registration. */
+  /** Find the registered template that serves `uri`, using the patterns compiled at registration.
+    * Of several that match, the most specific one: compared path segment by path segment from the
+    * left, a segment without a placeholder comes before one with a placeholder, and more literal
+    * characters come before fewer. Templates that are equal in that serve in registration order.
+    */
   def findMatchingTemplate(uri: String): Option[
     (ResourceTemplatePattern, ResourceDefinition, ResourceTemplateHandler[R], Map[String, String])
   ] =
     templateResources
-      .values()
-      .asScala
+      .get()
       .iterator
       .map { case (pattern, definition, handler) =>
         pattern.matches(uri).map(params => (pattern, definition, handler, params))
@@ -230,7 +229,9 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
   ): ZIO[R, Throwable, (Option[String], String | Array[Byte])] =
     Option(staticResources.get(uri)) match
       case Some((definition, handler)) =>
-        handler()
+        HandlerFailure
+          .guarded(handler())
+          .tapError(HandlerFailure.logHidden(s"Resource '${definition.uri}'", _))
           .mapBoth(
             e => new ResourceAccessError(s"Error accessing static resource '$uri'", Some(e)),
             body => (definition.mimeType, body)
@@ -241,8 +242,10 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
             .foldLeft(sources.get())(Option.empty[(Option[String], String | Array[Byte])]) {
               case (found @ Some(_), _) => ZIO.succeed(found)
               case (None, source) if source.owns(uri) =>
-                source
-                  .read(uri, context)
+                HandlerFailure
+                  .guarded(source.read(uri, context))
+                  // A source that failed with an `McpError` has logged what there was to log.
+                  .tapError(HandlerFailure.log("A resource source", _))
                   .mapError(e =>
                     new ResourceAccessError(s"Error accessing resource '$uri'", Some(e))
                   )
@@ -253,7 +256,9 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
           case None =>
             findMatchingTemplate(uri) match
               case Some((_, definition, handler, params)) =>
-                handler(params)
+                HandlerFailure
+                  .guarded(handler(params))
+                  .tapError(HandlerFailure.logHidden(s"Resource template '${definition.uri}'", _))
                   .mapBoth(
                     e =>
                       new ResourceAccessError(
@@ -301,15 +306,15 @@ object ResourceManager:
 
   /** `users://{userId}/x` → `users://{}/x`: the URI shape independent of placeholder names. */
   private[fastmcp] def placeholderShape(pattern: String): String =
-    ResourceTemplatePattern.parse(pattern) match
-      case Right(compiled) =>
-        compiled.segments
-          .map(_.map {
-            case ResourceTemplatePattern.Part.Literal(t) => t
-            case ResourceTemplatePattern.Part.Variable(_) => "{}"
-          }.mkString)
-          .mkString("/")
-      case Left(_) => pattern
+    ResourceTemplatePattern.parse(pattern).fold(_ => pattern, placeholderShape(_))
+
+  private def placeholderShape(compiled: ResourceTemplatePattern): String =
+    compiled.segments
+      .map(_.map {
+        case ResourceTemplatePattern.Part.Literal(t) => t
+        case ResourceTemplatePattern.Part.Variable(_) => "{}"
+      }.mkString)
+      .mkString("/")
 
 @SuppressWarnings(Array("org.wartremover.warts.Null"))
 class ResourceError(message: String, cause: Option[Throwable] = None)
@@ -326,3 +331,5 @@ class ResourceRegistrationError(message: String, cause: Option[Throwable] = None
 
 class ResourceAccessError(message: String, cause: Option[Throwable] = None)
     extends ResourceError(message, cause)
+    with McpErrorCarrier:
+  def toMcpError: McpError = McpError.internalError(message)

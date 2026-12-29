@@ -12,6 +12,7 @@ import com.tjclp.fastmcp.jsonrpc.JsonRpcMessage
 import com.tjclp.fastmcp.server.ServerClock
 import com.tjclp.fastmcp.server.transport.TransportBackend
 import com.tjclp.fastmcp.testkit.{Eventually, ManualClock}
+import com.tjclp.fastmcp.testkit.LocalHost
 
 /** Contracts of the shared streamable-HTTP handler that the socket backend leans on, run on both
   * the JVM and Scala Native (`jvm-native/test`). Drives the handler directly through the neutral
@@ -112,7 +113,7 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
     """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hold","arguments":{}}}"""
 
   private def request(method: String, headers: Map[String, String], body: String = ""): HttpRequest =
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     HttpRequest(method, "/mcp", lookup, lookup, ZIO.succeed(body))
 
   private def framesOf(reply: HttpReply) =
@@ -183,8 +184,8 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
           HttpRequest(
             "POST",
             "/mcp",
-            name => lookup.get(name.toLowerCase),
-            name => lookup.get(name.toLowerCase),
+            LocalHost.lookup(lookup),
+            LocalHost.lookup(lookup),
             ZIO.succeed(body),
             None,
             () => names.iterator
@@ -215,8 +216,8 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
         status shouldBe 400
         body should include(""""code":-32020""")
       case other => fail(s"expected a JSON error reply, got $other")
-    // The other routing headers mean nothing to a legacy request and are left alone there.
-    post(initFrame, legacy, "mcp-name" :: "mcp-name" :: legacy.keys.toList).status shouldBe 200
+    // So are the other routing headers: an intermediary may have acted on either occurrence.
+    post(initFrame, legacy, "mcp-name" :: "mcp-name" :: legacy.keys.toList).status shouldBe 400
   }
 
   test("a request that never forces its body is answered without the body being read") {
@@ -229,8 +230,8 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
         HttpRequest(
           "POST",
           "/mcp",
-          Map("accept" -> "text/plain", "content-type" -> "application/json").get,
-          Map("accept" -> "text/plain", "content-type" -> "application/json").get,
+          LocalHost.lookup(Map("accept" -> "text/plain", "content-type" -> "application/json")),
+          LocalHost.lookup(Map("accept" -> "text/plain", "content-type" -> "application/json")),
           body
         )
       )
@@ -529,7 +530,7 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
       peer: Option[String] = None
   ): HttpReply =
     val headers = sid.fold(postHeaders)(id => postHeaders + ("mcp-session-id" -> id))
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     runUnsafe(handler.post(HttpRequest("POST", "/mcp", lookup, lookup, ZIO.succeed(body), peer)))
 
   private def sessionIdOf(reply: HttpReply): Option[String] =
@@ -733,7 +734,7 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
     val peers = List("198.51.100.1", "198.51.100.2", "198.51.100.3")
     val replies = runUnsafe(
       ZIO.foreachPar(peers ++ peers) { peer =>
-        val lookup: String => Option[String] = name => postHeaders.get(name.toLowerCase)
+        val lookup: String => Option[String] = LocalHost.lookup(postHeaders)
         handler.post(HttpRequest("POST", "/mcp", lookup, lookup, ZIO.succeed(initFrame), Some(peer)))
       }
     )

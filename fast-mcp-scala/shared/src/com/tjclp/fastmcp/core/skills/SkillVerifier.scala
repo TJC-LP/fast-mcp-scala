@@ -6,6 +6,7 @@ import com.tjclp.fastmcp.core.wire.{
   BlobResourceContents,
   ResourceContents,
   Skill,
+  SkillResource,
   SkillResources,
   Skills,
   TextResourceContents
@@ -22,19 +23,29 @@ final case class SkillIdentity(serverLabel: String, uri: String):
 /** An immutable snapshot of the entry a host obtained from `skills/list` / `skills/get`, bound to
   * the skill's identity. Verification never mutates it: a failure is reported, and the host decides
   * whether to fetch a fresh entry (which revokes any content-bound approval).
+  *
+  * Run [[SkillVerifier.validateEntry]] on every entry a server sent, refreshed ones included,
+  * before it is held or compared. An entry that lists a file more than once has no meaning to
+  * approve: it has no approval key, equals nothing and verifies nothing.
   */
 final case class HeldEntry(identity: SkillIdentity, entry: Skill):
 
   /** The `(uri, digest)` set a persisted approval binds to; `None` for a dynamic skill, which
-    * cannot be content-bound.
+    * cannot be content-bound, and for an entry that lists a file more than once.
     */
   def approvalKey: Option[Set[(String, String)]] = entry.resources match
-    case SkillResources.Static(entries) => Some(entries.map(r => r.uri -> r.digest).toSet)
-    case SkillResources.Dynamic => None
+    case SkillResources.Static(entries) if !SkillVerifier.listsTwice(entries) =>
+      Some(entries.map(r => r.uri -> r.digest).toSet)
+    case _ => None
 
-  /** Whether a fresh entry describes the same content set (a differing set revokes approval). */
+  /** Whether a fresh entry describes the same content set of the same skill (anything else revokes
+    * approval). False for an entry [[SkillVerifier.validateEntry]] refuses; its limits, which a
+    * host may choose to exceed, are not looked at.
+    */
   def sameContentSet(fresh: Skill): Boolean =
-    approvalKey.isDefined && approvalKey == HeldEntry(identity, fresh).approvalKey
+    fresh.uri == identity.uri && fresh.uri == entry.uri &&
+      SkillVerifier.validateEntry(fresh, enforceLimits = false).isRight &&
+      approvalKey.isDefined && approvalKey == HeldEntry(identity, fresh).approvalKey
 
 object HeldEntry:
 
@@ -91,6 +102,9 @@ enum VerificationOutcome:
   */
 object SkillVerifier:
 
+  private[skills] def listsTwice(entries: List[SkillResource]): Boolean =
+    entries.map(_.uri).toSet.size != entries.length
+
   /** Entry-level rules checkable without fetching anything (§Resources, §Limits, §Skill URIs): the
     * URI is a canonical `SKILL.md` URI whose final skill-path segment equals `frontmatter.name`; a
     * static manifest is non-empty, duplicate-free, contains the skill's own URI, lists only files
@@ -124,7 +138,7 @@ object SkillVerifier:
                   if entries.isEmpty then invalid("resources is empty")
                   else if !uris.contains(entry.uri) then
                     invalid("resources has no entry for the skill's own SKILL.md")
-                  else if uris.distinct.length != uris.length then
+                  else if listsTwice(entries) then
                     invalid(
                       s"resources lists ${uris.diff(uris.distinct).distinct.mkString(", ")} more than once"
                     )
@@ -152,8 +166,9 @@ object SkillVerifier:
                     else Right(())
 
   /** Verify raw bytes read for `uri` against the held entry: unlisted → failure; size then digest
-    * compared; a dynamic entry → [[VerificationOutcome.Unverifiable]] (after a containment check).
-    * For the skill's own `SKILL.md` use [[verifySkillMd]], which also compares the frontmatter.
+    * compared; a dynamic entry → [[VerificationOutcome.Unverifiable]] (after a containment check);
+    * an entry that lists a file more than once → failure, whichever listing the bytes match. For
+    * the skill's own `SKILL.md` use [[verifySkillMd]], which also compares the frontmatter.
     */
   def verifyFile(
       held: HeldEntry,
@@ -166,6 +181,10 @@ object SkillVerifier:
         withinSkill(held.entry, uri) match
           case Left(f) => VerificationOutcome.Failed(f)
           case Right(()) => VerificationOutcome.Unverifiable(uri)
+      case SkillResources.Static(entries) if listsTwice(entries) =>
+        VerificationOutcome.Failed(
+          VerificationFailure.InvalidEntry(held.entry.uri, "resources lists a file more than once")
+        )
       case SkillResources.Static(entries) =>
         entries.find(_.uri == uri) match
           case None => VerificationOutcome.Failed(VerificationFailure.UnlistedFile(uri))

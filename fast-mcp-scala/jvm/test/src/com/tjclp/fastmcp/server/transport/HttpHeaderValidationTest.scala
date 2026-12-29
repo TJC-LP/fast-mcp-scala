@@ -170,3 +170,56 @@ class HttpHeaderValidationTest extends AnyFunSuite with Matchers:
     validate("add") shouldBe Right(())
     validate("subtract").isLeft shouldBe true
   }
+
+  // --- integer Mcp-Param-* headers --------------------------------------------------------------
+
+  private val shardSchema = Json.decoder
+    .decodeJson(
+      """{"type":"object","properties":{"shard":{"type":"integer","x-mcp-header":"Shard"}}}"""
+    )
+    .getOrElse(fail("schema"))
+
+  private def shard(body: BigDecimal, header: String): Either[McpError, Unit] =
+    HttpHeaderValidation.validate(
+      JsonRpcMessage.Request(
+        RequestId.NumId(1),
+        "tools/call",
+        Some(
+          Json.Obj(
+            "name" -> Json.Str("query"),
+            "arguments" -> Json.Obj("shard" -> Json.Num(body.bigDecimal))
+          )
+        )
+      ),
+      name =>
+        Map("mcp-method" -> "tools/call", "mcp-name" -> "query", "mcp-param-shard" -> header)
+          .get(name.toLowerCase),
+      Map("query" -> shardSchema)
+    )
+
+  private def wrapped(value: String): String =
+    val bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    s"=?base64?${java.util.Base64.getEncoder.encodeToString(bytes)}?="
+
+  test("an integer header is accepted as its canonical digits, or those with `.0`, and no other way") {
+    for ok <- List("42", "42.0", wrapped("42")) do
+      withClue(ok)(shard(BigDecimal(42), ok) shouldBe Right(()))
+    // The body's own spelling does not matter: it is one number.
+    shard(BigDecimal("42.0"), "42") shouldBe Right(())
+    shard(BigDecimal("4.2E+1"), "42") shouldBe Right(())
+    shard(BigDecimal(-7), "-7") shouldBe Right(())
+    shard(BigDecimal(0), "0") shouldBe Right(())
+    shard(BigDecimal("9007199254740991"), "9007199254740991") shouldBe Right(())
+
+    val others = List(
+      "+42", "042", "0042", "42.", "42.00", "42.000", ".42e2", "4.2e1", "4.2E1", "42e0", "420e-1",
+      "0x2a", "052", "42 ", " 42", "4 2", "42,0", "42.5", "43", "-42", "", wrapped("+42"),
+      wrapped("4.2e1"), wrapped("\u0664\u0662"), wrapped("\uff14\uff12"), "\u0664\u0662"
+    )
+    for other <- others do
+      withClue(s"'$other'")(shard(BigDecimal(42), other).left.map(_.code) shouldBe Left(-32020))
+    for (body, other) <- List(0 -> "-0", 0 -> "00", 0 -> "-0.0", -7 -> "-07", -7 -> "7") do
+      withClue(s"$body '$other'") {
+        shard(BigDecimal(body), other).left.map(_.code) shouldBe Left(-32020)
+      }
+  }

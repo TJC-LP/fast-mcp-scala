@@ -87,8 +87,8 @@ final class McpRouter[R] private[fastmcp] (
       * the `listChanged` flags and the 2026-07-28 `resources.subscribe`.
       */
     changes: ChangeNotificationSettings,
-    /** The input schema of a tool by name, read at each request, for a server whose tool list
-      * changes after the router is built; `None` reads `toolInputSchemas`.
+    /** The input schema of a tool by name as registered at the moment of the call; `None` (a router
+      * built without a tool manager) reads `toolInputSchemas`.
       */
     toolInputSchemaOf: Option[String => Option[Json]],
     /** The Events extension, when the server has event types: declared on 2026-07-28 only. */
@@ -159,9 +159,21 @@ final class McpRouter[R] private[fastmcp] (
     HttpHeaderValidation.validateWith(
       request,
       header,
-      toolInputSchemaOf.getOrElse(toolInputSchemas.get),
+      toolInputSchema,
       name => events.flatMap(_.inputSchemaOf(name))
     )
+
+  /** The routing headers of a POST on the legacy adapter: those that are present must agree with
+    * the body ([[HttpHeaderValidation.validateLegacy]]).
+    */
+  private[fastmcp] def validateLegacyHttpHeaders(
+      message: JsonRpcMessage,
+      header: String => Option[String]
+  ): Either[McpError, Unit] =
+    HttpHeaderValidation.validateLegacy(message, header, toolInputSchema)
+
+  private val toolInputSchema: String => Option[Json] =
+    toolInputSchemaOf.getOrElse(toolInputSchemas.get)
 
   def validateHttpMethod(
       method: String,
@@ -384,12 +396,12 @@ final class McpRouter[R] private[fastmcp] (
                   // The handler was stopped from outside this dispatch: no response is emitted.
                   if cause.isInterruptedOnly then endedWithoutReply(session, method).as(None)
                   else
-                    val err = McpError.internalError(
-                      Option(cause.squashWith(identity).getMessage).getOrElse("internal error")
-                    )
-                    hooks
-                      .onError(method, err, session)
-                      .as(Some(Failure(Some(id), err.toErrorObject)))
+                    // A defect. Its text is for the log and not for the client.
+                    val err = McpError.internalError("Internal error")
+                    ZIO.logWarningCause(s"Request '$method' ended with a defect", cause) *>
+                      hooks
+                        .onError(method, err, session)
+                        .as(Some(Failure(Some(id), err.toErrorObject)))
         yield resp
 
   /** Say why a request got no reply. Its handler was interrupted by something other than the

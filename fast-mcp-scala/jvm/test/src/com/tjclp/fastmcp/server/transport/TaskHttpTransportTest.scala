@@ -16,6 +16,7 @@ import com.tjclp.fastmcp.server.manager.TaskManager
 import com.tjclp.fastmcp.server.router.{McpRouter, RouterBuilder, SchemaValidator, ServerHooks}
 import com.tjclp.fastmcp.testkit.{Await, ManualClock}
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** The task lifecycle over streamable HTTP, end to end through the in-memory routes harness —
   * successor to the deleted `TaskAugmentedHttpTransportTest`. Covers capability advertisement,
@@ -148,7 +149,7 @@ class TaskHttpTransportTest extends AnyFunSuite with Matchers:
     )
 
   private def run(routes: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   private def post(routes: Routes[Any, Response], body: String, sid: Option[String]): Response =
     val base = Request

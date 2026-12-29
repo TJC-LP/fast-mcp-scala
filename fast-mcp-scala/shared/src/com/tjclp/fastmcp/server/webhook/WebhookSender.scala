@@ -18,13 +18,15 @@ private[fastmcp] final class WebhookSender(
 ):
   import WebhookSender.*
 
-  def send(
+  /** `connecting` is asked before each connection, with the address it goes to. */
+  def send[E](
       url: WebhookUrl,
       subscriptionId: String,
       keys: List[Chunk[Byte]],
       messageId: String,
-      body: String
-  ): IO[ErrorCategory, WebhookTransport.Response] =
+      body: String,
+      connecting: IpAddress => IO[E, Unit] = (_: IpAddress) => ZIO.unit
+  ): IO[ErrorCategory | E, WebhookTransport.Response] =
     val bytes = body.getBytes(UTF_8)
     for
       now <- Clock.instant
@@ -37,9 +39,15 @@ private[fastmcp] final class WebhookSender(
         "X-MCP-Subscription-Id" -> subscriptionId
       )
       response <- addresses(url)
-        .flatMap(post(_, url, headers, bytes))
+        .flatMap(post(_, url, headers, bytes, connecting))
         .raceFirst(clock.sleep(settings.requestTimeout) *> ZIO.fail(ErrorCategory.Timeout))
     yield response
+
+  /** Fails as [[send]] would when the URL names an address instead of a host, and it is not one
+    * that may be connected to.
+    */
+  def checkLiteral(url: WebhookUrl): IO[ErrorCategory, Unit] =
+    ZIO.foreachDiscard(url.address)(address => permitted(url, List(address)))
 
   /** Where `url` may be connected to, IPv4 first. */
   private def addresses(url: WebhookUrl): IO[ErrorCategory, List[IpAddress]] =
@@ -50,7 +58,15 @@ private[fastmcp] final class WebhookSender(
           settings.transport
             .resolve(url.host)
             .orElseFail(ErrorCategory.ConnectionRefused)
-      allowed = all.filter(address => settings.privateAddresses || address.isGlobal)
+      allowed <- permitted(url, all)
+    yield (allowed.filter(_.isV4) ++ allowed.filterNot(_.isV4)).take(MaxAddresses)
+
+  private def permitted(
+      url: WebhookUrl,
+      all: List[IpAddress]
+  ): IO[ErrorCategory, List[IpAddress]] =
+    val allowed = all.filter(address => settings.privateAddresses || address.isGlobal)
+    for
       // The client is told the same as when nothing listens there: it must not learn what names
       // mean inside this network.
       _ <- ZIO
@@ -60,18 +76,19 @@ private[fastmcp] final class WebhookSender(
         )
         .when(all.nonEmpty && allowed.isEmpty)
       _ <- ZIO.fail(ErrorCategory.ConnectionRefused).when(allowed.isEmpty)
-    yield (allowed.filter(_.isV4) ++ allowed.filterNot(_.isV4)).take(MaxAddresses)
+    yield allowed
 
-  private def post(
+  private def post[E](
       addresses: List[IpAddress],
       url: WebhookUrl,
       headers: List[(String, String)],
-      body: Array[Byte]
-  ): IO[ErrorCategory, WebhookTransport.Response] =
+      body: Array[Byte],
+      connecting: IpAddress => IO[E, Unit]
+  ): IO[ErrorCategory | E, WebhookTransport.Response] =
     addresses match
       case Nil => ZIO.fail(ErrorCategory.ConnectionRefused)
       case address :: rest =>
-        settings.transport
+        connecting(address) *> settings.transport
           .post(address, url, headers, body, settings.requestTimeout)
           // Whatever an endpoint can provoke is a failed attempt: a delivery that died would never
           // be settled, and hold back the cursor for good.
@@ -80,7 +97,7 @@ private[fastmcp] final class WebhookSender(
               ZIO.fail(WebhookTransport.Failure.Unreachable)
           )
           .catchAll {
-            case WebhookTransport.Failure.Unreachable => post(rest, url, headers, body)
+            case WebhookTransport.Failure.Unreachable => post(rest, url, headers, body, connecting)
             case WebhookTransport.Failure.Timeout => ZIO.fail(ErrorCategory.Timeout)
             case WebhookTransport.Failure.Tls => ZIO.fail(ErrorCategory.TlsError)
           }

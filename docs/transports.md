@@ -32,6 +32,9 @@ The lifecycle is the same on the JVM (and GraalVM images), Bun and Scala Native:
   arrive any more.
 - **The last line is a frame with or without its newline.** Trailing bytes without a `\n` are
   dispatched and answered at end of stdin.
+- **Malformed UTF-8 is replaced, not fatal.** A byte sequence that is not UTF-8 is read as U+FFFD.
+  Inside a JSON string that is all that happens; anywhere else the line is answered with `-32700`.
+  The frames around it are not affected.
 - **`initialize` is answered before the next frame is read.** A client may write `initialize`,
   `notifications/initialized` and its first requests in one burst; none of them is answered
   `-32600 Server not initialized`. A request that carries its own protocol version in `_meta`
@@ -117,11 +120,15 @@ checks both on every request to the endpoint — whatever its method, before the
 the body is looked at or any session state is touched — and answers **403** (`-32000`,
 `Host/Origin not allowed (DNS-rebinding protection)`) when the check fails.
 
+"Loopback" in this table is `localhost`, a `127.x.y.z` literal of four decimal numbers, or an IPv6
+literal of `::1` or of an IPv4-mapped `127.x.y.z`, in any textual form.
+
 | `host` (bind address) | `allowedHosts` | Guard |
 |---|---|---|
-| loopback: `127.0.0.0/8`, `::1`, `localhost` (the default `127.0.0.1` included) | `None` (default) | **On, automatically.** `Host` must be `localhost`, `127.0.0.1`, `[::1]` or the bound address itself — on any port |
+| loopback (the default `127.0.0.1` included) | `None` (default) | **On, automatically.** `Host` must be `localhost`, `127.0.0.1`, `[::1]` or the bound address itself — on any port |
 | any | `Some(names)` | On, with exactly those names |
-| not loopback: `0.0.0.0`, `::`, a LAN address, a host name | `None`, and `allowedOrigins` unset | **Off — and a WARN is logged at startup.** The names clients use cannot be inferred |
+| not loopback: `0.0.0.0`, `::`, a LAN address, a host name | `None`, and `allowedOrigins` unset | **By connection, and a WARN is logged at startup.** One that arrives on a loopback address gets the loopback check; any other is served whatever its `Host`, because the names clients use cannot be inferred |
+| empty, or an IPv4 address in another form (`127.1`, `2130706433`, `0x7f000001`) | `None` | **Startup fails**: platforms read these differently |
 | any | `None`, with `dnsRebindingProtection = false` | Off, by explicit opt-out |
 
 The rules, identical on every backend (zio-http, the socket backend, `Bun.serve`):
@@ -130,7 +137,8 @@ The rules, identical on every backend (zio-http, the socket backend, `Bun.serve`
   is not compared, so a forwarded port (`ssh -L 9000:127.0.0.1:8000`, an IDE port-forward) keeps
   working, but it must be a port: a `Host` whose port is not 1–65535 in decimal digits
   (`localhost:99999`, `localhost:abc`) and a `Host` sent more than once are refused. A request
-  with no `Host` passes: that is not something a browser can do.
+  with no `Host` is refused like one with an unlisted name, on every method and route. An HTTP/1.1
+  request without it is 400 on the socket backend (whatever the guard) and on Bun.
 - **IPv6 literals are written with their brackets** in `allowedHosts`, exactly as they appear in a
   `Host` header: `Set("[::1]")`. An unbracketed entry (`Set("::1")`) matches no request, so every
   request is refused.
@@ -138,9 +146,14 @@ The rules, identical on every backend (zio-http, the socket backend, `Bun.serve`
   port), or be listed in `allowedOrigins`. A page on another loopback port
   (`http://localhost:3000`), `Origin: null`, and malformed values are refused. A request with no
   `Origin` (every non-browser client) passes.
-- A loopback bind address is recognised from the `host` string alone — `localhost`, a
-  `127.x.y.z` literal, `::1` in any spelling. A host name that merely resolves to loopback (an
-  `/etc/hosts` alias) is not: list it in `allowedHosts`.
+- **Connections on loopback, on any other bind.** A listener on `0.0.0.0` also takes connections on
+  `127.0.0.1`, and so does one bound to a host name that resolves to loopback (an `/etc/hosts`
+  alias). They come from the same machine, where a browser may be running, so they must carry a
+  loopback name, or `host` itself when it is a name. An allow-list or the opt-out replaces this;
+  with `allowedOrigins` alone, a wildcard bind stays Origin-only. The first such refusal is logged
+  at WARN. The socket backend looks at the local address of the connection. zio-http and Bun report
+  only the peer, so there a connection from `127.0.0.1` or `::1` counts as one on loopback; a
+  program that binds another source address is not recognised, which no browser does.
 
 Deployments:
 
@@ -155,6 +168,12 @@ Deployments:
   `allowedHosts = Some(Set("mcp.example.com"))`. An explicit list replaces the automatic names,
   so add `"localhost"` if local clients must keep working. This deployment worked without any
   setting before 1.1.0 and now needs this one line.
+- **A reverse proxy on the same machine or in the same pod, in front of a `0.0.0.0` listener**: its
+  connections arrive on loopback, so the public `Host` it forwards is refused until you list it:
+  `allowedHosts = Some(Set("mcp.example.com"))`. A published container port usually arrives on the
+  container's bridge address and is not affected.
+- **A health probe that sends no `Host`** (HTTP/1.0 checks of some load balancers) is refused where
+  names are checked: have it send one of the allowed names.
 - **A non-loopback bind** (`host = "0.0.0.0"` in a container): set `allowedHosts` to the public
   name(s) and `allowedOrigins` for browser front-ends, **and** put an authenticating proxy in
   front. The guard is not authentication: a non-browser client can send any `Host` it likes.
@@ -213,9 +232,24 @@ such an endpoint is served there (and it worked in 1.0.x).
 What each backend compares is the path as its HTTP layer hands it over. The socket backend
 compares the request target exactly as written. zio-http normalises the target first — it decodes
 percent-escapes, drops empty segments and resolves `.` segments — so `/%6dcp`, `//mcp` and
-`/./mcp` reach the endpoint there and are 404 on the socket backend; Bun resolves `.` / `..`
-segments (`/./mcp` is the endpoint) and leaves escapes and empty segments alone. A client that
-writes the path plainly sees no difference, and a proxy in front should route the plain path only.
+`/./mcp` reach the endpoint there and are 404 on the socket backend.
+
+Bun hands over a URL that it has built from the `Host` header and the normalised target, never the
+target itself. A request whose `Host` is not one `host[:port]` is therefore refused before its path
+is looked at: 403 where `Host` names are checked, 400 otherwise. The targets that reach the endpoint
+on Bun are `/mcp`, with or without a query string, and these spellings of it:
+
+- `.` and `..` segments, also percent-encoded in any mix: `/./mcp`, `/a/../mcp`, `/%2e/mcp`,
+  `/a/.%2e/mcp`, `/a/%2E%2e/mcp`;
+- a backslash after the leading `/` in place of a slash: `/a\..\mcp`;
+- an absolute URL, whatever host it names: `http://other.example/mcp`.
+
+Everything else is 404: `/mcp#x`, `/mcp/`, `/mcp/.`, `//mcp`, `/%6dcp`, `/mcp%3f`. The same holds for
+the paths of `httpRoutes`. (`JsGuardsAndHeadersTest` pins this list for the Bun version the build
+uses.)
+
+A client that writes the path plainly sees no difference, and a proxy in front should route the
+plain path only.
 
 **Methods.** After the path, every request meets the Host/Origin guard (403), and only then is its
 method judged. A method the endpoint does not serve is **405** with an `Allow` header listing the
@@ -246,7 +280,23 @@ additionally include:
 - `Mcp-Method`, and for tool calls, resource reads, and prompt gets also `Mcp-Name`
 
 The protocol version and client capabilities are repeated in every request's `params._meta`.
-Schema-driven `Mcp-Param-*` values may be supplied through `x-mcp-header`.
+Schema-driven `Mcp-Param-*` values may be supplied through `x-mcp-header`; the rules are those of the
+tool as registered when the call arrives.
+
+**Spellings.** `Mcp-Name` and `Mcp-Param-*` are compared after decoding: a value may be sent plain or
+as `=?base64?...?=`, with padded, canonical Base64, whether or not it needs the wrapper. Strings and
+booleans must then be equal to the body's. An integer must be its decimal digits, with a leading `-`
+when negative, optionally followed by `.0` (the specification asks servers to take `42.0` and `42`
+as equal). `+42`, `042`, `42.00`, `4.2e1` and digits of another script are a mismatch (`-32020`),
+since an intermediary may read them as another number. A gateway that authorises on these headers
+must decode the wrapper, compare the canonical value, and refuse a spelling it cannot bring to it.
+
+**Older protocol versions.** A request in an older version needs none of these headers. One that is
+there must still agree with the body, in session mode and with `stateless = true`: `Mcp-Method` with
+the method, `Mcp-Name` with the name, URI or task id of the request, a declared `Mcp-Param-*` with
+its argument; otherwise the answer is 400, `-32020`, and nothing is dispatched. The server cannot
+require a header there, so **a gateway that authorises on them must also require
+`MCP-Protocol-Version: 2026-07-28`**. No setting turns the older versions off.
 
 `Accept` is read as RFC 9110 defines it, not searched for a substring: media ranges are compared
 whole and case-insensitively, `type/*` and `*/*` are honoured, the most specific range that
@@ -260,8 +310,7 @@ must send the header and allow both types; every way of failing that is the same
 Each of `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and every `Mcp-Param-*` must appear
 **once**. A request that carries one of them more than once is refused as a header/body mismatch
 (400, `-32020`) on every backend, whatever the values and their order and even when they agree —
-the server never picks one occurrence. A repeated `MCP-Protocol-Version` is refused on any POST,
-legacy ones included. On Bun the runtime joins a repeated header into one `", "`-separated value
+the server never picks one occurrence. This holds for any POST, legacy ones included. On Bun the runtime joins a repeated header into one `", "`-separated value
 before the server sees it, so the server cannot count field lines there: a joined
 `MCP-Protocol-Version` is refused as above, and a joined `Mcp-Method` / `Mcp-Name` / `Mcp-Param-*`
 is compared with the body as that one value — a mismatch unless the body's value is literally the
@@ -269,7 +318,8 @@ joined string.
 
 | Condition | HTTP | JSON-RPC code |
 |---|---|---|
-| `Host`/`Origin` refused by the Host/Origin guard (automatic on a loopback bind, or `allowedHosts` / `allowedOrigins`) | 403 | `-32000` |
+| `Host`/`Origin` refused by the Host/Origin guard (automatic for loopback, or `allowedHosts` / `allowedOrigins`) | 403 | `-32000` |
+| HTTP/1.1 without `Host` (socket backend, Bun); `Host` that is not one `host[:port]` where names are not checked (Bun) | 400 | `-32000`; none when Bun itself refuses |
 | Path is not the endpoint (and not one of `httpRoutes`) | 404 | none (empty body) |
 | Method the endpoint does not serve (`Allow` lists the ones it does) | 405 | `-32000` |
 | Missing or wrong `Content-Type` (any POST; a non-utf-8 `charset` counts as wrong) | 415 | `-32000` |
@@ -295,13 +345,39 @@ unknown session 404. A
 legacy `initialize` meets the session cap (`maxSessions`) only after it has succeeded — see
 [The legacy session store](#the-legacy-session-store). Any transport or
 handler-construction defect on the way is answered by a fixed JSON-RPC 500 boundary
-(`Internal server error`) on both backends, with no exception text, stack trace, or path. A defect
-raised *inside* a tool handler (`ZIO.die`, an uncaught exception) is not on this path: the router
-answers it in-band as `-32603` carrying the handler's message, on the legacy and the modern path
-alike — so keep secrets out of the exception messages your tools can throw.
+(`Internal server error`) on both backends, with no exception text, stack trace, or path. A failure
+*inside* a handler is not on this path; see [When a handler fails](#when-a-handler-fails).
 
 The complete wire-behavior and review matrix is in the
 [2026-07-28 upgrade guide](./2026-07-28-upgrade.md#wire-behavior).
+
+### When a handler fails
+
+The same on every transport, platform and protocol path. It makes no difference whether the handler
+returns a failed effect, throws while the effect is built, or dies in one of its steps.
+
+| What failed | The client gets |
+| --- | --- |
+| A tool | an `isError` result with the exception's message, so that a model can correct its call. With `maskToolErrors = true`, and for an exception without a message: `Tool '<name>' failed` |
+| A prompt | `-32603` `Error rendering prompt '<name>'` |
+| A resource or resource template | `-32603` `Error accessing ...` with the URI |
+| A completion provider, an extension method, an event source, `WebhookSettings.principal`, `TaskSettings.ownerKey` | `Internal error` (`-32603`). A `TimeoutException`, an `IllegalArgumentException` and a `NoSuchElementException` keep the codes they always had, with a fixed text |
+| A skill provider | `-32603` `The skill provider failed` |
+
+- **An `McpError` is sent as it is**, and so is an error with an `McpErrorCarrier` form: fail with one
+  to tell the client something. (From a resource handler it is masked like any other exception. From
+  a tool on a legacy session it is an `isError` result.) What the library itself says about the
+  arguments of a call is sent too.
+- **Everything else is logged**, once, with its stack trace, as a warning through the ZIO logger
+  (stderr on stdio). The log line names the tool, prompt, template or provider, never the arguments
+  or a `contextHeaders` value. An exception's own message may of course quote them.
+- **A `StackOverflowError` is such a failure on the JVM** when the server runs through `runStdio()`
+  or `runHttp()`: that call fails and the server goes on. An `OutOfMemoryError` and the other
+  `VirtualMachineError`s end the process, as in any ZIO program, and so does an overflow in an effect
+  that a handler runs on a runtime of its own (`Runtime.default.unsafe.run`). On Bun an overflow is an
+  ordinary exception. **Scala Native does not reliably report one: it can end the process.** Bound
+  the length of what a handler recurses over; a regular expression with a repeated group
+  (`(a|b)*`) recurses once per character in `java.util.regex`.
 
 ### Other routes on the listener (`httpRoutes`)
 
@@ -402,6 +478,8 @@ def whoami(ctx: McpContext): String =
 - **The values are whatever the peer sent.** Listing a name is your statement that the proxy sets
   or strips that header on every request. A client that can reach the server directly can send
   any header it likes, so keep the listener on loopback or a private network behind the proxy.
+- **Task limits can be keyed on a listed header**, so that users behind one proxy do not share an
+  allowance: [Per-client limits behind a proxy](./tasks.md#per-client-limits-behind-a-proxy).
 - The library never logs these values. Treat them as credentials in your own logging too.
 - Same behaviour on the JVM (zio-http and the socket backend), Bun and Scala Native. On stdio
   `ctx.header` is always `None` and `ctx.headers` is empty.
@@ -577,6 +655,39 @@ Two limits of this accounting are worth knowing:
 A backend that reports no peer address (a custom backend, or an in-memory test) treats every
 session as its own client, so only case 3 applies.
 
+#### Who may use a session (`sessionPrincipal`)
+
+A live `Mcp-Session-Id` is a bearer credential. By default whoever presents it can use the session:
+list and call, read and cancel its tasks, answer the sampling and elicitation requests it is waiting
+for, open its GET stream and end it. Treat it like a token: do not log it and do not return it from a
+tool (`McpContext.sessionId` and `protocolSessionId` return it).
+
+When an authenticating proxy lets several users share one server, name the caller:
+
+```scala
+McpServerSettings(
+  contextHeaders = Set("x-forwarded-user"),
+  sessionPrincipal = Some(ctx => ZIO.succeed(ctx.header("x-forwarded-user")))
+)
+```
+
+The function gets a context that holds the request's `contextHeaders` and nothing else, as the
+function of `WebhookSettings` does. The caller named at `initialize` is kept with the session. Any
+other caller that presents its id is answered as if the id did not exist (404, `Session not found`),
+on every POST, GET and DELETE, and the session is not touched: its idle time is not extended.
+
+- Name something that stays the same for the life of a session: a user id, not an access token that
+  is renewed.
+- A caller the function does not name (`None`, an empty string, a failure) opens no session (403) and
+  reaches none (404). A failure is logged with its cause and never shown to the client.
+- The function runs for every legacy request, so keep it cheap.
+- The headers must come from the proxy: see
+  [Request headers in handlers](#request-headers-in-handlers-contextheaders). `runHttp()` refuses
+  `sessionPrincipal` with an empty `contextHeaders`.
+
+MCP 2026-07-28 has no sessions, and neither has the legacy adapter with `stateless = true`: the
+setting has no effect there.
+
 #### Messages outside a request
 
 Most server→client messages ride the response stream of the request that caused them. A message
@@ -622,9 +733,11 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `resourcesSubscribe` | `false` | Enable legacy `resources/subscribe` only; `notifyResourceUpdated` reaches its subscribers. For both eras use `changeNotifications.resourceSubscriptions`. |
 | `changeNotifications` | `ChangeNotificationSettings()` | Change notifications (since 1.3.0), all off by default: the `tools` / `prompts` / `resources` list-changed flags, `resourceSubscriptions`, and the listener bounds. See [Change notifications](#change-notifications). |
 | `events` | `EventSettings()` | Events extension (since 1.4.0): heartbeat bounds and caps of `events/stream`, `listChanged`, and webhook delivery (`webhooks`, off by default). See [events.md](./events.md#push) |
+| `maskToolErrors` | `false` | Answer a tool's exception with `Tool '<name>' failed` instead of its message (since 1.4.0). See [When a handler fails](#when-a-handler-fails). |
 | `connections` | `ConnectionSettings()` | How long a connection may go on without progress, and how many there may be (since 1.4.0). See [Connection limits](#connection-limits). |
 | `exposeTemplatesEndpoint` | `false` | List registered resource templates through `resources/templates/list`. `resources/list` never lists templates; with the default the templates endpoint answers an empty page (clients derive templates from `{}` URIs) and `resources/read` on a matching URI works either way. Applies on every transport. |
 | `contextHeaders` | `Set.empty` | HTTP request headers a handler may read through `McpContext.header` / `McpContext.headers`; nothing is exposed unless listed. See "Request headers in handlers". |
+| `sessionPrincipal` | `None` | Names the caller of a legacy request from its `contextHeaders`; a session then belongs to the caller that opened it. See "Who may use a session". |
 | `httpRoutes` | `Nil` | Plain `GET` (and `HEAD`) routes served next to the MCP endpoint (since 1.1.0): `HttpRoute.get("/health")(...)`. Behind the Host/Origin guard; never the endpoint itself. See [Other routes on the listener](#other-routes-on-the-listener-httproutes). |
 | `tasks` | `TaskSettings()` | The Tasks extension, off by default (see [tasks.md](./tasks.md)). |
 | `limits` | `LimitSettings()` | Input bounds on every transport: `maxFrameChars` 4 MiB, `maxDepth` 64, `maxObjectFields` 1024, `maxArrayElements` 4096, `maxValues` 65536, `maxNumberDigits` 512, `maxNumberExponent` 512 (`-32700` / HTTP 400 before dispatch), `maxUriChars` 8192 and `maxSubscriptionsPerSession` 1024 (`-32602`); plus `maxOutboundMessages` 256, the per-session buffer for messages emitted outside a request. See [Input limits](#input-limits). |
@@ -718,11 +831,17 @@ validation is off: a schema derived from `BigDecimal` advertises `number`, and
 also with `isError: true`. Frame limits run before that validation, and the decoder check after
 it.) For string-encoded numbers
 the check looks inside case classes, tuples, `Option`, `Either`, arrays and standard collections; a
-`BigDecimal` that a custom decoder wraps in a class of its own is not seen. The parser
+`BigDecimal` that a custom decoder wraps in a class of its own is not seen. A number that became a
+`Double` or `Float` is refused as well when that type cannot hold it (`Infinity`, `NaN`, or zero for
+a number that is not zero). The parser
 independently refuses a significand over 256 bits (about 77 significant digits).
 
 JSON embedded in a string argument (`McpDecodeContext.parseJsonObject` / `parseJsonArray`) is held
 to the same depth, object, array, value-count and number bounds, answered with `-32602`.
+
+The configured limits apply to typed contracts and to annotated methods alike. One exception: the
+handlers of a library jar whose `scanAnnotations` was compiled against 1.0.0 to 1.3.0 decode with the
+default limits until the jar is recompiled. (The frame limits apply to those too.)
 
 Frames carrying large payloads must fit: a `sampling/createMessage` result with base64 images over
 stdio may need a larger frame, e.g.

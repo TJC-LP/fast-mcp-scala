@@ -5,7 +5,9 @@ import zio.*
 import zio.json.*
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.codec.JsonLimits
 import com.tjclp.fastmcp.core.{
+  JsonSchemaValidator,
   LoggingLevel,
   LoggingMessageNotificationParams,
   McpApps,
@@ -91,6 +93,8 @@ open class McpContext private[fastmcp] (
   /** The legacy connection/session id, or a stand-in: the ephemeral request id used by the modern
     * transport, `"stateless"` on the legacy stateless adapter, `"stdio"` on stdio. Use
     * [[protocolSessionId]] for "the protocol session, if there is one".
+    *
+    * A protocol session id is a credential: see [[protocolSessionId]] before you log it.
     */
   def sessionId: Option[String] = session.map(_.sessionId)
 
@@ -98,6 +102,11 @@ open class McpContext private[fastmcp] (
     * legacy (pre-2026-07-28) streamable-HTTP session. `None` for a 2026-07-28 request, for legacy
     * stateless mode and for stdio — none of which has a protocol session, whatever [[sessionId]]
     * returns for them.
+    *
+    * A live session id is a bearer credential: whoever presents it can use the session, read and
+    * cancel its tasks, answer its pending requests and end it. Do not write it to a log and do not
+    * return it from a tool. On a server that several users share,
+    * `McpServerSettings.sessionPrincipal` ties a session to the caller that opened it.
     */
   def protocolSessionId: Option[String] = session.filter(_.isProtocolSession).map(_.sessionId)
 
@@ -324,6 +333,14 @@ open class McpContext private[fastmcp] (
 
   /** `elicitation/create` (form mode) — ask the client to collect structured input from the user.
     * Requires the `elicitation` capability.
+    *
+    * The answer is checked before it is returned, whichever way it arrives (the reply on a legacy
+    * session, `inputResponses` on a 2026-07-28 retry, `tasks/update`): `action` is `accept`,
+    * `decline` or `cancel`, and the `content` of an accepted answer conforms to `requestedSchema`.
+    * Anything else fails the call as a malformed response. The check is the one of tool arguments
+    * ([[core.JsonSchemaValidator]]) and covers the same keywords. `pattern`, `format` (`email`,
+    * `uri`, `date`, ...), `multipleOf` and `uniqueItems` are NOT enforced: check those in the
+    * handler. An answer read with [[sendRequest]] is not checked.
     */
   def elicit(
       params: ElicitRequestParams,
@@ -331,12 +348,17 @@ open class McpContext private[fastmcp] (
   ): IO[McpError, ElicitResult] =
     requireCapability("elicitation", _.elicitation.isDefined) *>
       sendRequest("elicitation/create", Some(encode(params)), timeout)
-        .flatMap(decodeResult[ElicitResult]("elicitation/create"))
+        .flatMap(elicitResult)
+        .tap(answer =>
+          malformedElicitation("the content does not conform to the requested schema")
+            .when(answer.action == "accept" && !conforms(answer, params.requestedSchema))
+        )
 
   /** `elicitation/create` URL mode. Modern MRTR omits the removed `elicitationId`; applications
     * that need cross-retry correlation carry an integrity-protected identifier in request state.
     * The optional field remains encoded only for the legacy adapter, which also keeps accepting a
-    * bare `elicitation: {}` declaration (the `url` sub-capability is a 2026-07-28 shape).
+    * bare `elicitation: {}` declaration (the `url` sub-capability is a 2026-07-28 shape). As for
+    * [[elicit]], an `action` other than `accept`, `decline` and `cancel` fails the call.
     */
   def elicitUrl(
       params: ElicitRequestUrlParams,
@@ -354,7 +376,7 @@ open class McpContext private[fastmcp] (
         timeout,
         requestState = params.elicitationId
       )
-        .flatMap(decodeResult[ElicitResult]("elicitation/create"))
+        .flatMap(elicitResult)
 
   /** Hand the rest of this tool call over to a task (SEP-2663, "Composition with Multi Round-Trip
     * Requests"): the client gets a task handle as the reply to its request, and everything after
@@ -413,6 +435,20 @@ open class McpContext private[fastmcp] (
       case Some(s) => s.currentRequestContext.flatMap(ctx => evaluate(ctx.isDefined))
       case None => evaluate(modern = false)
 
+  private def elicitResult(json: Json): IO[McpError, ElicitResult] =
+    decodeResult[ElicitResult]("elicitation/create")(json).tap(answer =>
+      malformedElicitation("the action is not accept, decline or cancel")
+        .unless(McpContext.ElicitActions(answer.action))
+    )
+
+  private def conforms(answer: ElicitResult, schema: Json): Boolean =
+    val content = Json.Obj(Chunk.fromIterable(answer.content.getOrElse(Map.empty)))
+    !JsonLimits.repeatsMember(content) &&
+    JsonSchemaValidator.compile(schema).validate(content).isEmpty
+
+  private def malformedElicitation(problem: String): IO[McpError, Nothing] =
+    ZIO.fail(McpError.internalError(s"elicitation/create: malformed response: $problem"))
+
   private def encode[A: JsonEncoder](a: A): Json = a.toJsonAST.getOrElse(Json.Obj())
 
   private def decodeResult[A: JsonDecoder](method: String)(json: Json): IO[McpError, A] =
@@ -426,8 +462,16 @@ object McpContext:
     */
   val DefaultRequestTimeout: Duration = 60.seconds
 
+  private val ElicitActions: Set[String] = Set("accept", "decline", "cancel")
+
   /** Default empty context — used by macros / direct calls when no session is available. */
   def empty: McpContext = new McpContext
+
+  /** The context `McpServerSettings.sessionPrincipal` names a caller from: the allow-listed headers
+    * of the HTTP request, and nothing else.
+    */
+  private[fastmcp] def forHeaders(requestHeaders: Map[String, String]): McpContext =
+    new McpContext(requestHeaders = requestHeaders)
 
   /** The context of an event source that works for a webhook subscription. */
   private[fastmcp] def forPrincipal(

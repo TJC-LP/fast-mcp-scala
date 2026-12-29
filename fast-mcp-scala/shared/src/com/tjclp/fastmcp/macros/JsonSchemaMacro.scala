@@ -108,11 +108,15 @@ object JsonSchemaMacro:
     val required = params.collect { case (name, tpe) if !isOption(tpe) => name }
     // The `@Param` of each case-class field below a parameter is applied where its property is
     // derived (`productMembers`); a parameter's own `@Param` is the `@Tool` processor's.
-    objectSchema(fields, required)
+    complete(objectSchema(fields, required))
 
   private def schemaForTypeImpl[T: Type](input: Boolean)(using Quotes): Expr[Json] =
     given Path = Path.TypedContract
-    schemaFor(quotes.reflect.TypeRepr.of[T], Nil, input)
+    complete(schemaFor(quotes.reflect.TypeRepr.of[T], Nil, input))
+
+  /** `schema` is a whole document now: the references of the schemas in it can be resolved. */
+  private def complete(schema: Expr[Json])(using Quotes): Expr[Json] =
+    '{ MacroUtils.completeSchema($schema) }
 
   private def objectRootSchemaImpl[T: Type](input: Boolean)(using Quotes): Expr[Json] =
     import quotes.reflect.*
@@ -333,9 +337,13 @@ object JsonSchemaMacro:
     * Each field's `@Param` is applied to its property here, so it holds at every depth: a case
     * class reached through a collection, an `Option`, a map value, an `Either` or a sealed
     * hierarchy carries its fields' descriptions, examples, `schema` fragments and `required`
-    * overrides exactly as the root does (GH #167). A type with a user-supplied `McpSchema` never
-    * reaches this method (a discriminated sealed case included, see [[sumSchema]]): its schema is
-    * used as written.
+    * overrides exactly as the root does (GH #167).
+    *
+    * A property has the name the derived codec uses ([[wireName]]). `@jsonAliases` gives an input
+    * field names the schema could not constrain with it, so it is refused; the encoder ignores it.
+    * A `@jsonExclude` field is not written, so an output schema leaves it out; the decoder reads
+    * it. A type with a user-supplied `McpSchema` never reaches this method (a discriminated sealed
+    * case included, see [[sumSchema]]): its schema is used as written.
     */
   private def productMembers(using Quotes)(
       tpe: quotes.reflect.TypeRepr,
@@ -344,34 +352,67 @@ object JsonSchemaMacro:
   )(using path: Path): (List[(String, Expr[Json])], List[String]) =
     val symbol = tpe.typeSymbol
     val defaulted = if input then MacroUtils.decodedDefaultFields(symbol) else Set.empty[String]
-    val members = symbol.caseFields.map { field =>
+    val rename = zioJsonFormat(tpe, "jsonMemberNames")
+    val fields =
+      if input then symbol.caseFields
+      else symbol.caseFields.filter(fieldAnnotation(symbol, _, "jsonExclude").isEmpty)
+    val members = fields.map { field =>
+      if input && fieldAnnotation(symbol, field, "jsonAliases").isDefined then
+        quotes.reflect.report.errorAndAbort(
+          s"Cannot derive an MCP JSON Schema for ${tpe.show}: field '${field.name}' has " +
+            "@jsonAliases, and a value sent under an alias would not be checked against the " +
+            "field's schema. Remove the aliases, or provide a given " +
+            s"McpInputCodec[${tpe.show}] (decoder + schema) whose schema describes every name."
+        )
       val fieldTpe = tpe.memberType(field)
       val derived = schemaFor(fieldTpe, tpe :: seenProducts, input)
       val param = MacroUtils.fieldParamMetadata(tpe, field, input)
       val schema = param.fold(derived)(meta => applyParam(derived, meta))
       val required = param.fold(!isOption(fieldTpe) && !defaulted.contains(field.name))(_.required)
-      (field.name, schema, required)
+      (wireName(symbol, field, rename), schema, required)
     }
     (members.map((name, schema, _) => name -> schema), members.collect { case (n, _, true) => n })
 
+  /** The JSON member name zio-json's derived codecs use for `field`: its `@jsonField`, or else its
+    * own name passed through the class's `@jsonMemberNames` format.
+    */
+  private def wireName(using Quotes)(
+      owner: quotes.reflect.Symbol,
+      field: quotes.reflect.Symbol,
+      rename: String => String
+  ): String =
+    constructorParameter(owner, field)
+      .flatMap(zioJsonStringAnnotation(_, "jsonField"))
+      .orElse(zioJsonStringAnnotation(field, "jsonField"))
+      .getOrElse(rename(field.name))
+
+  private def fieldAnnotation(using Quotes)(
+      owner: quotes.reflect.Symbol,
+      field: quotes.reflect.Symbol,
+      name: String
+  ): Option[quotes.reflect.Term] =
+    (field :: constructorParameter(owner, field).toList)
+      .flatMap(_.annotations)
+      .find(_.tpe.typeSymbol.fullName == s"zio.json.$name")
+
+  private def constructorParameter(using Quotes)(
+      owner: quotes.reflect.Symbol,
+      field: quotes.reflect.Symbol
+  ): Option[quotes.reflect.Symbol] =
+    owner.primaryConstructor.paramSymss.flatten.find(_.name == field.name)
+
   /** `derived` with one field's `@Param` applied: description, examples, and a `schema` fragment
-    * that replaces the derived property (see `MacroUtils.applyMetadata`). Goes through
-    * [[MacroUtils.injectSchemaMetadata]] with a node that has no structure, so the rules are the
-    * ones a root field has always had.
+    * that replaces the derived property (see `MacroUtils.applyMetadata`).
     */
   private def applyParam(derived: Expr[Json], meta: ParamMetadata)(using Quotes): Expr[Json] =
     '{
-      MacroUtils.injectSchemaMetadata(
+      MacroUtils.applyMetadata(
         $derived,
-        SchemaMetadataNode(metadata =
-          Some(
-            ParamMetadata(
-              description = ${ Expr(meta.description) },
-              examples = ${ Expr(meta.examples) },
-              required = ${ Expr(meta.required) },
-              schema = ${ Expr(meta.schema) }
-            )
-          )
+        ParamMetadata(
+          description = ${ Expr(meta.description) },
+          examples = ${ Expr(meta.examples) },
+          required = ${ Expr(meta.required) },
+          schema = ${ Expr(meta.schema) }
         )
       )
     }
@@ -559,8 +600,7 @@ object JsonSchemaMacro:
     *     are the best description available (what `derives JsonDecoder` produces without a
     *     configuration); anything else needs an `McpSchema`, as for every other custom codec.
     *
-    * `@jsonHintNames` takes a `JsonMemberFormat`. zio-json's own formats are applied here, at
-    * expansion time; a `CustomCase` function cannot be, and is refused.
+    * For `@jsonHintNames` see [[zioJsonFormat]].
     */
   private def sumCodecSettings(using Quotes)(
       tpe: quotes.reflect.TypeRepr,
@@ -592,46 +632,59 @@ object JsonSchemaMacro:
             "the configuration out of scope where the tool is declared."
         )
 
-    val caseNames: String => String =
-      symbol.annotations.find(_.tpe.typeSymbol.fullName == "zio.json.jsonHintNames") match
-        case None => identity
-        case Some(Apply(_, List(argument))) =>
-          val format = argument match
-            case NamedArg(_, value) => value
-            case value => value
-          // A member of an object is spelled with the module class's `$` (`ziojson_03$.SnakeCase`).
-          MacroUtils.stripTerm(format).tpe.termSymbol.fullName.replace("$.", ".") match
-            case "zio.json.SnakeCase" => zio.json.SnakeCase
-            case "zio.json.CamelCase" => zio.json.CamelCase
-            case "zio.json.PascalCase" => zio.json.PascalCase
-            case "zio.json.KebabCase" => zio.json.KebabCase
-            case "zio.json.IdentityFormat" => zio.json.IdentityFormat
-            case "zio.json.ziojson_03.SnakeCase" => zio.json.ziojson_03.SnakeCase
-            case "zio.json.ziojson_03.KebabCase" => zio.json.ziojson_03.KebabCase
-            case _ =>
-              report.errorAndAbort(
-                s"Cannot derive an MCP JSON Schema for the sealed hierarchy $shown: the format of " +
-                  s"@jsonHintNames (${format.show}) is not one of zio-json's own (SnakeCase, " +
-                  "CamelCase, PascalCase, KebabCase, IdentityFormat), so the case names the codec " +
-                  "uses are not known when the schema is derived. Name the cases with @jsonHint, " +
-                  s"or provide a given McpInputCodec[$shown] (decoder + schema)."
-              )
-        case Some(other) =>
-          report.errorAndAbort(
-            s"Cannot derive an MCP JSON Schema for the sealed hierarchy $shown: unexpected " +
-              s"@jsonHintNames annotation ${other.show}. Provide a given McpInputCodec[$shown]."
-          )
-
     SumCodecSettings(
       discriminator = zioJsonStringAnnotation(symbol, "jsonDiscriminator"),
-      caseNames = caseNames,
+      caseNames = zioJsonFormat(tpe, "jsonHintNames"),
       enumValuesAsStrings = true
     )
 
-  /** The string argument of the zio-json annotation `name` (`jsonDiscriminator`, `jsonHint`) on
-    * `symbol`, when it carries one: a literal or a `final val` constant, positional or named. An
-    * argument that is not a compile-time constant is an error: the schema could not state the name
-    * the codec uses.
+  /** The `JsonMemberFormat` of the zio-json annotation `name` (`jsonHintNames` on a hierarchy,
+    * `jsonMemberNames` on a case class); names stay as they are without one. zio-json's own formats
+    * are applied here, at expansion time; a `CustomCase` function cannot be, and is refused.
+    */
+  private def zioJsonFormat(using Quotes)(
+      tpe: quotes.reflect.TypeRepr,
+      name: String
+  ): String => String =
+    import quotes.reflect.*
+    val shown = tpe.show
+    val (owner, names, remedy) =
+      if name == "jsonHintNames" then
+        (s"the sealed hierarchy $shown", "case names", "Name the cases with @jsonHint")
+      else (shown, "member names", "Name the fields with @jsonField")
+    tpe.typeSymbol.annotations.find(_.tpe.typeSymbol.fullName == s"zio.json.$name") match
+      case None => identity
+      case Some(Apply(_, List(argument))) =>
+        val format = argument match
+          case NamedArg(_, value) => value
+          case value => value
+        // A member of an object is spelled with the module class's `$` (`ziojson_03$.SnakeCase`).
+        MacroUtils.stripTerm(format).tpe.termSymbol.fullName.replace("$.", ".") match
+          case "zio.json.SnakeCase" => zio.json.SnakeCase
+          case "zio.json.CamelCase" => zio.json.CamelCase
+          case "zio.json.PascalCase" => zio.json.PascalCase
+          case "zio.json.KebabCase" => zio.json.KebabCase
+          case "zio.json.IdentityFormat" => zio.json.IdentityFormat
+          case "zio.json.ziojson_03.SnakeCase" => zio.json.ziojson_03.SnakeCase
+          case "zio.json.ziojson_03.KebabCase" => zio.json.ziojson_03.KebabCase
+          case _ =>
+            report.errorAndAbort(
+              s"Cannot derive an MCP JSON Schema for $owner: the format of @$name " +
+                s"(${format.show}) is not one of zio-json's own (SnakeCase, CamelCase, " +
+                s"PascalCase, KebabCase, IdentityFormat), so the $names the codec uses are not " +
+                s"known when the schema is derived. $remedy, or provide a given " +
+                s"McpInputCodec[$shown] (decoder + schema)."
+            )
+      case Some(other) =>
+        report.errorAndAbort(
+          s"Cannot derive an MCP JSON Schema for $owner: unexpected @$name annotation " +
+            s"${other.show}. Provide a given McpInputCodec[$shown]."
+        )
+
+  /** The string argument of the zio-json annotation `name` (`jsonDiscriminator`, `jsonHint`,
+    * `jsonField`) on `symbol`, when it carries one: a literal or a `final val` constant, positional
+    * or named. An argument that is not a compile-time constant is an error: the schema could not
+    * state the name the codec uses.
     */
   private def zioJsonStringAnnotation(using Quotes)(
       symbol: quotes.reflect.Symbol,
@@ -677,15 +730,17 @@ object JsonSchemaMacro:
         Expr.summon[McpSchema[t]].map { schema =>
           val typeName = Expr(tpe.show)
           '{
-            $schema.jsonSchema
-              .fromJson[Json]
-              .fold(
-                error =>
-                  throw new IllegalArgumentException(
-                    "Invalid McpSchema JSON for " + $typeName + ": " + error
-                  ),
-                identity
-              )
+            MacroUtils.embeddedSchema(
+              $schema.jsonSchema
+                .fromJson[Json]
+                .fold(
+                  error =>
+                    throw new IllegalArgumentException(
+                      "Invalid McpSchema JSON for " + $typeName + ": " + error
+                    ),
+                  identity
+                )
+            )
           }
         }
 

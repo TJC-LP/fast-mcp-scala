@@ -13,6 +13,7 @@ import zio.http.{Server as ZServer, *}
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.server.transport.JvmHttpBackend.given
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** `McpServerSettings.httpRoutes` (GH #120) as the zio-http backend renders it: in memory through
   * its `Routes`, and on a real port through netty. The decisions are the shared handler's
@@ -47,7 +48,7 @@ class JvmHttpRoutesTest extends AnyFunSuite with Matchers:
     )
 
   private def run(app: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(app.runZIO(req)))
+    runUnsafe(ZIO.scoped(app.runLocal(req)))
 
   private def get(path: String, headers: (String, String)*): Request =
     headers.foldLeft(Request.get(URL(Path.decode(path)))) { case (req, (name, value)) =>

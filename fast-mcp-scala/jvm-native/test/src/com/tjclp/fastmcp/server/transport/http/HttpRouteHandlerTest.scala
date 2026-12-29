@@ -9,6 +9,7 @@ import zio.*
 
 import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.server.transport.{HttpRequestGuards, TransportBackend}
+import com.tjclp.fastmcp.testkit.LocalHost
 
 /** `McpServerSettings.httpRoutes` (GH #120) on the shared handler, on the JVM and on Scala Native:
   * what a route answers, which gates a request to it meets and in which order, and that the MCP
@@ -42,7 +43,7 @@ class HttpRouteHandlerTest extends AnyFunSuite with Matchers:
       headers: Map[String, String] = Map.empty,
       body: String = ""
   ): HttpRequest =
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     HttpRequest(method, path, lookup, lookup, ZIO.succeed(body))
 
   /** `handle`, checked against `admit`: whenever `admit` answers on the head alone it answers what

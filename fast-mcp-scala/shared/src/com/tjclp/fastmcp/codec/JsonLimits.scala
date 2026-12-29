@@ -5,6 +5,8 @@ import scala.collection.mutable
 
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.core.FloatNarrowing
+
 /** Structural bounds on client-supplied JSON: frame length, nesting depth, per-object member count,
   * per-array element count, total value count, and the magnitude of number literals. Pure and
   * platform-neutral (JVM, Scala.js, Scala Native) — depends only on zio-json's [[Json]] AST. Lives
@@ -269,11 +271,21 @@ private[fastmcp] object JsonLimits:
     *   whether some JSON STRING in the value is written as a number with more digits or a larger
     *   exponent than the bounds allow. Not a violation by itself (a `String` parameter may hold any
     *   text); the caller checks what such a value decoded into — see [[decodedNumberViolation]]
+    * @param extreme
+    *   whether some number, or string that spells one, is outside the range of a `Float` or not
+    *   finite: the caller checks whether it became a `Float` or a `Double` it does not fit in
+    * @param judged
+    *   the validator's verdict on numbers that must not be rounded, if the value carries one
     */
-  final class NumberScan(val violation: Option[Violation], val numericString: Boolean)
+  final class NumberScan(
+      val violation: Option[Violation],
+      val numericString: Boolean,
+      val extreme: Boolean,
+      val judged: Option[FloatNarrowing.Verdict]
+  )
 
   /** The shared result for a value with nothing to report: the common case allocates nothing. */
-  val CleanScan: NumberScan = new NumberScan(None, false)
+  val CleanScan: NumberScan = new NumberScan(None, false, false, None)
 
   /** The number bounds only, over a whole argument value — the guard in front of every argument
     * decoder ([[DefaultDecodeContext.decodeRaw]]), which must hold for values that never crossed
@@ -288,21 +300,23 @@ private[fastmcp] object JsonLimits:
   @SuppressWarnings(Array("org.wartremover.warts.Var"))
   def scanNumbers(json: Json, bounds: Bounds): NumberScan =
     json match
-      case n: Json.Num =>
-        numberViolation(n.value, bounds) match
-          case None => CleanScan
-          case found => new NumberScan(found, false)
-      case s: Json.Str =>
-        if numericStringOutOfRange(s.value, bounds) then new NumberScan(None, true) else CleanScan
-      case _: Json.Obj | _: Json.Arr =>
+      case _: Json.Obj | _: Json.Arr | _: Json.Num | _: Json.Str =>
         // A list as the stack: a flat argument object allocates nothing beyond its one cell.
         var stack: List[Json] = json :: Nil
         var found: Option[Violation] = None
         var numericString = false
+        var extreme = false
+        var judged: Option[FloatNarrowing.Verdict] = None
         def visit(child: Json): Unit = child match
-          case n: Json.Num => found = numberViolation(n.value, bounds)
+          case n: Json.Num =>
+            found = numberViolation(n.value, bounds)
+            if !extreme && !FloatNarrowing.isOrdinary(n.value) then extreme = true
+            n.value match
+              case number: FloatNarrowing.Judged => judged = Some(number.verdict)
+              case _ => ()
           case s: Json.Str =>
             if !numericString && numericStringOutOfRange(s.value, bounds) then numericString = true
+            if !extreme && FloatNarrowing.isExtremeText(s.value) then extreme = true
           case _: Json.Obj | _: Json.Arr => stack = child :: stack
           case _ => ()
         while found.isEmpty && stack.nonEmpty do
@@ -321,9 +335,37 @@ private[fastmcp] object JsonLimits:
               while found.isEmpty && i < length do
                 visit(elems(i))
                 i += 1
-            case _ => ()
-        if found.isEmpty && !numericString then CleanScan else new NumberScan(found, numericString)
+            case scalar => visit(scalar)
+        if found.isEmpty && !numericString && !extreme && judged.isEmpty then CleanScan
+        else new NumberScan(found, numericString, extreme, judged)
       case _ => CleanScan
+
+  /** Whether some object in `json`, at any depth, has two members of one name. Iterative. The names
+    * of an object are compared pairwise while they are few and sorted otherwise: `n log n`
+    * comparisons whatever the names are, and no hash table a client could fill with collisions.
+    */
+  @SuppressWarnings(Array("org.wartremover.warts.Var"))
+  def repeatsMember(json: Json): Boolean =
+    var stack: List[Json] = json :: Nil
+    var found = false
+    while !found && stack.nonEmpty do
+      val node = stack.head
+      stack = stack.tail
+      node match
+        case Json.Obj(fields) =>
+          found = repeats(fields)
+          fields.foreach((_, value) => stack = value :: stack)
+        case Json.Arr(elements) => elements.foreach(element => stack = element :: stack)
+        case _ => ()
+    found
+
+  private def repeats(fields: zio.Chunk[(String, Json)]): Boolean =
+    val n = fields.length
+    if n <= 8 then (1 until n).exists(i => (0 until i).exists(j => fields(i)._1 == fields(j)._1))
+    else
+      val names = fields.map(_._1).toArray
+      java.util.Arrays.sort(names, java.util.Comparator.naturalOrder[String]())
+      (1 until n).exists(i => names(i) == names(i - 1))
 
   /** True when `s` could be read as a number by zio-json's string-accepting numeric decoders —
     * `[-](digits|.)*[(e|E)[+|-]digits]` and nothing else — and is written with more digits or a

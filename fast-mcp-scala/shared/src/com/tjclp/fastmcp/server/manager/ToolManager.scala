@@ -9,8 +9,9 @@ import scala.jdk.CollectionConverters.*
 import zio.*
 import zio.json.ast.Json
 
-import codec.DefaultDecodeContext
+import codec.{DefaultDecodeContext, JsonLimits}
 import core.*
+import jsonrpc.ArgumentError
 import server.*
 
 /** Context-aware tool handler.
@@ -159,6 +160,12 @@ class ToolManager[R](validateInput: Boolean = true) extends Manager[ToolDefiniti
       check
     }
 
+  /** The parsed `inputSchema` of the definition currently stored under `name`, kept with its
+    * compiled check so that a call does not parse it again.
+    */
+  private[fastmcp] def inputSchemaOf(name: String): Option[Json] =
+    getToolDefinition(name).map(inputCheckFor(name, _).schema)
+
   /** Whether calls to `name` are validated against its `inputSchema`, and what that schema declares
     * that the validator does not enforce. `None` for an unknown tool.
     */
@@ -172,32 +179,59 @@ class ToolManager[R](validateInput: Boolean = true) extends Manager[ToolDefiniti
   def inputValidationReport: Map[String, ToolInputValidation] =
     tools.keySet().asScala.iterator.flatMap(name => inputValidation(name).map(name -> _)).toMap
 
-  /** Reject arguments that do not conform to the tool's advertised `inputSchema`. Wire arguments
-    * are already `Json`; values passed in process go through the same coercion the default decoder
-    * applies (`DefaultDecodeContext.toJsonAst`), so the validator sees what the decoder will see.
+  /** The failure of a call in which an object repeats a member name, `None` for a tool whose
+    * arguments are not validated. Such an object has no single value: the validator would judge
+    * every occurrence and the handler receive one of them.
+    */
+  private[fastmcp] def repeatedMemberError(name: String): Option[ToolArgumentError] =
+    inputValidation(name).filter(_.enforced).map(_ => repeatedMember(name))
+
+  private def repeatedMember(name: String): ToolArgumentError =
+    new ToolArgumentError(
+      s"Invalid arguments for tool '$name': an object has two members of the same name"
+    )
+
+  /** Reject arguments that do not conform to the tool's advertised `inputSchema`, and return the
+    * ones the handler is called with. Wire arguments are already `Json`; values passed in process
+    * go through the same coercion the default decoder applies (`DefaultDecodeContext.toJsonAst`),
+    * so the validator sees what the decoder will see. The arguments come back unchanged, except
+    * that a number close to a constant of the schema may carry what the validator found out about
+    * rounding it (`JsonSchemaValidator.judgeRounding`).
     */
   private def checkArguments(
       name: String,
       definition: ToolDefinition,
       arguments: Map[String, Any]
-  ): ZIO[Any, Throwable, Unit] =
-    if !validateInput then ZIO.unit
+  ): ZIO[Any, Throwable, Map[String, Any]] =
+    if !validateInput then ZIO.succeed(arguments)
     else
       val check = inputCheckFor(name, definition)
-      if !check.requested || !check.validator.constrains then ZIO.unit
+      if !check.requested then ZIO.succeed(arguments)
+      else if !check.validator.constrains then
+        // Nothing to compare with, so values passed in process are not converted.
+        val repeats = arguments.valuesIterator.exists {
+          case json: Json => JsonLimits.repeatsMember(json)
+          case _ => false
+        }
+        if repeats then ZIO.fail(repeatedMember(name)) else ZIO.succeed(arguments)
       else
-        ZIO
-          .attempt {
-            val fields = Chunk.fromIterator(
-              arguments.iterator.map((key, value) => key -> DefaultDecodeContext.toJsonAst(value))
-            )
-            check.validator.validate(Json.Obj(fields))
-          }
-          .flatMap {
-            case None => ZIO.unit
-            case Some(reason) =>
-              ZIO.fail(new ToolArgumentError(s"Invalid arguments for tool '$name': $reason"))
-          }
+        ZIO.attempt {
+          val fields = Chunk.fromIterator(
+            arguments.iterator.map((key, value) => key -> DefaultDecodeContext.toJsonAst(value))
+          )
+          val sent = Json.Obj(fields)
+          def describe(reason: String) = s"Invalid arguments for tool '$name': $reason"
+          if JsonLimits.repeatsMember(sent) then throw repeatedMember(name)
+          check.validator
+            .validate(sent)
+            .foreach(reason => throw new ToolArgumentError(describe(reason)))
+          check.validator.judgeRounding(sent, describe) match
+            case Json.Obj(judged) =>
+              arguments ++ judged.indices
+                .filterNot(i => judged(i)._2 eq fields(i)._2)
+                .map(judged(_))
+            case _ => arguments
+        }
 
   /** List all registered tool definitions
     */
@@ -231,10 +265,10 @@ class ToolManager[R](validateInput: Boolean = true) extends Manager[ToolDefiniti
       (definition, handler) = entry
 
       // Enforce the advertised inputSchema before any handler code runs.
-      _ <- checkArguments(name, definition, arguments)
+      checked <- checkArguments(name, definition, arguments)
 
       // Call the handler
-      result <- handler(arguments, context)
+      result <- handler(checked, context)
     yield result
 
   /** Get a tool handler by name
@@ -268,7 +302,8 @@ object ToolManager:
       val definition: ToolDefinition,
       val requested: Boolean,
       val validator: JsonSchemaValidator
-  )
+  ):
+    lazy val schema: Json = definition.inputSchema.toAst
 
   private object InputCheck:
 
@@ -293,4 +328,4 @@ class ToolExecutionError(message: String, cause: Option[Throwable] = None)
   * `ToolManager.callTool` before the handler runs; on the wire it becomes an `isError` tool result
   * carrying the message, like any other failed call.
   */
-class ToolArgumentError(message: String) extends ToolError(message)
+class ToolArgumentError(message: String) extends ToolError(message) with ArgumentError

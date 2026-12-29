@@ -343,7 +343,8 @@ scanAnnotations[P.type]: 1 duplicate registration(s) in P — @Tool name 'add' <
 ```
 
 The check is per scanned object; duplicates across objects, or between annotations and typed
-contracts on the same server, remain a runtime overwrite with a warning. `scanAnnotations[T]`
+contracts on the same server, remain a runtime overwrite with a warning (for templates that differ
+only in placeholder names, since 1.4.0; before, both stayed registered and either could answer). `scanAnnotations[T]`
 also fails at compile time when `T` is not an object's singleton type.
 
 ### 5.3 Annotation arguments must be literals; description-only tools keep their method name
@@ -386,8 +387,18 @@ the same placeholder shape (`users://{id}` vs `users://{userId}`) log a warning.
   bound address, or whose `Origin` is not the server's own, gets 403. If a reverse proxy forwards
   its own `Host` to a loopback listener, list that name: `allowedHosts =
   Some(Set("mcp.example.com"))`; `dnsRebindingProtection = false` is the explicit opt-out. A
-  non-loopback bind with no allow-list is not guarded and now logs a WARN at startup. See
+  non-loopback bind with no allow-list logs a WARN at startup. See
   [transports.md](./transports.md#host--origin-validation).
+- **After 1.3.0 the guard covers more:**
+  - A listener on `0.0.0.0` or `::` with no allow-list checks the connections that arrive on
+    loopback. A reverse proxy or sidecar on the same machine or in the same pod that forwards its
+    public `Host` now gets 403: set `allowedHosts = Some(Set("mcp.example.com"))`. The first refusal
+    is logged and says so. A published container port usually arrives on the bridge address, not on
+    loopback, and keeps working.
+  - A request without `Host` is refused where names are checked. Health probes that speak HTTP/1.0
+    must send a `Host`.
+  - An empty `host`, and an IPv4 `host` that is not four decimal numbers (`127.1`, `0`), fail at
+    startup unless `allowedHosts` is set or the guard is off. Write `127.0.0.1` or `0.0.0.0`.
 - **`stateless` governs only the legacy adapter.** Every MCP 2026-07-28 request is stateless
   and answers on a per-request SSE stream regardless; `stateless = true` selects the JSON-reply
   shape for 2025-11-25 clients. Enabling `tasks` together with `stateless` no longer fails at

@@ -7,6 +7,7 @@ import zio.*
 import zio.http.*
 
 import com.tjclp.fastmcp.{*, given}
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** `McpServerSettings.sseRetryInterval` as the zio-http backend writes it. What the setting means,
   * reply by reply, is `SseRetryHandlerTest` (the shared handler, JVM and Scala Native) and the
@@ -29,7 +30,7 @@ class JvmHttpSseRetryTest extends AnyFunSuite with Matchers:
     )
 
   private def run(routes: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   private def post(
       routes: Routes[Any, Response],

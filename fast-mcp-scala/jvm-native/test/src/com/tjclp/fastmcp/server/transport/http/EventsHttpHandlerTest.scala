@@ -10,6 +10,7 @@ import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.core.LoggingLevel
 import com.tjclp.fastmcp.server.transport.TransportBackend
 import com.tjclp.fastmcp.testkit.Eventually
+import com.tjclp.fastmcp.testkit.LocalHost
 
 case class HttpEventArgs(region: Option[String])
 case class HttpEventData(id: String)
@@ -51,7 +52,7 @@ class EventsHttpHandlerTest extends AnyFunSuite with Matchers:
       "mcp-protocol-version" -> "2026-07-28",
       "mcp-method" -> method
     ) ++ extra
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     val body =
       s"""{"jsonrpc":"2.0","id":7,"method":"$method","params":{$params"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"""
     runUnsafe(to.handle(HttpRequest("POST", "/mcp", lookup, lookup, ZIO.succeed(body))))

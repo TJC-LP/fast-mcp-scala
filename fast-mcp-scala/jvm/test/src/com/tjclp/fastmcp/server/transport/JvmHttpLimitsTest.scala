@@ -10,6 +10,7 @@ import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.macros.RegistrationMacro.*
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** The input limits over the JVM HTTP transport (both the streamable and stateless adapters and the
   * 2026-07-28 modern path), with LOWERED `LimitSettings` and bodies of a few KB — independent of
@@ -51,7 +52,7 @@ class JvmHttpLimitsTest extends AnyFunSuite with Matchers:
     )
 
   private def run(routes: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   private def bodyOf(resp: Response): String = runUnsafe(resp.body.asString)
 

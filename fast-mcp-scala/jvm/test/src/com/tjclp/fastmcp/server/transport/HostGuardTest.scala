@@ -211,10 +211,11 @@ class HostGuardTest extends AnyFunSuite with Matchers:
     ) shouldBe false
   }
 
-  test("explicit allowedOrigins entries win regardless of Host, after normalisation") {
+  test("explicit allowedOrigins entries win whatever allowed name Host is, after normalisation") {
     val origins = Set("https://app.example.com:443", "http://localhost:3000")
     HostGuard.isAllowed(sameHost, Some("https://app.example.com"), hosts, origins) shouldBe true
-    HostGuard.isAllowed(None, Some("https://app.example.com"), hosts, origins) shouldBe true
+    // A listed origin does not stand in for a missing Host.
+    HostGuard.isAllowed(None, Some("https://app.example.com"), hosts, origins) shouldBe false
     HostGuard.isAllowed(
       Some("127.0.0.1:8000"),
       Some("HTTPS://App.Example.com:443"),
@@ -262,10 +263,13 @@ class HostGuardTest extends AnyFunSuite with Matchers:
     HostGuard.isAllowed(Some("x"), Some("null"), Set.empty, Set.empty) shouldBe true
   }
 
-  test("Host matching is unchanged: hostname with port stripped, verbatim host:port, absent ok") {
+  test("Host matching: hostname with port stripped, verbatim host:port, absent refused") {
     allowed(Some("127.0.0.1:65000"), None) shouldBe true
     allowed(Some("127.0.0.1"), None) shouldBe true
-    allowed(None, None) shouldBe true
+    allowed(None, None) shouldBe false
+    // Where no Host name is checked, none is required.
+    HostGuard.isAllowed(None, None, Set.empty, Set("https://app.example.com")) shouldBe true
+    HostGuard.isAllowed(None, None, Set.empty, Set.empty) shouldBe true
     allowed(Some("evil.example.com"), None) shouldBe false
     allowed(Some("evil.example.com:8000"), None) shouldBe false
   }
@@ -314,6 +318,10 @@ class HostGuardTest extends AnyFunSuite with Matchers:
     HostGuard.loopbackHostNames("::0:1").isDefined shouldBe true
     HostGuard.loopbackHostNames("::ffff:127.0.0.1") shouldBe
       Some(base + "[::ffff:127.0.0.1]")
+    HostGuard.loopbackHostNames("::ffff:7f00:2") shouldBe
+      Some(base + "127.0.0.2" + "[::ffff:7f00:2]")
+    HostGuard.loopbackHostNames("0:0:0:0:0:ffff:127.0.0.1").isDefined shouldBe true
+    HostGuard.loopbackHostNames("[::FFFF:7F00:1]").isDefined shouldBe true
   }
 
   test("loopbackHostNames: wildcards, LAN and public addresses, names and junk are not loopback") {
@@ -368,7 +376,7 @@ class HostGuardTest extends AnyFunSuite with Matchers:
     verdict(McpServerSettings(), "127.0.0.2:8000") shouldBe false // not this listener's address
     verdict(McpServerSettings(), "localhost:8000", Some("http://localhost:8000")) shouldBe true
     verdict(McpServerSettings(), "localhost:8000", Some("http://evil.example.com")) shouldBe false
-    HostGuard.isAllowed(None, None, McpServerSettings()) shouldBe true // non-browser client
+    HostGuard.isAllowed(None, None, McpServerSettings()) shouldBe false
     HostGuard.isAllowed(None, Some("http://evil.example.com"), McpServerSettings()) shouldBe false
   }
 
@@ -407,6 +415,46 @@ class HostGuardTest extends AnyFunSuite with Matchers:
     settings.hostGuardPolicy.mode shouldBe HostGuard.Mode.AutomaticLoopback
     verdict(settings, "evil.example.com") shouldBe false
     verdict(settings, "localhost:8000") shouldBe true
+  }
+
+  test("policy: a connection on loopback is held to the loopback names on any unlisted bind") {
+    def onLoopback(settings: McpServerSettings, host: String, origin: Option[String] = None) =
+      settings.hostGuardPolicy.forConnection(onLoopback = true).allows(Some(host), origin)
+    for bind <- List("0.0.0.0", "::", "[::]", "::ffff:0.0.0.0") do
+      withClue(s"host = $bind") {
+        val settings = McpServerSettings(host = bind)
+        onLoopback(settings, "localhost:8000") shouldBe true
+        onLoopback(settings, "[::1]:8000", Some("http://[::1]:8000")) shouldBe true
+        onLoopback(settings, "evil.example.com") shouldBe false
+        onLoopback(settings, "localhost:8000", Some("http://evil.example.com")) shouldBe false
+        // The opt-out and both allow-lists decide by themselves.
+        onLoopback(settings.copy(dnsRebindingProtection = false), "evil.example.com") shouldBe true
+        onLoopback(settings.copy(allowedHosts = Some(Set("mcp.example.com"))), "mcp.example.com") shouldBe
+          true
+        onLoopback(
+          settings.copy(allowedOrigins = Some(Set("https://app.example.com"))),
+          "mcp.example.com",
+          Some("https://app.example.com")
+        ) shouldBe true
+      }
+    // A name that turns out to be a loopback address, with the name itself allowed.
+    val named = McpServerSettings(host = "Dev-Box")
+    onLoopback(named, "dev-box:8000") shouldBe true
+    onLoopback(named, "localhost:8000") shouldBe true
+    onLoopback(named, "evil.example.com") shouldBe false
+    val withOrigins = named.copy(allowedOrigins = Some(Set("http://localhost:5173")))
+    onLoopback(withOrigins, "dev-box:8000", Some("http://localhost:5173")) shouldBe true
+    onLoopback(withOrigins, "evil.example.com", Some("http://localhost:5173")) shouldBe false
+    // A loopback bind has one policy.
+    val automatic = McpServerSettings().hostGuardPolicy
+    automatic.forConnection(onLoopback = true) should be theSameInstanceAs automatic
+  }
+
+  test("isLoopbackPeer: the source of a loopback connection, not a sidecar's 127.0.0.6") {
+    for peer <- List("127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::1%lo0") do
+      withClue(peer)(HostGuard.isLoopbackPeer(peer) shouldBe true)
+    for peer <- List("127.0.0.6", "10.0.0.1", "::", "::ffff:10.0.0.1", "fe80::1", "") do
+      withClue(peer)(HostGuard.isLoopbackPeer(peer) shouldBe false)
   }
 
   test("policy: a non-loopback bind with nothing listed is unprotected (and flagged as such)") {

@@ -42,6 +42,7 @@ class RequestContextHandlerTest extends AnyFunSuite with Matchers:
     )
 
   private val base = Map(
+    "host" -> "localhost",
     "accept" -> "application/json, text/event-stream",
     "content-type" -> "application/json"
   )
@@ -251,6 +252,31 @@ class RequestContextHandlerTest extends AnyFunSuite with Matchers:
       )
     )
     without should include("email=<none>")
+  }
+
+  test("two users behind one peer address have task limits of their own with a header key") {
+    val handler = makeHandler(
+      identity.copy(tasks =
+        TaskSettings(
+          enabled = true,
+          maxConcurrentPerSession = 1,
+          ownerKey = TaskOwnerKey.CustomWithHeaders((_, header) => header("X-Forwarded-Email"))
+        )
+      )
+    )
+    val taskMeta =
+      s""""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"${Tasks.ExtensionId}":{}}}}"""
+    def create(user: String): String =
+      val request = post(
+        modernHeaders("slow-whoami") ++ List("x-forwarded-email" -> user),
+        s"""{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"slow-whoami","arguments":{},$taskMeta}}"""
+      )
+      runUnsafe(handler.post(request.copy(clientKey = Some("10.0.0.1")))) match
+        case HttpReply.Json(_, body, _) => body
+        case reply => payload(reply)
+    create("ada@example.com") should include(""""resultType":"task"""")
+    create("ada@example.com") should include("Task concurrency limit exceeded")
+    create("bob@example.com") should include(""""resultType":"task"""")
   }
 
   test("a task keeps the headers of the request that created it, not of the request polling it") {

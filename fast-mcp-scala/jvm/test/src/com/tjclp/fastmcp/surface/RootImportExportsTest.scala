@@ -76,6 +76,13 @@ class RootImportExportsTest extends AnyFunSuite:
       val byTransport = TaskSettings(enabled = true, ownerKey = TaskOwnerKey.Transport)
       val byPrincipal =
         TaskSettings(enabled = true, ownerKey = TaskOwnerKey.Custom(_.transportClientKey))
+      val behindProxy = McpServerSettings(
+        contextHeaders = Set("x-forwarded-user"),
+        tasks = TaskSettings(
+          enabled = true,
+          ownerKey = TaskOwnerKey.CustomWithHeaders((_, header) => header("x-forwarded-user"))
+        )
+      )
     """))
   }
 

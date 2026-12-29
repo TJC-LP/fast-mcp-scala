@@ -491,14 +491,18 @@ class JsServerHttpTest extends AsyncFlatSpec with Matchers with BeforeAndAfterAl
           headers = js.Dynamic.newInstance(js.Dynamic.global.Headers)(js.Dictionary(headers.toSeq*)),
           text = js.Any.fromFunction0(() => js.Promise.resolve[String](body))
         )
-      val json = Map("content-type" -> "application/json", "accept" -> "application/json")
+      val json = Map(
+        "host" -> "127.0.0.1:1",
+        "content-type" -> "application/json",
+        "accept" -> "application/json"
+      )
       def call(req: js.Dynamic): Future[(Int, String)] =
         fromJsPromise(opts.fetch(req, js.undefined.asInstanceOf[js.Dynamic]))
           .flatMap(resp => text(resp).map(body => (status(resp), body)))
       for
         errorBody <- text(errorResponse)
         // First-party boundary: a request object that makes handleFetch throw synchronously
-        // (`new URL("not a url")`) must resolve — not reject — to a JSON-RPC 500.
+        // (no `headers`) must resolve — not reject — to a JSON-RPC 500.
         boundaryResponse <- fromJsPromise(
           opts.fetch(
             js.Dynamic.literal(url = "not a url", method = "POST"),
@@ -1572,6 +1576,81 @@ class JsServerHttpTest extends AsyncFlatSpec with Matchers with BeforeAndAfterAl
         owners.size shouldBe 2
         owners should not contain None
         owners.flatten.filter(_.startsWith("client:")).size shouldBe 2
+      checked.andThen { case _ => handle.stop() }
+    }
+  }
+
+  it should "be bucketed per user behind one address when the owner key reads a header" in {
+    val userPort = 28994
+    val settings = McpServerSettings(
+      host = "127.0.0.1",
+      port = userPort,
+      httpEndpoint = "/mcp",
+      contextHeaders = Set("x-forwarded-user"),
+      tasks = TaskSettings(
+        enabled = true,
+        maxConcurrentPerSession = 1,
+        ownerKey = com.tjclp.fastmcp.core.TaskOwnerKey
+          .CustomWithHeaders((_, header) => header("X-Forwarded-User"))
+      )
+    )
+    val server = com.tjclp.fastmcp.server.McpServer("JsHttpUserBucketServer", "0.1.0", settings)
+    val blocky = McpTool
+      .withSchema[PingArgs, String](name = "blocky", inputSchema = pingSchema)
+      .contextual((_, _) => ZIO.never.as("done"))
+      .withTaskSupport(TaskSupport.Optional)
+    val taskMeta =
+      s""""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"${Tasks.ExtensionId}":{}}}}"""
+    def modern(user: String): Future[String] =
+      fetchAt(
+        userPort,
+        js.Dynamic.literal(
+          method = "POST",
+          headers = jsonHeaders(
+            "mcp-protocol-version" -> "2026-07-28",
+            "mcp-method" -> "tools/call",
+            "mcp-name" -> "blocky",
+            "x-forwarded-user" -> user
+          ),
+          body =
+            s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"blocky","arguments":{"msg":"x"},$taskMeta}}"""
+        )
+      ).flatMap(text)
+    // A legacy session per call, all from one address and without the header.
+    def legacy(): Future[String] =
+      for
+        init <- fetchAt(
+          userPort,
+          js.Dynamic.literal(method = "POST", headers = jsonHeaders(), body = legacyInitBody)
+        )
+        _ <- text(init)
+        reply <- fetchAt(
+          userPort,
+          js.Dynamic.literal(
+            method = "POST",
+            headers =
+              jsonHeaders("mcp-session-id" -> header(init, "mcp-session-id").getOrElse("")),
+            body =
+              """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"blocky","arguments":{"msg":"x"},"task":{}}}"""
+          )
+        )
+        body <- text(reply)
+      yield body
+    runZio(server.tool(blocky) *> server.buildRouterWithTasks).flatMap { (router, taskManager) =>
+      val tm = taskManager.getOrElse(fail("tasks enabled but no TaskManager"))
+      val handle = JsTransportBackend.startBun(router, Runtime.default, settings, onStop = tm.shutdown)
+      val checked = for
+        ada <- modern("ada")
+        adaAgain <- modern("ada")
+        bob <- modern("bob")
+        session1 <- legacy()
+        session2 <- legacy()
+      yield
+        ada should include(""""taskId"""")
+        adaAgain should include("concurrency limit")
+        bob should include(""""taskId"""")
+        session1 should include(""""taskId"""")
+        session2 should include("concurrency limit")
       checked.andThen { case _ => handle.stop() }
     }
   }

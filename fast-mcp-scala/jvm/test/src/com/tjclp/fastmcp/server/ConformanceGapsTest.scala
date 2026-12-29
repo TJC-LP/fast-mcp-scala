@@ -29,7 +29,7 @@ class ConformanceGapsTest extends AnyFunSuite with Matchers:
     val allowed = Set("127.0.0.1", "localhost", "[::1]")
     HostGuard.isAllowed(Some("127.0.0.1:8077"), None, allowed, Set.empty) shouldBe true
     HostGuard.isAllowed(Some("localhost:8077"), Some("http://localhost:8077"), allowed, Set.empty) shouldBe true
-    HostGuard.isAllowed(None, None, allowed, Set.empty) shouldBe true // absent Host is not the rebinding threat
+    HostGuard.isAllowed(None, None, allowed, Set.empty) shouldBe false
     HostGuard.isAllowed(Some("evil.example.com"), None, allowed, Set.empty) shouldBe false
     HostGuard.isAllowed(Some("127.0.0.1:8077"), Some("http://evil.example.com"), allowed, Set.empty) shouldBe false
   }

@@ -10,6 +10,7 @@ import zio.json.ast.Json
 import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.core.Protocol
 import com.tjclp.fastmcp.server.transport.{ModernHttpValidation, TransportBackend}
+import com.tjclp.fastmcp.testkit.LocalHost
 
 /** The legacy stateless adapter (`stateless = true`) has no `initialize`, so the revision a reply
   * is written for comes from the request's `mcp-protocol-version` header (review of #157): the
@@ -56,7 +57,7 @@ class LegacyStatelessRevisionTest extends AnyFunSuite with Matchers:
       "accept" -> "application/json, text/event-stream",
       "content-type" -> "application/json"
     ) ++ version.map("mcp-protocol-version" -> _)
-    val lookupHeader: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookupHeader: String => Option[String] = LocalHost.lookup(headers)
     val req = HttpRequest("POST", "/mcp", lookupHeader, lookupHeader, ZIO.succeed(body))
     runUnsafe(handler.handle(req)) match
       case HttpReply.Json(200, reply, _) => reply

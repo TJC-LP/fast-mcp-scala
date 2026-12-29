@@ -33,8 +33,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpContext.principal`: the caller as `WebhookSettings` identified it, in event sources.
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
+- `TaskOwnerKey.CustomWithHeaders`: a task owner key derived from an allow-listed request header.
 
 ### Security
+
+All of these concern what reaches a handler (TJC-9386).
+
+- Annotated `@Tool`, `@Prompt` and `@Resource` methods decode under the server's `limits`. They used
+  the default limits, so a tighter `maxNumberDigits`, `maxNumberExponent` or bound on embedded JSON
+  did not apply to them. Jars compiled against 1.0.0 to 1.3.0 need a recompile.
+- A number that conforms to the schema as written and breaks it once rounded to a `Double` or `Float`
+  parameter is refused. So is a number the type cannot hold (`1e400`, and `1e-400`, which became
+  `0.0`), on tools, prompts and resource templates.
+- Tool arguments in which an object repeats a member name, at any depth, are refused. The validator
+  judged both members, the handler received one.
+- Derived schemas follow zio-json's `@jsonField` and `@jsonMemberNames`, so a renamed field is
+  checked under the name the decoder reads. An `outputSchema` leaves out `@jsonExclude` fields.
+- A `@Param(schema)` fragment on a number that names no JSON type keeps the derived `type`:
+  `{"minimum": 1}` no longer admits `"0"`.
+- A local `$ref` in a `McpSchema`, `McpInputCodec` or `@Param(schema)` keeps its meaning where the
+  schema is embedded. It pointed at the tool's root, where it usually found nothing and enforced
+  nothing.
+- The server warns at startup about each tool whose `inputSchema` declares constraints it does not
+  enforce (`pattern`, `format`, a `$ref` that leads nowhere).
+  `McpServerSettings.acknowledgedUnenforcedSchemas` silences it by name.
+- `McpContext.elicit` returns an accepted answer only if it conforms to `requestedSchema`, and `elicit`
+  and `elicitUrl` accept no action but `accept`, `decline` and `cancel`.
+
+- **A `StackOverflowError` in a handler no longer ends the JVM server** (TJC-9387). A client that
+  could make a tool, prompt, resource, completion, event source or extension recurse with the length
+  of its input ended the process for everybody. The call now fails, on zio-http, the socket backend
+  and stdio. An `OutOfMemoryError` stays fatal.
+- **Malformed UTF-8 on stdin no longer ends the JVM stdio server** (TJC-9387). It is read as U+FFFD,
+  as on Scala Native and Bun, and the frames around it are answered.
+- **A defect in a handler is answered with a fixed text and logged** (TJC-9387). The `-32603` reply
+  carried the exception's message, and nothing was logged. A handler that throws before it returns
+  its effect, and a result encoder that throws, now fail like the effect itself, on both registration
+  paths.
+- **Failing prompts, completions, extension methods, event sources and settings callbacks no longer
+  send the exception's message to the client** (TJC-9387). They answer with a fixed text, and the
+  exception is logged.
+- **A failing skill provider no longer sends its exception's message to the client** (TJC-9387), in
+  `skills/list`, `skills/get` and `resources/directory/read`.
+- **`McpServerSettings.maskToolErrors`** (TJC-9387) keeps the messages of tool exceptions from the
+  client; it is off by default. In either case the exception is now logged, and its class name is no
+  longer sent when it has no message.
+- **Overlapping resource templates are resolved the same way every time, most specific first**
+  (TJC-9387). Which of `repos://private/{name}` and `repos://{owner}/{name}` answered depended on hash
+  order. A template that differs from a registered one only in placeholder names now replaces it.
+
+- **Skill approvals** (TJC-9392): an entry that lists a file more than once has no
+  `HeldEntry.approvalKey`, is never the `sameContentSet` as another, and verifies no file. A server
+  could swap the two listings and have content loaded that the user never approved. `sameContentSet`
+  is also false for an entry with another `uri` and for one `SkillVerifier.validateEntry` refuses.
+- **Webhooks**, none of it in a release (TJC-9392): an endpoint's reply is checked for depth and
+  size before it is parsed; on Scala Native a deeply nested one ended the process.
+- Webhook verifications are limited per caller (5 a minute) and per address connected to (10 a
+  minute), no longer per host name: names cost nothing, and one caller could use up a shared host's
+  allowance. The record of them has a fixed maximum size.
+- What webhook subscriptions keep of their requests is limited in bytes
+  (`WebhookSettings.withMaxSubscriptionBytes`).
+- An event that a webhook endpoint refuses no longer makes the server remember every later one that
+  was accepted.
+- The `terminated` message to a webhook endpoint ends with its last retry, and its subscription
+  counts towards the limits until then. It could wait for ever.
 
 - A string request id or progress token is at most 512 characters, on every transport and revision. A
   legacy session could be made to remember 64 cancelled ids of a megabyte each, and every message of
@@ -56,6 +118,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every open `subscriptions/listen` counts towards `changeNotifications.maxListeners` and
   `maxListenersPerClient`, and `subscriptions/listen` and `events/stream` refuse a request with
   oversized metadata, which was kept for as long as the stream was open (TJC-9388).
+- **A cancelled or expired task stays charged for its request while its body runs** (TJC-9391). The
+  byte budgets of `TaskSettings` released the charge when the task ended, although a synchronous
+  body still held the request, so a client could make the server keep several times the configured
+  bytes. The charge now ends with the body, on `tasks/cancel`, TTL expiry, session release and
+  shutdown.
+- **Legacy task limits apply per client, not per session** (TJC-9391). One client could open many
+  legacy sessions and fill the pool that all legacy clients share. The running, stored and byte
+  limits now hold across all sessions of one peer address (or `TaskSettings.ownerKey`).
+- **Task limits per user behind a proxy** (TJC-9391). `TaskOwnerKey.Custom` never saw the identity an
+  authenticating proxy forwards, so users behind one could not be told apart.
+  `TaskOwnerKey.CustomWithHeaders` can read the headers listed in `contextHeaders`. See
+  `docs/tasks.md`, "Per-client limits behind a proxy".
+- **Input request keys use SHA-256** (TJC-9391). The key that ties an answer to its question was a
+  64-bit FNV-1a hash, for which two questions with the same key can be constructed; asked in
+  parallel, one could receive the other's answer.
+- Where the Host/Origin guard checks names, a request without `Host` is refused; it used to pass. The
+  socket backend answers an HTTP/1.1 request without `Host` with 400 (TJC-9390).
+- A listener on `0.0.0.0` or `::` with no allow-list holds connections that arrive on loopback to the
+  loopback names, so a web page in a browser on the same machine cannot reach it by DNS rebinding
+  (TJC-9390).
+- A loopback `host` in an unusual spelling no longer runs without the guard: IPv4-mapped forms are
+  recognised, a host name that resolves to loopback is covered, and an empty or ambiguous value is
+  refused at startup (TJC-9390).
+- Scala Native: a `host` that does not resolve, or a bracketed IPv6 literal (`[::1]`), no longer binds
+  every interface. The first fails at startup, the second binds the address it names (TJC-9390).
+- Bun: a `Host` that is not one `host[:port]` is refused before the request path is read, whatever
+  the guard checks, and a target with a `#` is no longer the endpoint. The spellings that do reach
+  the endpoint are documented (TJC-9390).
+- An integer `Mcp-Param-*` header is accepted as `42` or `42.0` only. `+42`, `042`, `4.2e1` and other
+  spellings of the same number, which a gateway may read differently, are a mismatch (TJC-9390).
+- The `Mcp-Param-*` rules of a tool registered or replaced while the server runs are checked, also
+  without `changeNotifications` (TJC-9390).
+- A request in an older protocol version whose `Mcp-Method`, `Mcp-Name` or `Mcp-Param-*` header
+  disagrees with its body is refused before dispatch. These headers were ignored there (TJC-9390).
+- `McpServerSettings.sessionPrincipal` ties a legacy session to the caller that opened it. A session
+  id is documented as the credential it is (TJC-9390).
 - A client that vanishes without closing its connection loses it after two minutes on the socket
   backend and on zio-http, by TCP keepalive, and one peer address can no longer hold every connection
   with quiet event streams. A few hundred requests could occupy the socket backend until it was
@@ -76,6 +174,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Compatibility
 
+- **Calls that were accepted and are now refused** (`isError`, or an error reply for prompts and
+  resources): repeated member names; numbers outside the range of a `Double` / `Float` parameter, and
+  the strings `"NaN"` and `"Infinity"` read as one; numbers sent as strings to a numeric parameter
+  whose `@Param(schema)` names no type. A malformed elicitation answer fails the `elicit` call
+  (`-32603`).
+- **Source that no longer compiles**: `@jsonAliases` on a field of an input type and
+  `@jsonMemberNames(CustomCase(...))` on a derived type (define an `McpInputCodec`); a `@Param(schema)`
+  with a local `$ref` whose target is not in the literal. A fragment can no longer refer to other
+  parts of the tool's schema.
+- **Advertised schemas that change**: members renamed by `@jsonField` / `@jsonMemberNames`, the added
+  `type`, and rewritten `$ref`s, all described above.
+- **What is derived at compile time needs a recompile**: the names from `@jsonField` and
+  `@jsonMemberNames`, the refused annotations and the kept `$ref`s apply to schemas that this release
+  expands, not to a jar compiled against 1.0.0 to 1.3.0.
+- New WARN lines at startup. Tools with `java.time`, `UUID`, `URI` or `Set` parameters are among those
+  reported, although their decoders do the check.
+- Replies change where a handler fails with an exception that is not an `McpError`; the codes are the
+  same. Prompts say `Error rendering prompt '<name>'` without the cause; completions, extension methods
+  and event sources `Internal error`, `Invalid argument`, `Invalid params` or `Operation timed out`;
+  skill providers `The skill provider failed`. `McpError.fromThrowable` returns these texts too. Fail
+  with an `McpError` to tell the client something. A tool's defect (`ZIO.die`, a throw outside the
+  effect) is now an `isError` result like any other tool failure, not a `-32603` error.
+- Exceptions from handlers now appear in the server's log, as warnings with a stack trace.
+- When several resource templates match a URI, another one than before may answer. See the README.
+- `HeldEntry.approvalKey`, `HeldEntry.sameContentSet` and `SkillVerifier.verifyFile` fail closed on
+  malformed entries, see Security. For an entry that `validateEntry` accepts nothing changes, except
+  that a refreshed entry with another `uri` is not the same content set.
+- **A reverse proxy or sidecar on the same machine in front of a `0.0.0.0` listener** needs
+  `allowedHosts` with the public name it forwards; without it the proxy's requests are now 403. See
+  `docs/upgrading.md`.
+- A request without `Host` is 403 (400 for HTTP/1.1 on the socket backend) where it was served. HTTP/1.0
+  health probes must send one.
+- An empty `host`, or an IPv4 `host` that is not four decimal numbers (`127.1`, `0`), fails at startup
+  unless `allowedHosts` is set or `dnsRebindingProtection = false`.
+- Bun: a `Host` with an empty port (`example.com:`) is refused also when the guard is off.
+- A legacy POST that repeats `Mcp-Method`, `Mcp-Name` or an `Mcp-Param-*` header, or whose header
+  contradicts its body, is 400 with `-32020`.
 - **HTTP connections are now closed when their client makes no progress**, on zio-http and Bun as
   already on the socket backend: after 60 seconds without a request, 60 seconds plus one per 4 KiB for
   a request to arrive, and 30 seconds of not reading a reply. Slow handlers and quiet streams are not
@@ -103,12 +238,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raise `maxListenersPerClient` there. A request that holds more than 256 JSON values or 16 KiB of
   text besides its filter is refused with `-32602`, as is a filter far beyond
   `limits.maxSubscriptionsPerSession` and `maxSubscribedChars`.
+- Legacy (2025-11-25) tasks of all sessions from one peer address now share one owner allowance
+  (`maxConcurrentPerSession`, `maxStoredPerOwner`, `maxBytesPerOwner`). Behind a reverse proxy that
+  is all legacy clients together: set `TaskOwnerKey.CustomWithHeaders`. An existing
+  `TaskOwnerKey.Custom` function is now called for legacy tasks too, and one that throws fails their
+  creation.
+- A create or a result can be refused (`-32003`) while cancelled bodies that have not returned hold
+  the byte budget.
+- The keys in `inputRequests` are longer (`input-<64 hex digits>-<n>`). A multi-round-trip exchange
+  that was started on an older version and is retried on this one does not match its answers: the
+  client is asked again.
+- `TaskOwnerKey` has a third case, `CustomWithHeaders`; a `match` over it that must be exhaustive
+  needs it.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
-- `McpServerSettings` gained two fields, `events` and `connections`. The 25-field constructor, `apply` and `copy` of
-  1.3.0 stay as hidden forwarders. Source code that uses `McpServerSettings.apply` as a function
-  value, or matches all 25 fields in a pattern, needs the new fields.
+- `McpServerSettings` gained five fields: `events`, `acknowledgedUnenforcedSchemas`,
+  `maskToolErrors`, `sessionPrincipal` and `connections`. The 25-field constructor, `apply` and
+  `copy` of 1.3.0 stay as hidden forwarders. Source code that uses `McpServerSettings.apply` as a
+  function value, or matches all 25 fields in a pattern, needs the new fields.
 - `McpServerApp` has a new member `events`. An application object that already defines a member of
   that name must rename it.
 

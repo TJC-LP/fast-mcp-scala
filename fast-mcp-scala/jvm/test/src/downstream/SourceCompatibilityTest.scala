@@ -142,6 +142,9 @@ class SourceCompatibilityTest extends AnyFunSuite with Matchers:
       Nil,
       ChangeNotificationSettings(),
       EventSettings(),
+      Set.empty,
+      false,
+      None,
       ConnectionSettings()
     ) shouldBe allServerFields
     val routers = RouterBuilder.build[Any]

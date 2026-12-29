@@ -41,17 +41,25 @@ Hardening knobs worth knowing when you deploy over HTTP
   a web page open in a browser on the same machine. That is the job of the Host/Origin guard in
   the next item, which is why it is on by default for a loopback bind.
 - The DNS-rebinding / browser-CSRF guard checks every request's `Host` and `Origin` (403 on
-  refusal). The `Host` hostname must be an allowed name, and a present `Origin` is matched as a
+  refusal). The `Host` hostname must be an allowed name (a request without `Host` is refused the
+  same way; the socket backend and Bun answer an HTTP/1.1 one with 400), and a present `Origin` is matched as a
   full origin (`scheme://host:port`) against the request `Host` or the `allowedOrigins`
   allow-list; cross-port loopback origins, `null`, and malformed ports are refused. Which names
   are allowed:
   - **loopback bind, nothing configured (the default): on automatically**, for `localhost`,
-    `127.0.0.1`, `[::1]` and the bound address, on any port;
+    `127.0.0.1`, `[::1]` and the bound address, on any port. Loopback is recognised in the form
+    `localhost`, `127.x.y.z` (four decimal numbers), and any spelling of `::1` or of an IPv4-mapped
+    `127.x.y.z`. An empty `host` and other IPv4 forms (`127.1`, `2130706433`, `0x7f000001`) are
+    refused at startup, because platforms read them differently;
   - `allowedHosts = Some(names)`: exactly those names, on any bind address. IPv6 literals are
     listed in bracket form (`"[::1]"`). This is what a loopback listener behind a reverse proxy
     that forwards its own `Host` needs;
-  - **non-loopback bind (`0.0.0.0`, a LAN address) with no allow-list: OFF**, because the names
-    clients use cannot be inferred — startup logs a WARN. Such a deployment needs `allowedHosts`
+  - **non-loopback bind (`0.0.0.0`, a LAN address, a host name) with no allow-list: only
+    connections on loopback are checked**, for the loopback names (and `host` itself when it is a
+    name): a browser on the same machine reaches such a listener too. Everything that arrives on
+    another address is served whatever its `Host`, because the names clients use cannot be
+    inferred — startup logs a WARN. zio-http and Bun report only where a connection came from, so
+    there "on loopback" means from `127.0.0.1` or `::1`. Such a deployment needs `allowedHosts`
     (and `allowedOrigins` for browser front-ends on another origin) **and** an authenticating
     proxy in front of it;
   - `dnsRebindingProtection = false` is the explicit opt-out: every `Host` and `Origin` is
@@ -86,12 +94,34 @@ Hardening knobs worth knowing when you deploy over HTTP
   framing must be exact. Anything else is answered `400` and the connection is closed. This
   narrows what a front end can be made to disagree about; it does not replace a proxy that
   normalises or rejects malformed requests itself.
-- On a 2026-07-28 POST the routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`,
-  `Mcp-Param-*`) must each appear once: a repeat is refused with `-32020` on every backend, so a
-  gateway that authorises on one occurrence and the server can never act on different ones. A
-  gateway should still reject repeats itself rather than pick one. (Bun joins a repeated header
-  into one value before the server sees it; there the joined value is what is compared with the
-  body.)
+- The routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) must each
+  appear once on a POST: a repeat is refused with `-32020` on every backend, so a gateway that
+  authorises on one occurrence and the server can never act on different ones. (Bun joins a
+  repeated header into one value before the server sees it; there the joined value is what is
+  compared with the body.) A tool's `Mcp-Param-*` rules are those of the tool as registered at the
+  moment of the call.
+- **A gateway that authorises on these headers** must do three things itself:
+  - Require `MCP-Protocol-Version: 2026-07-28`, and refuse a request without it. The client chooses
+    the protocol version, and older versions, which the server also speaks (`stateless = true` does
+    not turn them off), have no routing headers: on such a request the server refuses a header that
+    contradicts the body, but it cannot ask for one that is missing.
+  - Decode the value before comparing it. `Mcp-Name` and `Mcp-Param-*` may be sent plain or as
+    `=?base64?...?=` (padded, canonical Base64 of the UTF-8 text), whether or not the value needs
+    it. The server accepts both spellings and compares the decoded text exactly, with one
+    exception: an integer `N` is accepted as its decimal digits, or those followed by `.0`
+    (`42`, `42.0`; the specification asks for that), and never as `+42`, `042`, `42.00` or `4.2e1`.
+  - Refuse a repeated header, and any spelling it cannot bring to that form.
+- A live `Mcp-Session-Id` (legacy sessions) is a bearer credential: whoever presents it can use the
+  session, read and cancel its tasks, answer its pending requests and end it. Keep it out of logs,
+  traces and tool results; `McpContext.sessionId` and `protocolSessionId` return it. On a server
+  that several users reach through an authenticating proxy, set `sessionPrincipal`: a session then
+  belongs to the caller that opened it, and its id is an unknown one to everybody else
+  ([docs/transports.md](docs/transports.md#who-may-use-a-session-sessionprincipal)).
+- On Bun the path of a request is read from a URL that Bun builds, not from the request line. A
+  `Host` that is not one `host[:port]` is refused before the path is looked at, and
+  [docs/transports.md](docs/transports.md#the-endpoint-path-and-methods) lists the spellings of the
+  request target that reach the endpoint there. A proxy that decides by path should forward
+  normalised paths only.
 - `contextHeaders` (empty by default) exposes the listed request headers to handlers through
   `McpContext.header`. The library does not authenticate them: they are whatever the peer sent,
   so list a header only when a proxy in front of the server sets or strips it on every request,
@@ -165,29 +195,52 @@ Hardening knobs worth knowing when you deploy over HTTP
   tasks are released even when the request that removed it is itself cut short.
 - Transport failures and defects answer a fixed JSON-RPC error (400/413/500) with no exception
   text, stack trace, or path, on the JVM and on Bun regardless of `NODE_ENV`.
+- An exception from a prompt, resource, completion, skill provider, extension or event source is
+  answered with a fixed text and logged on the server. **A tool is the exception**: its exception's
+  message is sent to the client, because models use it to correct their calls. Set
+  `maskToolErrors = true` when your tools can throw exceptions that name paths, hosts or statements;
+  an `McpError` still reaches the client
+  ([docs/transports.md](docs/transports.md#when-a-handler-fails)).
+- On the JVM a handler that overflows the stack fails its own call and not the server. An
+  `OutOfMemoryError` ends the process. On Scala Native a stack overflow can end the process too, so
+  a handler there must bound what it recurses over, regular expressions included.
+- A resource URI that several templates match is served by the most specific one
+  ([README.md](README.md#resources-static-and-templated)), so a stricter handler for `repos://private/{name}` is not
+  bypassed by one for `repos://{owner}/{name}`.
 - Modern Tasks IDs are bearer handles: possession grants access to that task
-  ([docs/tasks.md](docs/tasks.md)). Per-client task caps are keyed on the peer address the HTTP
-  transport supplies (`TaskOwnerKey.Transport`); behind a reverse proxy every client collapses to
-  one address, so use `TaskOwnerKey.Custom` with an authenticated principal. `_meta` and
-  `clientInfo` are client-controlled and are never used as a key.
+  ([docs/tasks.md](docs/tasks.md)). Per-client task caps, for modern and legacy tasks alike, are
+  keyed on the peer address the HTTP transport supplies (`TaskOwnerKey.Transport`), however many
+  legacy sessions that client opens; behind a reverse proxy every client collapses to one address,
+  so use `TaskOwnerKey.CustomWithHeaders` with a header in which the proxy puts the authenticated
+  principal ([example](docs/tasks.md#per-client-limits-behind-a-proxy)). The proxy must replace that
+  header on every request. `_meta` and `clientInfo` are client-controlled: the default never uses
+  them as a key, and a custom key must not either.
 - The task store is bounded in entries and in bytes. Besides the running and stored caps,
   `TaskSettings.maxRequestBytes` (2 MiB) caps what a running task keeps of its request,
   `maxResultBytes` (8 MiB) caps one stored result, and `maxBytesPerOwner` (16 MiB) /
   `maxBytesTotal` (128 MiB per pool, two pools) cap what the store retains per client and in
   total, so retained memory does not depend on what clients send or tools return. The figures are
-  estimated heap bytes; a finished task keeps its result only, never its request
-  ([docs/tasks.md](docs/tasks.md#memory-bounds)). The per-client budget follows the same owner key
-  as the caps above: behind a reverse proxy, without `TaskOwnerKey.Custom`, all clients share one
-  owner budget, and a client with many peer addresses is held by the pool budget only.
+  estimated heap bytes; a finished task keeps its result only, never its request, and a tool body
+  that is still running after its task was cancelled, expired or released stays charged for its
+  request until it returns ([docs/tasks.md](docs/tasks.md#memory-bounds)). The per-client budget
+  follows the same owner key as the caps above: behind a reverse proxy, without
+  `TaskOwnerKey.CustomWithHeaders`, all clients share one owner budget, and a client with many peer
+  addresses is held by the pool budget only.
 - Each tool's advertised `inputSchema` is enforced on `tools/call` before the handler runs
   (`validateToolInput`, on by default, every transport and platform): a value outside a declared
   `enum`, bound, length, type, `required` list or `additionalProperties` rule is answered with an
-  `isError` result and never reaches the handler. The built-in validator covers a documented
+  `isError` result and never reaches the handler. That holds for the value the handler receives: a
+  number that breaks a constraint only after it was rounded to a `Double` or `Float` parameter is
+  refused, as is one the type cannot hold, and an object that repeats a member name is refused
+  whole. The built-in validator covers a documented
   subset of JSON Schema and deliberately does not evaluate `pattern` (no backtracking regular
   expression is ever run on client input), `format`, `multipleOf` or `uniqueItems`; a handler
   that relies on one of those, or that runs with validation switched off, must check it itself.
+  The server logs a WARN at startup for each tool that declares a keyword it does not enforce, and
   `McpServer.toolInputValidation` lists, per tool, whether enforcement is on and which declared
   keywords are skipped ([docs/custom-types.md](docs/custom-types.md#what-the-server-enforces)).
+  The answer to `McpContext.elicit` is held to the `requestedSchema` by the same validator, and only
+  the actions `accept`, `decline` and `cancel` are delivered.
   Schema validation is input hygiene, not authorization.
 - `scanAnnotations` binds each `@Tool` / `@Resource` / `@Prompt` to the exact annotated overload,
   and duplicate registrations within one object are compile-time errors, so the advertised schema

@@ -34,16 +34,16 @@ val server = McpServer(
 | `defaultTtlMs` | 1 hour | TTL applied when the requestor does not supply one. |
 | `maxTtlMs` | 24 hours | Upper bound; requestor-supplied TTLs above this are clamped. A requested TTL of zero or less is refused with `-32602` (since 1.1.0). |
 | `pollIntervalMs` | `Tasks.DefaultPollIntervalMs` | `pollInterval` advertised back to clients in `tasks/get` responses. |
-| `maxConcurrentPerSession` | `64` | Running (non-terminal) tasks per **owner**: the legacy protocol session id, or the modern client key derived by `ownerKey` (keyless modern requests share one anonymous bucket). Creations beyond it are rejected with `-32602`. |
+| `maxConcurrentPerSession` | `64` | Running (non-terminal) tasks per **owner**: the client key derived by `ownerKey`, whatever number of legacy sessions that client opens (up to 1.3.0 each legacy session was an owner of its own). Creations beyond it are rejected with `-32602`. |
 | `maxConcurrentTotal` | `1024` | Running-task ceiling per **pool** (legacy-session tasks and modern bearer tasks are counted separately, so neither can starve the other). `-32003` when exceeded; must be ≥ `maxConcurrentPerSession`. |
 | `maxStoredPerOwner` | `256` | Stored entries per owner, terminal results included. At the cap the owner's oldest terminal entry older than `minResultRetentionMs` is evicted to admit the new task; if none qualifies the create is refused with `-32003`. |
 | `maxStoredTotal` | `4096` | Stored entries per pool, terminal results included. At the cap the creating owner's own oldest eligible entry is evicted first, then the oldest eligible entry of the owner holding the most stale results; an owner whose results are all inside the grace is never a victim; otherwise `-32003`. |
 | `minResultRetentionMs` | `30 000` | A terminal result younger than this is never evicted by a cap (only by its own TTL), so a client always gets at least 30 s to collect it. |
 | `sweepIntervalMs` | `1 000` | Upper bound on the single TTL sweeper's sleep; TTLs are honoured within this slack, measured on the monotonic clock. |
-| `ownerKey` | `TaskOwnerKey.Transport` | How modern bearer tasks are bucketed per client: `Transport` uses the transport-supplied peer address; `TaskOwnerKey.Custom(f)` derives a key (an authenticated principal) behind a reverse proxy. |
+| `ownerKey` | `TaskOwnerKey.Transport` | How tasks are bucketed per client, modern and legacy: `Transport` uses the transport-supplied peer address; `TaskOwnerKey.CustomWithHeaders(f)` derives a key from a header the reverse proxy sets — see [Per-client limits behind a proxy](#per-client-limits-behind-a-proxy). |
 | `maxRequestBytes` | 2 MiB | What one running task may keep of the request that created it (estimated bytes, see [Memory bounds](#memory-bounds)), together with the input requests it is waiting on and the responses it has been given. A larger request is refused with `-32602` before anything is started. |
 | `maxResultBytes` | 8 MiB | One stored result or failure (estimated bytes). A task whose result is larger ends `failed` and the result is not kept. |
-| `maxBytesPerOwner` | 16 MiB | Everything the store holds for one owner: the request of each running task plus each stored result. Must be ≥ `maxRequestBytes` and ≥ `maxResultBytes`. |
+| `maxBytesPerOwner` | 16 MiB | Everything the store holds for one owner: the request of each task whose body is still running (also after the task was cancelled or removed) plus each stored result. Must be ≥ `maxRequestBytes` and ≥ `maxResultBytes`. |
 | `maxBytesTotal` | 128 MiB | The same budget per pool (legacy-session tasks and modern bearer tasks are separate pools, so the store as a whole holds at most twice this). Must be ≥ `maxBytesPerOwner`. |
 | `cancelGraceMs` | `1 000` | How long `tasks/cancel` waits for the task's body to stop before it answers. After that the task is recorded `cancelled` although its body is still running — see [Cancelling a task](#cancelling-a-task). `0` does not wait. Since 1.1.0. |
 
@@ -65,8 +65,11 @@ estimate of the data it keeps reachable:
   `tasks/update` that does not fit is refused (`-32602` for `maxRequestBytes`, `-32003` for a
   budget) and stores nothing; input requests that do not fit fail the task.
 - **Once a task is terminal** its entry keeps the result only — not the task's fiber, and nothing
-  of the request. The request's charge is swapped for the result's. A result or failure above
-  `maxResultBytes` is not kept: the task ends `failed` with a message naming the setting.
+  of the request. The request's charge is swapped for the result's. The exception is a body that
+  is still running after its task was cancelled, expired, or released with its session: it still
+  holds the request, so the owner and the pool stay charged for it until the body returns. A
+  result or failure above `maxResultBytes` is not kept: the task ends `failed` with a message
+  naming the setting.
 - **Budgets.** The charges of one owner stay within `maxBytesPerOwner` and those of one pool within
   `maxBytesTotal` at all times. A create that does not fit evicts stored results older than
   `minResultRetentionMs` — the owner's own oldest first; for the pool budget then those of the
@@ -86,8 +89,8 @@ A result of another type, which only code calling `TaskManager.create` directly 
 charged a flat 256 bytes.
 
 Size the budgets to the heap: at the defaults the store retains at most 2 × 128 MiB of charged
-data. Tools that return large results should raise `maxResultBytes` (and the two budgets with it)
-or return a resource link instead.
+data, including the requests of bodies that outlive their task. Tools that return large results
+should raise `maxResultBytes` (and the two budgets with it) or return a resource link instead.
 
 ## Opting in per tool
 
@@ -129,7 +132,11 @@ contract can instead start as a request and hand off later: see
 
 A tool asks its client for input the same way inside a task as outside one: `McpContext.elicit`,
 `createMessage`, `listRoots` or `sendRequest`. Outside a task the call ends the request with an
-`input_required` result and the client retries the request with `inputResponses` (MRTR). Inside a
+`input_required` result and the client retries the request with `inputResponses` (MRTR). Either way
+the answer to `elicit` is checked before the tool gets it: `action` must be `accept`, `decline` or
+`cancel`, and accepted content must conform to `requestedSchema`, within the keywords the server
+[enforces](./custom-types.md#what-the-server-enforces). Otherwise the call fails, and with it the
+task. Inside a
 2026-07-28 task there is no reply left to give, so the task waits instead:
 
 1. The task's status becomes `input_required`. `tasks/get` returns `inputRequests`: every request
@@ -285,16 +292,56 @@ session.
 
 Tasks dispatch is native router middleware; there is no transport-layer special-casing.
 
-Modern bearer tasks are bucketed per client for the running and stored caps above. By default
+Tasks are bucketed per client for the running, stored and byte caps above. By default
 (`TaskOwnerKey.Transport`; `TaskOwnerKey` lives in `com.tjclp.fastmcp.core` and is root-exported
 since 1.0.0) the bucket key is the peer address supplied by the HTTP transport
-(zio-http `remoteAddress`, Bun `server.requestIP`); requests that arrive without a key share one
-anonymous bucket bounded by the per-owner cap. Behind a reverse proxy every peer collapses to one
-address, so use `TaskOwnerKey.Custom` to derive the key from an authenticated principal instead;
-`_meta` and `clientInfo` are client-controlled and must never be used as a key unless the proxy
-rewrites them. The pool ceilings are a documented residual: a client controlling
+(zio-http `remoteAddress`, Bun `server.requestIP`, the socket's address on the socket backend).
+Modern requests that arrive without a key share one anonymous bucket bounded by the per-owner cap.
+
+Legacy tasks follow the same rule, in a pool of their own: all legacy sessions opened from one
+address share one allowance, so opening more sessions gives a client no more tasks. (Up to 1.3.0
+every session had an allowance of its own.) When the policy yields no key, a legacy task is
+charged to the peer address, and to its session where no address is known (stdio). Only the
+accounting is shared. A session still sees, polls and cancels its own tasks only, and ending it
+releases its own tasks only. What sessions of one client do share is the stored-entry cap and the
+byte budget, so a new task of one can evict a result of another that is past
+`minResultRetentionMs`.
+
+The pool ceilings are a documented residual: a client controlling
 `maxConcurrentTotal / maxConcurrentPerSession` distinct peer addresses (16 at the defaults) can
 still fill a pool, so pair the peer-address key with edge rate limiting.
+
+### Per-client limits behind a proxy
+
+Behind a reverse proxy every peer is the proxy's address, and with the default policy all users
+share one bucket: one of them can use up the running cap for everyone, and evict everyone's older
+results. Key the bucket on the principal your authenticating proxy forwards in a header. List the
+header in `contextHeaders` and read it with `TaskOwnerKey.CustomWithHeaders`:
+
+```scala
+val settings = McpServerSettings(
+  contextHeaders = Set("x-forwarded-user"),
+  tasks = TaskSettings(
+    enabled = true,
+    ownerKey = TaskOwnerKey.CustomWithHeaders((_, header) => header("x-forwarded-user"))
+  )
+)
+```
+
+`header` answers what `McpContext.header` would in the request that creates the task: names
+compare case-insensitively, a header that is not listed is `None`, and a repeated header is its
+`", "`-joined value. The first argument is the `TaskOwnerContext` that `TaskOwnerKey.Custom` gets.
+A function that throws fails the task creation (`-32603`); one that returns `None` leaves a modern
+task in the shared anonymous bucket and a legacy one with the peer address.
+
+| Input | Trust it as a key? |
+|---|---|
+| `header(...)` | Only when the proxy **replaces** that header on every request (not appends to it) and clients cannot reach the server past the proxy. |
+| `context.transportClientKey` | Yes: the address of the connected peer. Behind a proxy it is the proxy's. For a legacy task it is the peer that opened the session. |
+| `context.clientInfo`, `context.meta` | No. The client writes them: it can use another user's value, or a new one for each request. |
+
+`TaskOwnerKey.Custom` has no access to headers, so it cannot tell the users behind a proxy apart
+unless the proxy rewrites the JSON body.
 
 ## Lifecycle and current limitations
 
@@ -414,7 +461,8 @@ fiber. What happens next depends on how the tool's body is written.
   task; the 2026-07-28 reply is the empty acknowledgement);
 - a legacy `tasks/result` waiter is answered `-32602` (`Task <id> was cancelled`), and the legacy
   session gets its `notifications/tasks/status`;
-- the entry is a stored result from then on and holds neither the fiber nor the request;
+- the entry is a stored result from then on and holds neither the fiber nor the request (the body
+  does, and is charged for it);
 - **the body keeps running until it returns.** Whatever it returns or throws then is dropped: the
   task stays `cancelled` and no second notification is sent. Its side effects still happen.
 
@@ -425,8 +473,9 @@ A body that outlives its cancellation is still running work, and it is counted a
 returns it keeps its place under `maxConcurrentPerSession` and `maxConcurrentTotal`, so a client
 cannot stack such bodies up by starting and cancelling tasks in turn (the next create is refused
 as it would be beside a running task). The same holds for a synchronous body whose task is removed
-by its TTL or with its session; until 1.1.0 those bodies ran uncounted. The byte budgets no longer
-charge the request such a body was started with; `maxRequestBytes` bounds it. A tool that can run
+by its TTL or with its session; until 1.1.0 those bodies ran uncounted. The request such a body was
+started with stays in memory until the body returns, and stays charged to the owner's and the
+pool's byte budgets for as long (up to 1.3.0 that charge ended with the task). A tool that can run
 long should still be written as an effect that can be interrupted: the grace bounds the client's
 wait, not the work.
 

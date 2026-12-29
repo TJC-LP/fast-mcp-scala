@@ -256,7 +256,9 @@ object JvmHttpBackend extends HttpTransportBackend:
       // The TCP peer address as seen by netty (`None` for in-memory `routes.runZIO` requests).
       clientKey = request.remoteAddress.map(_.getHostAddress),
       // One entry per field line: zio-http keeps a repeated header as separate entries.
-      headerNames = () => request.headers.iterator.map(_.headerName.toString)
+      headerNames = () => request.headers.iterator.map(_.headerName.toString),
+      // zio-http does not say which local address a connection arrived on, only where it came from.
+      onLoopback = request.remoteAddress.exists(a => HostGuard.isLoopbackPeer(a.getHostAddress))
     )
 
   /** Header lookup for the gates: a header sent more than once is seen as its `", "`-joined value
