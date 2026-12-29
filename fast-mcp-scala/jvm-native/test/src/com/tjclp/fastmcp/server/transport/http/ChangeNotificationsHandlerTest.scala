@@ -179,8 +179,16 @@ class ChangeNotificationsHandlerTest extends AnyFunSuite with Matchers:
         round.as(server.changeHub.registry.listenerCount)
       )(_ == 0)
     )
-    // The client reads at last: nothing is left for it, not even the result.
-    val all = runUnsafe(framesOf(reply).runCollect).map(_.data).toList
+    // The client reads at last: nothing is left for it, not even the result. The stream is broken
+    // off, not ended, which is what has the backend close the connection.
+    val (all, exit) = runUnsafe(
+      for
+        read <- Ref.make(List.empty[String])
+        exit <- framesOf(reply).runForeach(frame => read.update(_ :+ frame.data)).exit
+        all <- read.get
+      yield (all, exit)
+    )
+    exit.isInterrupted shouldBe true
     all.size should be <= 1
     all.foreach(_ should include("notifications/subscriptions/acknowledged"))
   }
