@@ -165,19 +165,24 @@ Hardening knobs worth knowing when you deploy over HTTP
   ([README.md](README.md#resources-static-and-templated)), so a stricter handler for `repos://private/{name}` is not
   bypassed by one for `repos://{owner}/{name}`.
 - Modern Tasks IDs are bearer handles: possession grants access to that task
-  ([docs/tasks.md](docs/tasks.md)). Per-client task caps are keyed on the peer address the HTTP
-  transport supplies (`TaskOwnerKey.Transport`); behind a reverse proxy every client collapses to
-  one address, so use `TaskOwnerKey.Custom` with an authenticated principal. `_meta` and
-  `clientInfo` are client-controlled and are never used as a key.
+  ([docs/tasks.md](docs/tasks.md)). Per-client task caps, for modern and legacy tasks alike, are
+  keyed on the peer address the HTTP transport supplies (`TaskOwnerKey.Transport`), however many
+  legacy sessions that client opens; behind a reverse proxy every client collapses to one address,
+  so use `TaskOwnerKey.CustomWithHeaders` with a header in which the proxy puts the authenticated
+  principal ([example](docs/tasks.md#per-client-limits-behind-a-proxy)). The proxy must replace that
+  header on every request. `_meta` and `clientInfo` are client-controlled: the default never uses
+  them as a key, and a custom key must not either.
 - The task store is bounded in entries and in bytes. Besides the running and stored caps,
   `TaskSettings.maxRequestBytes` (2 MiB) caps what a running task keeps of its request,
   `maxResultBytes` (8 MiB) caps one stored result, and `maxBytesPerOwner` (16 MiB) /
   `maxBytesTotal` (128 MiB per pool, two pools) cap what the store retains per client and in
   total, so retained memory does not depend on what clients send or tools return. The figures are
-  estimated heap bytes; a finished task keeps its result only, never its request
-  ([docs/tasks.md](docs/tasks.md#memory-bounds)). The per-client budget follows the same owner key
-  as the caps above: behind a reverse proxy, without `TaskOwnerKey.Custom`, all clients share one
-  owner budget, and a client with many peer addresses is held by the pool budget only.
+  estimated heap bytes; a finished task keeps its result only, never its request, and a tool body
+  that is still running after its task was cancelled, expired or released stays charged for its
+  request until it returns ([docs/tasks.md](docs/tasks.md#memory-bounds)). The per-client budget
+  follows the same owner key as the caps above: behind a reverse proxy, without
+  `TaskOwnerKey.CustomWithHeaders`, all clients share one owner budget, and a client with many peer
+  addresses is held by the pool budget only.
 - Each tool's advertised `inputSchema` is enforced on `tools/call` before the handler runs
   (`validateToolInput`, on by default, every transport and platform): a value outside a declared
   `enum`, bound, length, type, `required` list or `additionalProperties` rule is answered with an

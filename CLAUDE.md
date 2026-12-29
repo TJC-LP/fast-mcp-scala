@@ -418,13 +418,17 @@ val tool = McpTool[Args, Result](name = "expensive-op")(args => work(args))
   is evictable); one lazily started sweeper fiber per server on the monotonic clock; `create` is
   interruption-atomic; `Session.terminate` (DELETE, idle and session-cap eviction) interrupts
   in-flight requests and releases the session's tasks. Bearer tasks are bucketed per client by
-  `TaskSettings.ownerKey` (`TaskOwnerKey.Transport` = peer address on both HTTP backends; keyless
-  requests share one anonymous bucket; `TaskOwnerKey.Custom` behind an authenticating proxy).
+  `TaskSettings.ownerKey` (`TaskOwnerKey.Transport` = peer address on every HTTP backend; keyless
+  requests share one anonymous bucket; `TaskOwnerKey.CustomWithHeaders` reads a `contextHeaders`
+  header behind an authenticating proxy). Legacy tasks follow the same key in their own pool
+  (`TaskScope.legacy`; no key = the peer, then the session), while visibility and `releaseScope`
+  stay per session.
 - Byte bounds (estimated heap bytes, `manager/RetainedBytes.scala`): a running task is charged the
   request it keeps (`maxRequestBytes` 2 MiB, `-32602` beyond), a terminal entry its result
   (`maxResultBytes` 8 MiB, else the task ends `failed`) and holds neither its fiber nor the
-  request; `maxBytesPerOwner` 16 MiB / `maxBytesTotal` 128 MiB per pool evict stale results in the
-  stored-cap order, else `-32003` (create) or a discarded result (finish). The sweeper fiber runs
+  request; a body that outlives its entry keeps the request's charge until its fiber ends
+  (`TaskStore.lingering`, on cancel, TTL, session release and shutdown); `maxBytesPerOwner`
+  16 MiB / `maxBytesTotal` 128 MiB per pool evict stale results in the stored-cap order, else `-32003` (create) or a discarded result (finish). The sweeper fiber runs
   with the manager's own `FiberRefs`, never a request's.
 - A 2026-07-28 bearer task body emits no log or progress notification on any transport
   (`TaskHandoff.inBearerTask`; the extension does not support them on tasks). Legacy tasks do.
@@ -574,6 +578,7 @@ Key test classes:
 - `TaskManagerSpec` / `TaskTransportGuardTest` / `LifecycleSoakTest` - task store bounds, sweeper hygiene, `Session.terminate`, interruption atomicity, per-client buckets
 - `ChangeNotificationsSpec` (`shared/test/src`, all three platforms: capabilities per flag, the acknowledgement, delivery by filter and URI, registration publishing, `McpContext` publishers, coalescing, the slow-stream end, listener caps, cleanup on cancel / EOF / terminate, legacy sessions, `notifications/tasks`), `ChangeNotificationsHandlerTest` + `ChangeNotificationsStdioTest` + the "change notifications on the wire" case of `SocketHttpBackendTest` (`jvm-native/test`, JVM + Native), `JvmHttpChangeNotificationsTest` (zio-http), `JsChangeNotificationsTest` (Bun HTTP + stdio), `CapabilityBytesTest` (JVM: capabilities unchanged with the feature off)
 - `TaskMemoryBoundsTest` / `RetainedBytesTest` / `SessionOutboundBoundTest` (JVM), `JsSessionOutboundTest` (JS) - task store byte budgets and what a terminal entry keeps reachable, the size estimator, the bounded out-of-request channel per transport
+- `TaskOwnerAccountingSpec` / `InputRequestKeySpec` (`shared/test/src/.../server/router`, all three platforms) - whom a task is charged to (sessions of one peer, header keys, separate pools), and the SHA-256 input request keys
 - `UserMetaSpec` (`shared/test/src`, all three platforms; fixtures in `downstream/UserMetaFixtures.scala`) and `MetaAnnotationDiagnosticsTest` (JVM) - user `_meta` on both registration paths at the router: `tools/list` per revision, resource and template list entries, `resources/read` contents (static / templated, text / binary), tool result meta, the frames without meta pinned to the 1.2.0 bytes; the compile-time errors of the annotation literals
 - `MacroSchemaDxSpec` (`shared/test/src/downstream`, all three platforms) with `TypedCodecGapsTest` / `SchemaDecoderConsistencyTest` / `McpContextParameterTest` / `ParamSchemaAndDocTest` / `ResourceDxTest` / `DiagnosticsPolishTest` (JVM) - the GH #116 macro and schema DX rows: codecs for `Unit` / enum / `List` / tuple / Java enum, `McpContext` by type, `@Param(schema)` merge and validation, Scaladoc descriptions, template mime type and compile-time template validation, diagnostics wording and positions
 - `AnnotatedResultEncodingSpec` / `SealedHierarchySpec` (`shared/test/src/downstream`, all three platforms) / `AdtArgumentDiagnosticsTest` / `ResultRenderingTest` (JVM) - annotated results through a user-defined encoder vs the pinned 1.0 rendering, sealed-trait arguments (schema, decoding, `@jsonDiscriminator` / `@jsonHint`), the hierarchies that still need a codec

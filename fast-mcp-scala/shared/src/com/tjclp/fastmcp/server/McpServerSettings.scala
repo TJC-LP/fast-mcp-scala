@@ -14,13 +14,13 @@ import com.tjclp.fastmcp.core.Tasks
   * adapter — where all clients share one session identity — legacy task requests are refused with
   * `-32601`.
   *
-  * Store bounds. Every task is charged to an OWNER (the legacy protocol session id, or the modern
-  * client key derived by `ownerKey`) and to a POOL (legacy-session tasks and modern bearer tasks
-  * are counted separately, so a flood of freely minted legacy sessions can never starve bearer
-  * clients and vice versa). Running caps reject; stored caps first evict the oldest completed entry
-  * older than `minResultRetentionMs` and reject only when nothing is evictable. A legacy session's
-  * tasks are released (running ones interrupted) when the transport terminates the session
-  * (`DELETE`, idle eviction).
+  * Store bounds. Every task is charged to an OWNER (the client key derived by `ownerKey`, by
+  * default the peer address, however many legacy sessions that client opens) and to a POOL
+  * (legacy-session tasks and modern bearer tasks are counted separately, so legacy traffic can
+  * never starve bearer clients and vice versa). Running caps reject; stored caps first evict the
+  * oldest completed entry older than `minResultRetentionMs` and reject only when nothing is
+  * evictable. A legacy session's tasks are released (running ones interrupted) when the transport
+  * terminates the session (`DELETE`, idle eviction).
   *
   * @param enabled
   *   Master switch. When false, `tasks` capability is not advertised and `params.task` is ignored.
@@ -31,9 +31,9 @@ import com.tjclp.fastmcp.core.Tasks
   * @param pollIntervalMs
   *   `pollInterval` value advertised back to clients in `tasks/get` responses.
   * @param maxConcurrentPerSession
-  *   Running (non-terminal) tasks per OWNER: the legacy protocol session id, or the modern client
-  *   key derived by `ownerKey`; keyless modern requests share one anonymous bucket under this same
-  *   limit. Exceeding it is the caller's own fault: `-32602`.
+  *   Running (non-terminal) tasks per OWNER, the client key derived by `ownerKey`, in each pool.
+  *   Keyless modern requests share one anonymous bucket under this same limit; a keyless legacy
+  *   session (stdio) is an owner of its own. Exceeding it is the caller's own fault: `-32602`.
   * @param maxConcurrentTotal
   *   Ceiling on running tasks per POOL (legacy-session pool and modern-bearer pool, counted
   *   separately). Must be >= the per-owner cap and should be well above it — equal values let one
@@ -42,8 +42,8 @@ import com.tjclp.fastmcp.core.Tasks
   *   peer addresses (16 at the defaults) can still hold a pool at its ceiling (or, via
   *   `maxStoredTotal`, keep it full of fresh stored entries inside the retention grace), answering
   *   `-32003` to everyone else until its traffic stops; pair the peer-address key with edge rate
-  *   limiting / per-IP connection limits, or use `TaskOwnerKey.Custom` with an authenticated
-  *   principal.
+  *   limiting / per-IP connection limits, or use `TaskOwnerKey.CustomWithHeaders` with an
+  *   authenticated principal.
   * @param maxStoredPerOwner
   *   Stored entries per owner, terminal included. At the cap the owner's oldest terminal entry
   *   older than `minResultRetentionMs` is evicted to admit the new task (its result becomes
@@ -62,11 +62,12 @@ import com.tjclp.fastmcp.core.Tasks
   *   Upper bound on the single TTL sweeper's sleep; a TTL is honoured within this slack. Expiry and
   *   the retention grace are measured on the monotonic clock (wire timestamps stay wall-clock).
   * @param ownerKey
-  *   How modern bearer tasks are bucketed per client. `Transport` (default) uses the
-  *   transport-supplied `Session.clientKey` (the peer address on the shipped HTTP backends; `None`
-  *   -> one anonymous bucket). `Custom(f)` lets an operator behind an authenticating proxy derive a
-  *   key; `_meta`/`clientInfo` are client-controlled and must not be used as a key unless the proxy
-  *   rewrites them.
+  *   How tasks are bucketed per client, legacy and modern. `Transport` (default) uses the
+  *   transport-supplied `Session.clientKey` (the peer address on the shipped HTTP backends). Behind
+  *   an authenticating proxy, where all clients share the proxy's address, `CustomWithHeaders(f)`
+  *   derives the key from a header the proxy sets (listed in `contextHeaders`). `Custom(f)` sees no
+  *   header; `_meta`/`clientInfo` are client-controlled and must not be used as a key unless the
+  *   proxy rewrites them.
   * @param maxRequestBytes
   *   Byte budget for what ONE running task keeps of the request that created it: the `tools/call`
   *   params (arguments, `_meta`, `inputResponses`, `requestState`), the decoded client capabilities
@@ -82,11 +83,12 @@ import com.tjclp.fastmcp.core.Tasks
   *   Byte budget for ONE stored result (or stored failure). A task whose result is larger ends
   *   `failed` with a message naming this setting and the result is not kept. Default 8 MiB.
   * @param maxBytesPerOwner
-  *   Byte budget for everything the store holds for one owner: the request of each running task
-  *   plus each stored result. A create that does not fit evicts the owner's oldest results older
-  *   than `minResultRetentionMs` and is otherwise refused with `-32003`; a finishing task whose
-  *   result does not fit evicts the same way and otherwise ends `failed` with its result discarded.
-  *   Must be >= `maxRequestBytes` and >= `maxResultBytes`. Default 16 MiB.
+  *   Byte budget for everything the store holds for one owner: the request of each task whose body
+  *   is still running, also after the task was cancelled or removed, plus each stored result. A
+  *   create that does not fit evicts the owner's oldest results older than `minResultRetentionMs`
+  *   and is otherwise refused with `-32003`; a finishing task whose result does not fit evicts the
+  *   same way and otherwise ends `failed` with its result discarded. Must be >= `maxRequestBytes`
+  *   and >= `maxResultBytes`. Default 16 MiB.
   * @param maxBytesTotal
   *   The same budget per POOL (legacy-session tasks and modern bearer tasks are counted
   *   separately), with the stored-cap eviction order: the creating owner's own stale results first,

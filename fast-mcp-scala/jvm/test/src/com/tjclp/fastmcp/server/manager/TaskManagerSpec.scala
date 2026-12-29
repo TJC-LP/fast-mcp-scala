@@ -653,8 +653,7 @@ class TaskManagerSpec extends AnyFlatSpec with Matchers {
       runUnsafe(clock.awaitSleepers(1))
       runUnsafe(tm.stats).total shouldBe 3
       clock.advanceMs(50L)
-      val drained = awaitStats(tm)(s => s.total == 0 && !s.sweeperActive)
-      drained.perOwner shouldBe empty
+      val drained = awaitStats(tm)(s => s.total == 0 && !s.sweeperActive && s.perOwner.isEmpty)
       drained.perPool shouldBe empty
       awaitRootsSettle(before)
       runUnsafe(tm.create(scope, Some(60_000L), ZIO.succeed("y"), _ => ZIO.unit))
@@ -859,8 +858,9 @@ class TaskManagerSpec extends AnyFlatSpec with Matchers {
         withClue(s"stage=$stage stats=$stats: ") {
           stats.total shouldBe 0
           stats.running shouldBe 0
-          stats.perOwner shouldBe empty
         }
+        // The charge for the request ends with the task's fiber, which was only told to stop.
+        awaitStats(tm)(_.perOwner.isEmpty)
         runUnsafe(tm.list(Some("atomic"), None)).tasks shouldBe Nil
         // The parked task fiber must have been torn down and its body never started.
         awaitRootsSettle(before)

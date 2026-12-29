@@ -1576,6 +1576,81 @@ class JsServerHttpTest extends AsyncFlatSpec with Matchers with BeforeAndAfterAl
     }
   }
 
+  it should "be bucketed per user behind one address when the owner key reads a header" in {
+    val userPort = 28994
+    val settings = McpServerSettings(
+      host = "127.0.0.1",
+      port = userPort,
+      httpEndpoint = "/mcp",
+      contextHeaders = Set("x-forwarded-user"),
+      tasks = TaskSettings(
+        enabled = true,
+        maxConcurrentPerSession = 1,
+        ownerKey = com.tjclp.fastmcp.core.TaskOwnerKey
+          .CustomWithHeaders((_, header) => header("X-Forwarded-User"))
+      )
+    )
+    val server = com.tjclp.fastmcp.server.McpServer("JsHttpUserBucketServer", "0.1.0", settings)
+    val blocky = McpTool
+      .withSchema[PingArgs, String](name = "blocky", inputSchema = pingSchema)
+      .contextual((_, _) => ZIO.never.as("done"))
+      .withTaskSupport(TaskSupport.Optional)
+    val taskMeta =
+      s""""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"${Tasks.ExtensionId}":{}}}}"""
+    def modern(user: String): Future[String] =
+      fetchAt(
+        userPort,
+        js.Dynamic.literal(
+          method = "POST",
+          headers = jsonHeaders(
+            "mcp-protocol-version" -> "2026-07-28",
+            "mcp-method" -> "tools/call",
+            "mcp-name" -> "blocky",
+            "x-forwarded-user" -> user
+          ),
+          body =
+            s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"blocky","arguments":{"msg":"x"},$taskMeta}}"""
+        )
+      ).flatMap(text)
+    // A legacy session per call, all from one address and without the header.
+    def legacy(): Future[String] =
+      for
+        init <- fetchAt(
+          userPort,
+          js.Dynamic.literal(method = "POST", headers = jsonHeaders(), body = legacyInitBody)
+        )
+        _ <- text(init)
+        reply <- fetchAt(
+          userPort,
+          js.Dynamic.literal(
+            method = "POST",
+            headers =
+              jsonHeaders("mcp-session-id" -> header(init, "mcp-session-id").getOrElse("")),
+            body =
+              """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"blocky","arguments":{"msg":"x"},"task":{}}}"""
+          )
+        )
+        body <- text(reply)
+      yield body
+    runZio(server.tool(blocky) *> server.buildRouterWithTasks).flatMap { (router, taskManager) =>
+      val tm = taskManager.getOrElse(fail("tasks enabled but no TaskManager"))
+      val handle = JsTransportBackend.startBun(router, Runtime.default, settings, onStop = tm.shutdown)
+      val checked = for
+        ada <- modern("ada")
+        adaAgain <- modern("ada")
+        bob <- modern("bob")
+        session1 <- legacy()
+        session2 <- legacy()
+      yield
+        ada should include(""""taskId"""")
+        adaAgain should include("concurrency limit")
+        bob should include(""""taskId"""")
+        session1 should include(""""taskId"""")
+        session2 should include("concurrency limit")
+      checked.andThen { case _ => handle.stop() }
+    }
+  }
+
   "maxSessions on Bun" should "admit concurrent header-less initializes at the cap while idle sessions exist" in {
     val racePort = 28936
     val handle = statefulServer("JsHttpSessionCapRaceServer", racePort, _.copy(maxSessions = Some(2)))

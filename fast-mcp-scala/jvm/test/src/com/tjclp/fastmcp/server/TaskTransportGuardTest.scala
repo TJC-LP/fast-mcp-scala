@@ -192,7 +192,8 @@ class TaskTransportGuardTest extends AnyFunSuite with Matchers:
       response shouldBe None
       stats.total shouldBe 0
       stats.running shouldBe 0
-      stats.perOwner shouldBe empty
+      // The charge for the request ends with the task's fiber, which was only told to stop.
+      runUnsafe(Eventually("nothing is charged")(tm.stats)(_.perOwner.isEmpty))
       frame(
         router,
         session,
@@ -228,12 +229,17 @@ class TaskTransportGuardTest extends AnyFunSuite with Matchers:
       val stats = runUnsafe(tm.stats)
       stats.running shouldBe 1 // the bystander's task is untouched
       stats.total shouldBe 1
-      stats.perOwner.contains(Some("session:terminating")) shouldBe false
       // The released task no longer exists for anyone, and exactly its fiber was interrupted.
       runUnsafe(tm.get(taskId, Some("terminating"))) shouldBe None
       runUnsafe(
         Eventually("the released task is interrupted")(interrupted.get)(_ >= 1)
       ) shouldBe 1
+      // The charge for the request ends with the body that held it, not with the entry.
+      runUnsafe(
+        Eventually("the released session is charged nothing")(tm.stats)(
+          !_.perOwner.contains(Some("session:terminating"))
+        )
+      )
       // Finalizers ran exactly once: terminating again is a harmless no-op.
       runUnsafe(session.terminate)
       runUnsafe(tm.stats).total shouldBe 1
@@ -303,7 +309,8 @@ class TaskTransportGuardTest extends AnyFunSuite with Matchers:
       response shouldBe None
       stats.total shouldBe 0
       stats.running shouldBe 0
-      stats.perOwner shouldBe empty
+      // The charge for the request ends with the task's fiber, which was only told to stop.
+      runUnsafe(Eventually("nothing is charged")(tm.stats)(_.perOwner.isEmpty))
       runUnsafe(session.inflightIds) shouldBe empty
       runUnsafe(session.isTerminated) shouldBe true
     finally
