@@ -31,8 +31,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
 
+### Security
+
+- **Skill approvals** (TJC-9392): an entry that lists a file more than once has no
+  `HeldEntry.approvalKey`, is never the `sameContentSet` as another, and verifies no file. A server
+  could swap the two listings and have content loaded that the user never approved. `sameContentSet`
+  is also false for an entry with another `uri` and for one `SkillVerifier.validateEntry` refuses.
+- **Webhooks**, none of it in a release (TJC-9392): an endpoint's reply is checked for depth and
+  size before it is parsed; on Scala Native a deeply nested one ended the process.
+- Webhook verifications are limited per caller (5 a minute) and per address connected to (10 a
+  minute), no longer per host name: names cost nothing, and one caller could use up a shared host's
+  allowance. The record of them has a fixed maximum size.
+- What webhook subscriptions keep of their requests is limited in bytes
+  (`WebhookSettings.withMaxSubscriptionBytes`).
+- An event that a webhook endpoint refuses no longer makes the server remember every later one that
+  was accepted.
+- The `terminated` message to a webhook endpoint ends with its last retry, and its subscription
+  counts towards the limits until then. It could wait for ever.
+
 ### Compatibility
 
+- `HeldEntry.approvalKey`, `HeldEntry.sameContentSet` and `SkillVerifier.verifyFile` fail closed on
+  malformed entries, see Security. For an entry that `validateEntry` accepts nothing changes, except
+  that a refreshed entry with another `uri` is not the same content set.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
