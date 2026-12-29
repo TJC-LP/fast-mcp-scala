@@ -4,7 +4,8 @@ import zio.*
 import zio.json.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.{Fnv1a, LoggingLevel}
+import com.tjclp.fastmcp.core.LoggingLevel
+import com.tjclp.fastmcp.core.skills.Sha256
 import com.tjclp.fastmcp.core.wire.{ClientCapabilities, Implementation}
 import com.tjclp.fastmcp.jsonrpc.{JsonRpcErrorObject, JsonRpcMessage, McpError, RequestId}
 import com.tjclp.fastmcp.server.ServerClock
@@ -36,9 +37,9 @@ final class Session private (
       */
     val supportsTasks: Boolean,
     /** Transport-supplied client identity (peer address on the shipped HTTP backends), used to
-      * bucket modern bearer tasks per client and, on a durable legacy session, to count the
-      * sessions one client holds when the store is full. `None` when the transport cannot tell
-      * clients apart; never derived from request content.
+      * bucket tasks per client and, on a durable legacy session, to count the sessions one client
+      * holds when the store is full. `None` when the transport cannot tell clients apart; never
+      * derived from request content.
       */
     val clientKey: Option[String],
     /** True only for a durable legacy streamable-HTTP session — the one case where [[sessionId]] is
@@ -346,15 +347,20 @@ final class Session private (
   def currentRequestContext: UIO[Option[RequestContext]] = requestContextRef.get
   def currentRequestId: UIO[Option[RequestId]] = requestIdRef.get
 
-  /** Content-derived MRTR key: a stable hash of (method, canonically rendered params) plus an
+  /** Content-derived MRTR key: the SHA-256 of (method, canonically rendered params) plus an
     * occurrence index for byte-identical repeats within one request. Deterministic in request
     * content — a retry replay of the same handler reallocates the same keys, including inside
     * parallel (`zipPar`) branches, so `inputResponses` route to the branch that asked. Occurrence
     * order among byte-identical PARALLEL questions follows scheduling; such questions are
-    * wire-indistinguishable, so any assignment is content-equivalent.
+    * wire-indistinguishable, so any assignment is content-equivalent. The hash is the only link
+    * between an answer and its question, and callers can influence the question's text, so it has
+    * to be collision-resistant. (The portable digest: the key must be the same on every platform.)
     */
   def nextInputRequestKey(method: String, params: Option[Json]): UIO[String] =
-    val hash = Fnv1a.hex64(method + "\n" + params.fold("")(_.toJson))
+    val question = method + "\n" + params.fold("")(_.toJson)
+    // UTF-16 units, not UTF-8: a charset encoder maps every unpaired surrogate to one substitute.
+    val units = question.toCharArray.flatMap(c => Array((c >> 8).toByte, c.toByte))
+    val hash = Sha256.hex(Sha256.digest(units))
     inputKeyOccurrencesRef.get.flatMap {
       case Some(cell) =>
         cell.modify { m =>
