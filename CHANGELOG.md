@@ -33,6 +33,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+All of these concern what reaches a handler (TJC-9386).
+
+- Annotated `@Tool`, `@Prompt` and `@Resource` methods decode under the server's `limits`. They used
+  the default limits, so a tighter `maxNumberDigits`, `maxNumberExponent` or bound on embedded JSON
+  did not apply to them. Jars compiled against 1.0.0 to 1.3.0 need a recompile.
+- A number that conforms to the schema as written and breaks it once rounded to a `Double` or `Float`
+  parameter is refused. So is a number the type cannot hold (`1e400`, and `1e-400`, which became
+  `0.0`), on tools, prompts and resource templates.
+- Tool arguments in which an object repeats a member name, at any depth, are refused. The validator
+  judged both members, the handler received one.
+- Derived schemas follow zio-json's `@jsonField` and `@jsonMemberNames`, so a renamed field is
+  checked under the name the decoder reads. An `outputSchema` leaves out `@jsonExclude` fields.
+- A `@Param(schema)` fragment on a number that names no JSON type keeps the derived `type`:
+  `{"minimum": 1}` no longer admits `"0"`.
+- A local `$ref` in a `McpSchema`, `McpInputCodec` or `@Param(schema)` keeps its meaning where the
+  schema is embedded. It pointed at the tool's root, where it usually found nothing and enforced
+  nothing.
+- The server warns at startup about each tool whose `inputSchema` declares constraints it does not
+  enforce (`pattern`, `format`, a `$ref` that leads nowhere).
+  `McpServerSettings.acknowledgedUnenforcedSchemas` silences it by name.
+- `McpContext.elicit` returns an accepted answer only if it conforms to `requestedSchema`, and `elicit`
+  and `elicitUrl` accept no action but `accept`, `decline` and `cancel`.
+
 - **A `StackOverflowError` in a handler no longer ends the JVM server** (TJC-9387). A client that
   could make a tool, prompt, resource, completion, event source or extension recurse with the length
   of its input ended the process for everybody. The call now fails, on zio-http, the socket backend
@@ -57,6 +80,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Compatibility
 
+- **Calls that were accepted and are now refused** (`isError`, or an error reply for prompts and
+  resources): repeated member names; numbers outside the range of a `Double` / `Float` parameter, and
+  the strings `"NaN"` and `"Infinity"` read as one; numbers sent as strings to a numeric parameter
+  whose `@Param(schema)` names no type. A malformed elicitation answer fails the `elicit` call
+  (`-32603`).
+- **Source that no longer compiles**: `@jsonAliases` on a field of an input type and
+  `@jsonMemberNames(CustomCase(...))` on a derived type (define an `McpInputCodec`); a `@Param(schema)`
+  with a local `$ref` whose target is not in the literal. A fragment can no longer refer to other
+  parts of the tool's schema.
+- **Advertised schemas that change**: members renamed by `@jsonField` / `@jsonMemberNames`, the added
+  `type`, and rewritten `$ref`s, all described above.
+- **What is derived at compile time needs a recompile**: the names from `@jsonField` and
+  `@jsonMemberNames`, the refused annotations and the kept `$ref`s apply to schemas that this release
+  expands, not to a jar compiled against 1.0.0 to 1.3.0.
+- New WARN lines at startup. Tools with `java.time`, `UUID`, `URI` or `Set` parameters are among those
+  reported, although their decoders do the check.
 - Replies change where a handler fails with an exception that is not an `McpError`; the codes are the
   same. Prompts say `Error rendering prompt '<name>'` without the cause; completions, extension methods
   and event sources `Internal error`, `Invalid argument`, `Invalid params` or `Operation timed out`;
@@ -65,13 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effect) is now an `isError` result like any other tool failure, not a `-32603` error.
 - Exceptions from handlers now appear in the server's log, as warnings with a stack trace.
 - When several resource templates match a URI, another one than before may answer. See the README.
-- `McpServerSettings` has a 27th field, `maskToolErrors`.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
-- `McpServerSettings` gained a 26th field, `events`. The 25-field constructor, `apply` and `copy` of
-  1.3.0 stay as hidden forwarders. Source code that uses `McpServerSettings.apply` as a function
-  value, or matches all 25 fields in a pattern, needs the new field.
+- `McpServerSettings` gained three fields: `events`, `acknowledgedUnenforcedSchemas` and
+  `maskToolErrors`. The 25-field constructor, `apply` and `copy` of 1.3.0 stay as hidden forwarders.
+  Source code that uses `McpServerSettings.apply` as a function value, or matches all 25 fields in a
+  pattern, needs the new fields.
 - `McpServerApp` has a new member `events`. An application object that already defines a member of
   that name must rename it.
 

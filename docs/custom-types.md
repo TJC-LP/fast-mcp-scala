@@ -55,6 +55,13 @@ typed contracts.
   (`List[List[Int]]`) is ambiguous: wrap it in a case class. Write `Option.empty[T]` rather than
   `None` where the builder overloads would otherwise be ambiguous. When no encoder exists the
   compiler says `No McpEncoder[T] found` and lists the remedies.
+- zio-json's field annotations decide the member names, in the schema as in the codec:
+  `@jsonField("amount_usd")` on a field (a literal or a `final val`) and `@jsonMemberNames(SnakeCase)`
+  on a case class (zio-json's own formats). An `outputSchema` leaves out a `@jsonExclude` field, which
+  the encoder does not write. Two uses are compile-time errors, because the server could not check
+  what the decoder reads: `@jsonAliases` on a field of an input type, and
+  `@jsonMemberNames(CustomCase(f))`. Give such a type an `McpInputCodec`. Until 1.3.0 the schema
+  ignored all of these.
 - Derived schemas use the `format` keywords `date-time`, `date`, `time`, `duration`, `uuid` and
   `uri` for the matching `java.time` / `UUID` / `URI` types; validators running in strict mode
   (`ajv --strict`) need their formats plugin (`ajv-formats`) to accept them.
@@ -196,6 +203,17 @@ The check is a built-in, dependency-free validator
 | Combinators | `allOf`, `anyOf`, `oneOf`, `not` |
 | References | `$ref` to a location in the same schema (`#/$defs/...`, `#/definitions/...`, any JSON Pointer) |
 
+Numbers are compared as the decimals the client wrote, and then as what the handler receives. A
+number that satisfies `exclusiveMaximum: 1` as written but becomes `1.0` in a `Double` or `Float`
+parameter is refused like any other violation, and so is one that rounds onto a constant ruled out
+with `not`. On every kind of handler (tools, prompts, resource templates) a number, or a string read
+as one, is refused when its `Double` or `Float` would be infinite, `NaN`, or zero although the number
+is not. These two checks look inside case classes, tuples, `Option`, `Either`, arrays and standard
+collections; a `Double` that a custom decoder wraps in a class of its own is not seen.
+
+An object that has two members of the same name, anywhere in the arguments, is refused before
+anything else is checked: the validator and the decoder could otherwise each look at another one.
+
 **Not enforced — advertised only:**
 
 - `pattern` and `patternProperties`. Matching a client-supplied string with a backtracking regular
@@ -219,6 +237,16 @@ Everything else (`description`, `title`, `default`, `examples`, vendor keywords)
 A handler that relies on an unenforced constraint must check it itself. The derived schemas use two
 unenforced keywords, and in both cases the decoder does the work: `format` on `java.time` / `UUID` /
 `URI` types (the value is parsed) and `uniqueItems` on `Set` (duplicates collapse).
+
+When it starts, the server logs one WARN for each tool (and each event type) whose `inputSchema`
+declares something it does not enforce, naming the tool and the keywords. Once the handler or the
+decoder does the check, acknowledge it by name:
+
+```scala 3 raw
+McpServerSettings(acknowledgedUnenforcedSchemas = Set("lookup"))
+```
+
+A tool with validation turned off is not reported. On stdio the warning goes to stderr, as all logs do.
 
 Ask a server what it enforces:
 
@@ -265,8 +293,27 @@ Because the advertised schema is now the contract, it has to describe what the t
   `anyOf [..., {"type":"null"}]` wrapper. An omitted argument is still fine; an explicit `null`
   conforms only if the fragment allows it (`"type": ["string", "null"]`).
 
-Cost: a schema is compiled once at registration, and a call is one walk over its arguments with no
-regular expressions, no number expansion and no table keyed by client-chosen names.
+Cost: a schema is compiled once at registration, and a call is a fixed number of walks over its
+arguments with no regular expressions, no number expansion and no table keyed by client-chosen names.
+
+## References inside a custom schema
+
+A `McpSchema`, a `McpInputCodec` or a `@Param(schema = ...)` fragment is a document of its own. A
+local `$ref` in it (`#`, `#/$defs/Name`, `#/definitions/Name`, any JSON Pointer) points into that
+document, wherever the type ends up in the tool's schema. The advertised schema keeps the
+definitions where you wrote them and carries the full path in the reference:
+
+```scala 3 raw
+given McpSchema[Filter] = McpSchema.instance(
+  """{"$ref":"#/$defs/Name","$defs":{"Name":{"enum":["a","b"]}}}"""
+)
+// as the field `filter`: {"$ref":"#/properties/filter/$defs/Name","$defs":{...}}
+```
+
+Two types may therefore use one definition name with different content. A `$ref` that leads nowhere
+in its document is a compile-time error in a `@Param` literal, and part of the startup warning
+otherwise. Until 1.3.0 such references were left as written, pointed at the tool's root, and in most
+cases enforced nothing.
 
 ## `McpInputCodec[T]`: one value, decoder plus schema
 
@@ -305,6 +352,14 @@ the right tool for enum constraints, length limits or numeric bounds that Scala 
 express, and the fragment is enforced on `tools/call` (a `pattern` or `format` in it is advertised
 only — check those in the method). The literal is parsed when the server is compiled: one that is
 not JSON, or not a JSON object (or `true` / `false`), is a compile-time error.
+
+A fragment on a number that does not say which JSON types it admits keeps the derived one:
+`{"minimum": 1}` on an `Int` is advertised as `{"type": "integer", "minimum": 1}`, on an
+`Option[Int]` with `"type": ["integer", "null"]`. The same goes for the numbers inside a collection,
+a map or a case class that a fragment describes with `items`, `additionalProperties` or
+`properties`. Without a type the bound would hold for JSON numbers only, and the decoders of numbers
+also read `"5000"`. A fragment that names its types, through `type`, `enum` / `const` values or an
+alternative that does, is used as written: `"type": ["integer", "string"]` still admits the string.
 
 The parameter below is advertised as
 `{"type":"string","enum":["relevance","date"],"description":"Sort order"}`:

@@ -40,6 +40,12 @@ trait McpServerCore[R]:
     */
   protected def decodeContext: McpDecodeContext
 
+  /** [[decodeContext]] for the handlers `scanAnnotations` expands, so that annotated methods decode
+    * under this server's limits as typed contracts do. Handlers in a jar compiled against 1.0.0 to
+    * 1.3.0 do not ask for it and decode under the default limits.
+    */
+  private[fastmcp] def annotatedDecodeContext: McpDecodeContext = decodeContext
+
   // --- Tool registration ---
 
   def tool[R1 >: R](

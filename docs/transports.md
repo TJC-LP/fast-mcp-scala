@@ -743,11 +743,17 @@ validation is off: a schema derived from `BigDecimal` advertises `number`, and
 also with `isError: true`. Frame limits run before that validation, and the decoder check after
 it.) For string-encoded numbers
 the check looks inside case classes, tuples, `Option`, `Either`, arrays and standard collections; a
-`BigDecimal` that a custom decoder wraps in a class of its own is not seen. The parser
+`BigDecimal` that a custom decoder wraps in a class of its own is not seen. A number that became a
+`Double` or `Float` is refused as well when that type cannot hold it (`Infinity`, `NaN`, or zero for
+a number that is not zero). The parser
 independently refuses a significand over 256 bits (about 77 significant digits).
 
 JSON embedded in a string argument (`McpDecodeContext.parseJsonObject` / `parseJsonArray`) is held
 to the same depth, object, array, value-count and number bounds, answered with `-32602`.
+
+The configured limits apply to typed contracts and to annotated methods alike. One exception: the
+handlers of a library jar whose `scanAnnotations` was compiled against 1.0.0 to 1.3.0 decode with the
+default limits until the jar is recompiled. (The frame limits apply to those too.)
 
 Frames carrying large payloads must fit: a `sampling/createMessage` result with base64 images over
 stdio may need a larger frame, e.g.

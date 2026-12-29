@@ -161,12 +161,18 @@ Hardening knobs worth knowing when you deploy over HTTP
 - Each tool's advertised `inputSchema` is enforced on `tools/call` before the handler runs
   (`validateToolInput`, on by default, every transport and platform): a value outside a declared
   `enum`, bound, length, type, `required` list or `additionalProperties` rule is answered with an
-  `isError` result and never reaches the handler. The built-in validator covers a documented
+  `isError` result and never reaches the handler. That holds for the value the handler receives: a
+  number that breaks a constraint only after it was rounded to a `Double` or `Float` parameter is
+  refused, as is one the type cannot hold, and an object that repeats a member name is refused
+  whole. The built-in validator covers a documented
   subset of JSON Schema and deliberately does not evaluate `pattern` (no backtracking regular
   expression is ever run on client input), `format`, `multipleOf` or `uniqueItems`; a handler
   that relies on one of those, or that runs with validation switched off, must check it itself.
+  The server logs a WARN at startup for each tool that declares a keyword it does not enforce, and
   `McpServer.toolInputValidation` lists, per tool, whether enforcement is on and which declared
   keywords are skipped ([docs/custom-types.md](docs/custom-types.md#what-the-server-enforces)).
+  The answer to `McpContext.elicit` is held to the `requestedSchema` by the same validator, and only
+  the actions `accept`, `decline` and `cancel` are delivered.
   Schema validation is input hygiene, not authorization.
 - `scanAnnotations` binds each `@Tool` / `@Resource` / `@Prompt` to the exact annotated overload,
   and duplicate registrations within one object are compile-time errors, so the advertised schema

@@ -247,7 +247,7 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
               ZIO.attempt {
                 val patchedArgs = $withContext(args, ctxOpt)
                 MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any](patchedArgs)
               }
             }
@@ -257,7 +257,7 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
               ZIO.suspend {
                 val patchedArgs = $withContext(args, ctxOpt)
                 MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any](patchedArgs)
                   .asInstanceOf[ZIO[rMethod, Any, Any]]
                   .mapError {
@@ -272,7 +272,7 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
               ZIO.suspend {
                 val patchedArgs = $withContext(args, ctxOpt)
                 val result = MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any](patchedArgs)
                   .asInstanceOf[scala.util.Try[Any]]
                 ZIO.fromTry(result)
@@ -284,7 +284,7 @@ private[macros] object ToolProcessor extends AnnotationProcessorBase:
               ZIO.suspend {
                 val patchedArgs = $withContext(args, ctxOpt)
                 val result = MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any](patchedArgs)
                   .asInstanceOf[Either[Throwable, Any]]
                 ZIO.fromEither(result)

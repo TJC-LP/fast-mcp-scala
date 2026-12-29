@@ -52,6 +52,7 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     httpRoutes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok")))),
     changeNotifications = ChangeNotificationSettings.all,
     events = EventSettings(listChanged = true),
+    acknowledgedUnenforcedSchemas = Set("kept"),
     maskToolErrors = true
   )
 

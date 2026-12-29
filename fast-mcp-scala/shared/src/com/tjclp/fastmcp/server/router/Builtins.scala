@@ -295,11 +295,15 @@ final class Builtins[R](
       ctx <- contextFor(session, req._meta)
       modern <- session.currentRequestContext.map(_.isDefined)
       _ <- hooks.beforeToolCall(req.name, params, session)
+      // The map above kept one member per name; `callTool` looks for repeated names further down.
+      repeated = req.arguments
+        .collect { case Json.Obj(fields) if fields.length > args.size => req.name }
+        .flatMap(toolManager.repeatedMemberError)
       // Rendering the result runs code of the author too (its `toString`).
       outcome <- HandlerFailure
         .guarded(
-          toolManager
-            .callTool(req.name, args, Some(ctx))
+          repeated
+            .fold(toolManager.callTool(req.name, args, Some(ctx)))(ZIO.fail(_))
             .map(result =>
               WireMapping.toolResultToWire(
                 result,
