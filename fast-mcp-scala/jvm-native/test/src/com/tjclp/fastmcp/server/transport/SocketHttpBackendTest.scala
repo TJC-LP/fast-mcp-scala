@@ -1240,6 +1240,54 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
     }
   }
 
+  test("an HTTP/1.1 request without Host is 400 whatever the guard; HTTP/1.0 meets the guard") {
+    def lines(version: String) =
+      s"POST /mcp HTTP/$version\r\nContent-Type: application/json\r\n" +
+        "Accept: application/json, text/event-stream\r\n" +
+        s"Content-Length: ${initFrame.length}\r\n\r\n$initFrame"
+    val routes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok"))))
+    val withRoute = baseSettings.copy(httpRoutes = routes)
+    withServer(withRoute) { port =>
+      val refused = request(port, lines("1.1"))
+      refused.status shouldBe 400
+      refused.body should include("Host header is required")
+      request(port, lines("1.0")).status shouldBe 403
+      for start <- List("GET /mcp", "DELETE /mcp", "GET /health", "PUT /mcp") do
+        withClue(s"$start: ") {
+          request(port, s"$start HTTP/1.1\r\n\r\n").status shouldBe 400
+          request(port, s"$start HTTP/1.0\r\n\r\n").status shouldBe 403
+        }
+      request(port, s"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n").status shouldBe 200
+    }
+    withServer(withRoute.copy(dnsRebindingProtection = false)) { port =>
+      request(port, lines("1.1")).status shouldBe 400
+      request(port, lines("1.0")).status shouldBe 200
+      request(port, "GET /health HTTP/1.0\r\n\r\n").status shouldBe 200
+    }
+  }
+
+  test("a wildcard bind holds a connection on loopback to the loopback names") {
+    // The test's client connects to 127.0.0.1, which is what a rebinding page's browser does.
+    val wildcard = baseSettings.copy(host = "0.0.0.0")
+    withServer(wildcard) { port =>
+      request(port, post(initFrame, host = "evil.example")).status shouldBe 403
+      request(port, post(initFrame, host = s"evil.example:$port")).status shouldBe 403
+      val foreign = List("Origin" -> "http://evil.example")
+      request(port, post(initFrame, host = "localhost", extra = foreign)).status shouldBe 403
+      request(port, "GET /mcp HTTP/1.1\r\nHost: evil.example\r\n\r\n").status shouldBe 403
+      request(port, "DELETE /mcp HTTP/1.1\r\nHost: evil.example\r\n\r\n").status shouldBe 403
+      request(port, post(initFrame, host = s"localhost:$port")).status shouldBe 200
+      request(port, post(initFrame, host = s"127.0.0.1:$port")).status shouldBe 200
+    }
+    withServer(wildcard.copy(allowedHosts = Some(Set("mcp.example.com")))) { port =>
+      request(port, post(initFrame, host = "mcp.example.com")).status shouldBe 200
+      request(port, post(initFrame, host = "evil.example")).status shouldBe 403
+    }
+    withServer(wildcard.copy(dnsRebindingProtection = false)) { port =>
+      request(port, post(initFrame, host = "evil.example")).status shouldBe 200
+    }
+  }
+
   test("stateless mode answers with plain JSON and refuses GET") {
     withServer(baseSettings.copy(stateless = true)) { port =>
       val reply = request(port, post(initFrame, accept = "application/json"))

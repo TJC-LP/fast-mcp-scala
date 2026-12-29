@@ -8,6 +8,7 @@ import zio.json.*
 
 import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.server.transport.TransportBackend
+import com.tjclp.fastmcp.testkit.LocalHost
 
 /** The refusal shapes every HTTP backend shares (GH #114), pinned on the shared handler through the
   * neutral model, on the JVM and on Scala Native: endpoint path matching, the method gate and its
@@ -50,7 +51,7 @@ class HttpParityHandlerTest extends AnyFunSuite with Matchers:
       body: String = "",
       path: String = "/mcp"
   ): HttpRequest =
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     HttpRequest(method, path, lookup, lookup, ZIO.succeed(body))
 
   private def handle(handler: StreamableHttpHandler[Any], req: HttpRequest): HttpReply =
@@ -262,6 +263,7 @@ class HttpParityHandlerTest extends AnyFunSuite with Matchers:
     val joined = s"$sid, $sid"
     val lookup: String => Option[String] = {
       case "mcp-session-id" => Some(joined)
+      case "host" => Some("localhost")
       case _ => None
     }
     val first: String => Option[String] = {

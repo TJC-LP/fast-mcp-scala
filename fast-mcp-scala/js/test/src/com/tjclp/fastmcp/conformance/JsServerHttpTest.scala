@@ -491,14 +491,18 @@ class JsServerHttpTest extends AsyncFlatSpec with Matchers with BeforeAndAfterAl
           headers = js.Dynamic.newInstance(js.Dynamic.global.Headers)(js.Dictionary(headers.toSeq*)),
           text = js.Any.fromFunction0(() => js.Promise.resolve[String](body))
         )
-      val json = Map("content-type" -> "application/json", "accept" -> "application/json")
+      val json = Map(
+        "host" -> "127.0.0.1:1",
+        "content-type" -> "application/json",
+        "accept" -> "application/json"
+      )
       def call(req: js.Dynamic): Future[(Int, String)] =
         fromJsPromise(opts.fetch(req, js.undefined.asInstanceOf[js.Dynamic]))
           .flatMap(resp => text(resp).map(body => (status(resp), body)))
       for
         errorBody <- text(errorResponse)
         // First-party boundary: a request object that makes handleFetch throw synchronously
-        // (`new URL("not a url")`) must resolve — not reject — to a JSON-RPC 500.
+        // (no `headers`) must resolve — not reject — to a JSON-RPC 500.
         boundaryResponse <- fromJsPromise(
           opts.fetch(
             js.Dynamic.literal(url = "not a url", method = "POST"),

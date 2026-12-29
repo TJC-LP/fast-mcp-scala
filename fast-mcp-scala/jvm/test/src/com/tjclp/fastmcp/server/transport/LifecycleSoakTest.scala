@@ -12,6 +12,7 @@ import com.tjclp.fastmcp.macros.RegistrationMacro.*
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.testkit.{Await, Eventually, ManualClock}
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** RC1 soak gate (docs/2026-07-28-upgrade.md): disconnected `subscriptions/listen` streams and
   * task-TTL cleanup must leave no fibers or task entries behind. Fiber hygiene is asserted via
@@ -59,7 +60,7 @@ class LifecycleSoakTest extends AnyFunSuite with Matchers:
       .addHeader(Header.Custom("content-type", "application/json"))
       .addHeader(Header.Custom("accept", "application/json, text/event-stream"))
     val req = sid.fold(base)(s => base.addHeader(Header.Custom(SessionIdHeader, s)))
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   private def bodyOf(resp: Response): String = runUnsafe(resp.body.asString)
 
@@ -90,7 +91,7 @@ class LifecycleSoakTest extends AnyFunSuite with Matchers:
           .addHeader(Header.Custom("accept", "application/json, text/event-stream"))
           .addHeader(Header.Custom("mcp-protocol-version", "2026-07-28"))
           .addHeader(Header.Custom("mcp-method", "subscriptions/listen"))
-        routes.runZIO(req).flatMap { resp =>
+        routes.runLocal(req).flatMap { resp =>
           resp.body.asStream
             .via(ZPipeline.utf8Decode)
             .scan("")(_ + _)

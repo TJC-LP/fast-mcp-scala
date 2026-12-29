@@ -11,6 +11,7 @@ import com.tjclp.fastmcp.macros.RegistrationMacro.*
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.server.router.{McpRouter, Session}
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** Legacy `initialize` negotiation for every revision in [[Protocol.LegacyProtocolVersions]], over
   * the streamable HTTP routes (in-memory `routes.runZIO`, no port) and over the stdio-shaped
@@ -61,7 +62,7 @@ class LegacyRevisionNegotiationTest extends AnyFunSuite with Matchers:
     )
 
   private def run(routes: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   private def post(routes: Routes[Any, Response], body: String, sid: Option[String]): Response =
     val base = Request

@@ -12,6 +12,7 @@ import com.tjclp.fastmcp.macros.RegistrationMacro.*
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.server.router.Session
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** Integration tests for the native JVM HTTP transport.
   *
@@ -99,7 +100,7 @@ class JvmHttpTransportTest extends AnyFunSuite with Matchers:
     * request — the responses here carry in-memory bodies (JSON / status-only / SSE headers).
     */
   private def run(routes: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   /** A legacy POST as a compliant client sends it: JSON media type and an Accept covering both the
     * JSON and SSE reply shapes (every POST needs `Content-Type: application/json` — 415 otherwise).
@@ -285,7 +286,7 @@ class JvmHttpTransportTest extends AnyFunSuite with Matchers:
         // Drain the slow call's SSE body in a fiber — it only completes when the stream closes.
         bodyFiber <- ZIO
           .scoped(
-            routes.runZIO(
+            routes.runLocal(
               Request
                 .post(URL(Path.root / "mcp"), Body.fromString(slowFrame))
                 .addHeader(Header.Custom("content-type", "application/json"))
@@ -297,7 +298,7 @@ class JvmHttpTransportTest extends AnyFunSuite with Matchers:
         // The tool is running: the cancellation below is for a request in flight.
         _ <- Eventually("the slow tool has started")(ZIO.succeed(slowStarted.get()))(_ > startedBefore)
         cancelResp <- ZIO.scoped(
-          routes.runZIO(
+          routes.runLocal(
             Request
               .post(URL(Path.root / "mcp"), Body.fromString(cancelFrame))
               .addHeader(Header.Custom("content-type", "application/json"))
@@ -824,7 +825,7 @@ class JvmHttpTransportTest extends AnyFunSuite with Matchers:
     // 16 initializes race for the two slots: admission + eviction are one serialised modifyZIO, so
     // nobody sees a stale snapshot and nobody is refused while an idle (GET-less) session exists.
     val responses = runUnsafe(
-      ZIO.foreachPar((1 to 16).toList)(_ => ZIO.scoped(routes.runZIO(initReq)))
+      ZIO.foreachPar((1 to 16).toList)(_ => ZIO.scoped(routes.runLocal(initReq)))
     )
     responses.map(_.status.code).distinct shouldBe List(200)
     val minted = responses.map(r => r.rawHeader(SessionIdHeader).getOrElse(fail("no session id")))

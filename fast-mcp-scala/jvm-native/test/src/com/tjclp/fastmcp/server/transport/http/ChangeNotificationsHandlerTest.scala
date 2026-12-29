@@ -9,6 +9,7 @@ import zio.json.*
 import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.server.transport.TransportBackend
 import com.tjclp.fastmcp.testkit.Eventually
+import com.tjclp.fastmcp.testkit.LocalHost
 
 /** Change notifications through the shared streamable-HTTP handler (TJC-7021), which the socket
   * backend and the zio-http backend both render: a 2026-07-28 `subscriptions/listen` POST whose
@@ -50,7 +51,7 @@ class ChangeNotificationsHandlerTest extends AnyFunSuite with Matchers:
     postHeaders ++ Map("mcp-protocol-version" -> "2026-07-28", "mcp-method" -> method)
 
   private def request(method: String, headers: Map[String, String], body: String = ""): HttpRequest =
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     HttpRequest(method, "/mcp", lookup, lookup, ZIO.succeed(body))
 
   private def listenBody(id: String, filter: String): String =

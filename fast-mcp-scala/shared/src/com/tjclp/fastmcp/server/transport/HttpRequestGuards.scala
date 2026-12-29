@@ -31,13 +31,15 @@ private[fastmcp] object HttpRequestGuards:
   /** A transport-level refusal: HTTP status + message for the JSON-RPC error body. `code` is the
     * JSON-RPC error code when the refusal has one of its own; `None` is the status mapping every
     * backend applies ([[errorCode]]: 404 → -32001, anything else → -32000). `allow`, non-empty for
-    * a 405, is the `Allow` response header.
+    * a 405, is the `Allow` response header. `warning` is for the server's log: the backend that
+    * renders the refusal writes it.
     */
   final case class Rejection(
       status: Int,
       message: String,
       code: Option[Int] = None,
-      allow: List[String] = Nil
+      allow: List[String] = Nil,
+      warning: Option[String] = None
   ):
 
     /** The JSON-RPC error code of the reply body. */
@@ -115,10 +117,24 @@ private[fastmcp] object HttpRequestGuards:
     else if settings.maxRequestBodyBytes > settings.limits.maxFrameChars then
       Left("maxRequestBodyBytes must not exceed limits.maxFrameChars")
     else
-      invalidEndpoint(settings.httpEndpoint)
-        .filterNot(_ => decodedPaths && structuralProblem(settings.httpEndpoint).isEmpty)
+      unclassifiedBind(settings)
+        .orElse(
+          invalidEndpoint(settings.httpEndpoint)
+            .filterNot(_ => decodedPaths && structuralProblem(settings.httpEndpoint).isEmpty)
+        )
         .orElse(invalidRoutes(settings))
         .toLeft(())
+
+  /** Why the Host/Origin guard cannot be derived from `settings.host`, if so: a value it cannot
+    * tell to be loopback or not ([[HostGuard.ambiguousBind]]), with nothing else to go on.
+    */
+  private def unclassifiedBind(settings: McpServerSettings): Option[String] =
+    if !settings.dnsRebindingProtection || settings.allowedHosts.exists(_.nonEmpty) then None
+    else
+      HostGuard.ambiguousBind(settings.host).map { what =>
+        s"host '${settings.host}' $what, so it cannot be told whether it is a loopback address: " +
+          "write 127.0.0.1, ::1, 0.0.0.0 or the full address, or set allowedHosts"
+      }
 
   /** Why `settings.httpRoutes` cannot be served, if so: a path that does not start with `/`, that
     * is the MCP endpoint (no route may answer for it), that is listed twice, or that no request
@@ -157,9 +173,10 @@ private[fastmcp] object HttpRequestGuards:
   def routeGate(
       method: String,
       header: String => Option[String],
-      settings: McpServerSettings
+      settings: McpServerSettings,
+      onLoopback: Boolean = false
   ): Option[Rejection] =
-    hostGate(header, settings).orElse {
+    hostGate(header, settings, onLoopback).orElse {
       if HttpRoute.Methods.contains(method) then None
       else
         Some(
@@ -241,9 +258,9 @@ private[fastmcp] object HttpRequestGuards:
     }
 
   /** What every backend logs at WARN once, before binding. Today: a non-loopback bind address with
-    * no allow-list, where the Host/Origin guard has nothing to go on and is therefore off. Startup
-    * is NOT refused — a container behind an authenticating proxy binds `0.0.0.0` legitimately — but
-    * the operator is told, and told how to make the warning go away either way.
+    * no allow-list, where the Host/Origin guard covers connections on loopback only. Startup is NOT
+    * refused — a container behind an authenticating proxy binds `0.0.0.0` legitimately — but the
+    * operator is told, and told how to make the warning go away either way.
     */
   def startupWarnings(settings: McpServerSettings): List[String] =
     settings.hostGuardPolicy.mode match
@@ -251,17 +268,43 @@ private[fastmcp] object HttpRequestGuards:
       case _ => Nil
 
   private def unprotectedBindWarning(host: String): String =
-    s"HTTP transport is bound to the non-loopback address '$host' with no Host/Origin validation: " +
-      "allowedHosts and allowedOrigins are both unset, so a request with ANY Host or Origin is " +
-      "served. Set allowedHosts to the host names clients use to reach this server (and " +
+    s"HTTP transport is bound to '$host', which is not recognised as a loopback address, with no " +
+      "Host/Origin validation: allowedHosts and allowedOrigins are both unset, so a request with " +
+      "ANY Host or Origin is served. Only a connection that arrives on a loopback address is held " +
+      "to the loopback names, so a reverse proxy on this machine that forwards its public Host is " +
+      "refused (403) until allowedHosts lists that name. " +
+      "Set allowedHosts to the host names clients use to reach this server (and " +
       "allowedOrigins for browser front-ends on another origin), and put an authenticating proxy " +
       "in front of it. To run without the check knowingly, set dnsRebindingProtection = false, " +
       "which also silences this warning."
 
-  /** 403 when the Host/Origin guard refuses. Used for GET/DELETE and as step 1 of [[postGate]]. */
-  def hostGate(header: String => Option[String], settings: McpServerSettings): Option[Rejection] =
-    if HostGuard.isAllowed(header("host"), header("origin"), settings) then None
-    else Some(Rejection(403, HostRefusedMessage))
+  /** Logged once per server, with the first request refused only because it arrived on loopback. */
+  val LoopbackRefusalWarning: String =
+    "Refused (403) a request that arrived on a loopback address with a Host or Origin that is not " +
+      "a loopback name. On a listener that is not bound to loopback, such requests get the check a " +
+      "loopback listener has. If a reverse proxy on this machine sent it, set allowedHosts to the " +
+      "names it forwards, or dnsRebindingProtection = false if the proxy makes this check. Further " +
+      "refusals are not logged."
+
+  /** 403 when the Host/Origin guard refuses. Used for GET/DELETE and as step 1 of [[postGate]].
+    * `onLoopback`, here and on the other gates, says that the request's connection arrived on a
+    * loopback address: a backend that can tell MUST pass it.
+    */
+  def hostGate(
+      header: String => Option[String],
+      settings: McpServerSettings,
+      onLoopback: Boolean = false
+  ): Option[Rejection] =
+    val policy = settings.hostGuardPolicy.forConnection(onLoopback)
+    if policy.allows(header("host"), header("origin")) then None
+    else
+      Some(
+        Rejection(
+          403,
+          HostRefusedMessage,
+          warning = Option.when(policy.reportsRefusal())(LoopbackRefusalWarning)
+        )
+      )
 
   /** The `mcp-session-id` of a request on the legacy adapter. A header that is present but empty
     * (or blank) names no session and counts as absent. `header` is the gates' joined lookup, so an
@@ -291,9 +334,10 @@ private[fastmcp] object HttpRequestGuards:
       method: String,
       header: String => Option[String],
       settings: McpServerSettings,
-      pushChannel: Boolean
+      pushChannel: Boolean,
+      onLoopback: Boolean = false
   ): Option[Rejection] =
-    hostGate(header, settings).orElse {
+    hostGate(header, settings, onLoopback).orElse {
       val allow = allowedMethods(settings, pushChannel)
       def refuse(why: String) =
         Some(Rejection(405, s"$why (allowed: ${allow.mkString(", ")})", allow = allow))
@@ -343,9 +387,10 @@ private[fastmcp] object HttpRequestGuards:
   def postGate(
       header: String => Option[String],
       settings: McpServerSettings,
-      requireSse: Boolean
+      requireSse: Boolean,
+      onLoopback: Boolean = false
   ): Option[Rejection] =
-    hostGate(header, settings).orElse {
+    hostGate(header, settings, onLoopback).orElse {
       val accept = header("accept")
       if !isJsonContentType(header("content-type")) then
         Some(Rejection(415, "Content-Type must be application/json"))

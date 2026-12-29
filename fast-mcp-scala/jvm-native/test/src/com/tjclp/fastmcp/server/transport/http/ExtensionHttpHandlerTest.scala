@@ -8,6 +8,7 @@ import zio.json.*
 
 import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.server.transport.TransportBackend
+import com.tjclp.fastmcp.testkit.LocalHost
 
 case class HttpEchoParams(text: String)
 
@@ -56,7 +57,7 @@ class ExtensionHttpHandlerTest extends AnyFunSuite with Matchers:
       mcpMethod: String = method
   ): (Int, String) =
     val all = headers(mcpMethod)
-    val lookup: String => Option[String] = name => all.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(all)
     val reply = runUnsafe(handler.handle(HttpRequest("POST", "/mcp", lookup, lookup, ZIO.succeed(body))))
     val text = reply match
       case HttpReply.Json(_, json, _) => json

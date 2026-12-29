@@ -17,6 +17,7 @@ import com.tjclp.fastmcp.macros.RegistrationMacro.*
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.server.router.Session
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** `Session.outbound` — the channel for messages emitted outside a request's own response stream —
   * holds a fixed number of messages whether or not anything reads it. A legacy HTTP session sheds
@@ -138,7 +139,7 @@ class SessionOutboundBoundTest extends AnyFunSuite with Matchers:
     )
 
   private def run(routes: Routes[Any, Response], req: Request): Response =
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   private def post(routes: Routes[Any, Response], body: String, sid: Option[String]): Response =
     val base = Request
@@ -397,7 +398,9 @@ class SessionOutboundBoundTest extends AnyFunSuite with Matchers:
     bun should include(
       """Session.makeRequestScoped("stateless",supportsTasks=false,clock=router.clock)"""
     )
-    bun should include("Session.makeProtocolSession(sid,peer,outboundCapacity=0,router.clock)")
+    bun should include(
+      "Session.makeProtocolSession(sid,peer,outboundCapacity=0,router.clock)"
+    )
 
     // stdio always has a reader (the drainer), on every platform.
     // (Every session is built on the router's clock.)

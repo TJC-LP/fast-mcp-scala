@@ -434,19 +434,21 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       clientKey: Option[String],
       server: js.Dynamic
   ): ZIO[R, Throwable, js.Dynamic] =
-    // `new URL(req.url)` throws on an unparseable authority (e.g. `Host: 127.0.0.1:99999`). With
-    // the Host/Origin guard on, the guard refuses such a `Host` itself (403, as on the JVM); with
-    // it off Bun still cannot tell which path was asked for, so the answer is a plain 400 — never
-    // a defect. (The JVM backends, which do not build a URL, serve that request when the guard is
-    // off.)
-    val path = scala.util.Try(pathOf(req)).toOption
+    // Bun writes the client's `Host` into `req.url`, the only place the path can be read from. So a
+    // `Host` that is not one `host[:port]` is refused before the path is looked at, whatever the
+    // Host/Origin guard checks: 403 where it does, 400 where it does not. (The JVM backends read
+    // the path from the request line and serve such a request when the guard is off.)
+    val wellFormedHost = headerOf(req)("host").exists(HostGuard.isWellFormedHost)
+    val path = if wellFormedHost then pathOf(req) else None
     val method = methodOf(req)
+    // Bun reports the peer of a connection, not the local address it arrived on.
+    val onLoopback = clientKey.exists(HostGuard.isLoopbackPeer)
     if path.isEmpty then
-      ZIO.succeed(
-        hostError(req, settings).getOrElse(jsonRpcErrorResponse(400, "Malformed request URL"))
-      )
+      HttpRequestGuards.hostGate(headerOf(req), settings, onLoopback) match
+        case Some(rejection) => refuse(rejection)
+        case None => ZIO.succeed(jsonRpcErrorResponse(400, "Malformed Host header or request URL"))
     // The endpoint is an exact path match, as on the JVM backends (`HttpRequestGuards.pathMatches`;
-    // `URL.pathname` carries no query string). Anything else is an empty 404, before any gate.
+    // the query string is not part of the path). Anything else is an empty 404, before any gate.
     else if !path.exists(HttpRequestGuards.pathMatches(_, settings)) then
       // ... unless `settings.httpRoutes` has a route for that path: the Host/Origin guard, 405 for
       // any method but GET and HEAD, then the author's handler (JVM twin: `StreamableHttpHandler.handle`).
@@ -454,8 +456,8 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       path.flatMap(p => HttpRequestGuards.routeFor(p, settings).map(p -> _)) match
         case None => ZIO.succeed(emptyResponse(404))
         case Some((routePath, route)) =>
-          HttpRequestGuards.routeGate(method, headerOf(req), settings) match
-            case Some(rejection) => ZIO.succeed(reject(rejection))
+          HttpRequestGuards.routeGate(method, headerOf(req), settings, onLoopback) match
+            case Some(rejection) => refuse(rejection)
             case None =>
               // To a HEAD, Bun sends the head of this response — the body's Content-Length
               // included — and drops the body itself.
@@ -467,13 +469,12 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       // does not serve — every method but DELETE here, since Bun has no standalone GET stream
       // (`pushChannel = false`). The JVM twin is `StreamableHttpHandler.admit`.
       val headerErr =
-        if method == "POST" then postHeaderError(req, settings)
+        if method == "POST" then postHeaderError(req, settings, onLoopback)
         else
           HttpRequestGuards
-            .nonPostGate(method, headerOf(req), settings, pushChannel = false)
-            .map(reject)
+            .nonPostGate(method, headerOf(req), settings, pushChannel = false, onLoopback)
       headerErr match
-        case Some(err) => ZIO.succeed(err)
+        case Some(rejection) => refuse(rejection)
         case None =>
           val handled =
             if settings.stateless then handleStateless(router, settings, req, clientKey, server)
@@ -494,6 +495,10 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
     val failure: JsonRpcMessage =
       JsonRpcMessage.Failure(None, McpError(r.errorCode, r.message).toErrorObject)
     jsonResponse(failure.toJson, r.headers.toMap, status = r.status)
+
+  /** [[reject]], with the refusal's warning written to the server's log. */
+  private def refuse(r: HttpRequestGuards.Rejection): UIO[js.Dynamic] =
+    ZIO.foreachDiscard(r.warning)(ZIO.logWarning(_)).as(reject(r))
 
   private def handleStateless[R](
       router: McpRouter[R],
@@ -1117,12 +1122,6 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
 
   private def methodOf(req: js.Dynamic): String = req.method.asInstanceOf[String]
 
-  /** Reject (403) when DNS-rebinding protection is on and the request's Host/Origin isn't allowed
-    * (full-origin match — the shared [[HostGuard]] via [[HttpRequestGuards.hostGate]]).
-    */
-  private def hostError(req: js.Dynamic, settings: McpServerSettings): Option[js.Dynamic] =
-    HttpRequestGuards.hostGate(headerOf(req), settings).map(reject)
-
   /** POST guard, identical to the JVM backend through the shared [[HttpRequestGuards.postGate]]:
     * 403 Host/Origin → 415 unless `Content-Type` is `application/json` → 413 when the declared
     * `Content-Length` exceeds `maxRequestBodyBytes` → 406 unless `Accept` allows `application/json`
@@ -1132,14 +1131,28 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
     * As on the JVM, `mcp-protocol-version` is deliberately not checked here: on POST the version
     * comes from the initialize payload (legacy) or from the modern validation path (`-32022`).
     */
-  private def postHeaderError(req: js.Dynamic, settings: McpServerSettings): Option[js.Dynamic] =
+  private def postHeaderError(
+      req: js.Dynamic,
+      settings: McpServerSettings,
+      onLoopback: Boolean
+  ): Option[HttpRequestGuards.Rejection] =
     HttpRequestGuards
-      .postGate(headerOf(req), settings, requireSse = !settings.stateless)
-      .map(reject)
+      .postGate(headerOf(req), settings, requireSse = !settings.stateless, onLoopback)
 
-  private def pathOf(req: js.Dynamic): String =
-    // `new URL(req.url).pathname` is the Web-Standard way to pull the path from a Request.
-    js.Dynamic.newInstance(js.Dynamic.global.URL)(req.url).pathname.asInstanceOf[String]
+  /** The path of `req.url`, which is `http://<Host><target>` with the target already normalised by
+    * Bun: dot segments are resolved (also written `%2e`), a backslash has become `/`, and the
+    * authority of an absolute-form target is gone. The request target as sent is not exposed. Only
+    * for a request whose `Host` is well formed, so that the first `/` after the scheme begins the
+    * target. A `#` stays part of the path, as on the socket backend. `None` when Bun built no
+    * absolute URL.
+    */
+  private def pathOf(req: js.Dynamic): Option[String] =
+    val url = req.url.asInstanceOf[String]
+    val start = if url.startsWith("http://") then url.indexOf('/', "http://".length) else -1
+    Option.when(start > 0) {
+      val query = url.indexOf('?', start)
+      if query < 0 then url.substring(start) else url.substring(start, query)
+    }
 
   /** The request's `mcp-session-id`; an empty header counts as absent (the shared rule,
     * `HttpRequestGuards.sessionId`).

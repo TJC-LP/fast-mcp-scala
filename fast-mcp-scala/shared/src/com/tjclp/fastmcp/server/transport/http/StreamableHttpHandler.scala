@@ -50,7 +50,9 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     // `None` iff `settings.stateless`: the legacy adapter then has no durable sessions at all.
     store: Option[Ref.Synchronized[Map[String, Session]]],
     // How long a streamed reply may sit unstarted before its resources are released.
-    unstartedReplyGrace: Duration
+    unstartedReplyGrace: Duration,
+    // Logs a warning from code that is not an effect (`admit`).
+    warn: String => Unit
 ):
   import StreamableHttpHandler.*
 
@@ -86,15 +88,22 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
         // A route of `httpRoutes`: refused on its head, or admitted to `handle` (GET or HEAD).
         case Some(_) =>
           HttpRequestGuards
-            .routeGate(req.method, req.gateHeader, settings)
-            .map(rejection => rejectFor(req.method, rejection))
+            .routeGate(req.method, req.gateHeader, settings, req.onLoopback)
+            .map(refuse(req.method, _))
     else
       req.method match
-        case "POST" =>
-          HttpRequestGuards
-            .postGate(req.gateHeader, settings, requireSse = store.isDefined)
-            .map(reject)
+        case "POST" => postError(req)
         case _ => nonPostError(req)
+
+  private def postError(req: HttpRequest): Option[HttpReply] =
+    HttpRequestGuards
+      .postGate(req.gateHeader, settings, requireSse = store.isDefined, req.onLoopback)
+      .map(refuse("POST", _))
+
+  /** A gate's refusal, rendered, with its warning written to the server's log. */
+  private def refuse(method: String, rejection: HttpRequestGuards.Rejection): HttpReply =
+    rejection.warning.foreach(warn)
+    rejectFor(method, rejection)
 
   /** Full routing, behind the first-party error boundary: anything off the endpoint is `404` (an
     * exact path match, see [[endpoint]]) unless `settings.httpRoutes` has a route for that path
@@ -124,8 +133,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     * a kept-alive connection).
     */
   private def routeReply(route: HttpRoute, req: HttpRequest): UIO[HttpReply] =
-    HttpRequestGuards.routeGate(req.method, req.gateHeader, settings) match
-      case Some(rejection) => ZIO.succeed(rejectFor(req.method, rejection))
+    HttpRequestGuards.routeGate(req.method, req.gateHeader, settings, req.onLoopback) match
+      case Some(rejection) => ZIO.succeed(refuse(req.method, rejection))
       case None =>
         StreamableHttpHandler.guardedWith[Any, HttpReply](
           rejectFor(
@@ -147,8 +156,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     */
   private def nonPostError(req: HttpRequest): Option[HttpReply] =
     HttpRequestGuards
-      .nonPostGate(req.method, req.gateHeader, settings, pushChannel = true)
-      .map(rejection => rejectFor(req.method, rejection))
+      .nonPostGate(req.method, req.gateHeader, settings, pushChannel = true, req.onLoopback)
+      .map(refuse(req.method, _))
 
   /** POST: one JSON-RPC frame.
     *
@@ -168,8 +177,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     * The header itself is only enforced on the GET channel.
     */
   def post(req: HttpRequest): URIO[R, HttpReply] =
-    HttpRequestGuards.postGate(req.gateHeader, settings, requireSse = store.isDefined) match
-      case Some(rejection) => ZIO.succeed(reject(rejection))
+    postError(req) match
+      case Some(refusal) => ZIO.succeed(refusal)
       case None =>
         req.body.either.flatMap {
           case Left(err) =>
@@ -921,16 +930,20 @@ private[fastmcp] object StreamableHttpHandler:
       randomId: UIO[String],
       unstartedReplyGrace: Duration = UnstartedReplyGrace
   ): UIO[StreamableHttpHandler[R]] =
-    if settings.stateless then
-      ZIO.succeed(
-        new StreamableHttpHandler[R](router, settings, randomId, None, unstartedReplyGrace)
-      )
-    else
-      Ref.Synchronized
-        .make(Map.empty[String, Session])
-        .map(store =>
-          new StreamableHttpHandler[R](router, settings, randomId, Some(store), unstartedReplyGrace)
-        )
+    for
+      runtime <- ZIO.runtime[Any]
+      store <-
+        if settings.stateless then ZIO.none
+        else Ref.Synchronized.make(Map.empty[String, Session]).map(Some(_))
+    yield new StreamableHttpHandler[R](
+      router,
+      settings,
+      randomId,
+      store,
+      unstartedReplyGrace,
+      message =>
+        Unsafe.unsafe(implicit u => { val _ = runtime.unsafe.fork(ZIO.logWarning(message)) })
+    )
 
   /** Periodically drop streamable sessions idle past `settings.sessionIdleTimeout` — abandoned
     * clients would otherwise grow the store forever. Sessions with a live GET stream are exempt

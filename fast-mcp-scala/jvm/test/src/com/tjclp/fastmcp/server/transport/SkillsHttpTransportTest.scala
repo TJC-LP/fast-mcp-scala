@@ -7,6 +7,7 @@ import zio.http.*
 
 import com.tjclp.fastmcp.{given, *}
 import com.tjclp.fastmcp.skills.SkillTestFixtures.*
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** The Skills extension over the JVM HTTP transport, both eras: a 2026-07-28 stateless POST
   * transcript (discover → list → get → read → directory) and the legacy streamable session flow.
@@ -18,7 +19,7 @@ class SkillsHttpTransportTest extends AnyFunSuite with Matchers:
     runUnsafe(server.skills(List(refunds, gitWorkflow)))
     runUnsafe(server.buildRouter.flatMap(r => JvmHttpBackend.httpRoutes(r, server.settings, ZEnvironment.empty)))
 
-  private def run(routes: Routes[Any, Response], req: Request): Response = runUnsafe(ZIO.scoped(routes.runZIO(req)))
+  private def run(routes: Routes[Any, Response], req: Request): Response = runUnsafe(ZIO.scoped(routes.runLocal(req)))
   private def bodyOf(resp: Response): String = runUnsafe(resp.body.asString)
 
   private def modernPost(routes: Routes[Any, Response], body: String, method: String, name: Option[String] = None): Response =

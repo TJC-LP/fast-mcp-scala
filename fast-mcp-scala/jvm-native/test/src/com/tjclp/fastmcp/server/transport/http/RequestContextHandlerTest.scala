@@ -42,6 +42,7 @@ class RequestContextHandlerTest extends AnyFunSuite with Matchers:
     )
 
   private val base = Map(
+    "host" -> "localhost",
     "accept" -> "application/json, text/event-stream",
     "content-type" -> "application/json"
   )

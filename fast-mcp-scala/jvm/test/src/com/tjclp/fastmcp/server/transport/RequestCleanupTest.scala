@@ -12,6 +12,8 @@ import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.testkit.Eventually
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
 import com.tjclp.fastmcp.server.transport.http.{HttpReply, HttpRequest, StreamableHttpHandler}
+import com.tjclp.fastmcp.testkit.LocalHost
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** What a request holds — its dispatch fiber and queue, a session's GET slot, a session evicted at
   * the cap — is given back whether or not the reply is ever streamed, and whenever the handler is
@@ -51,7 +53,7 @@ class RequestCleanupTest extends AnyFunSuite with Matchers:
     )
 
   private def request(method: String, headers: Map[String, String], body: String = ""): HttpRequest =
-    val lookup: String => Option[String] = name => headers.get(name.toLowerCase)
+    val lookup: String => Option[String] = LocalHost.lookup(headers)
     HttpRequest(method, "/mcp", lookup, lookup, ZIO.succeed(body))
 
   private def openSession(handler: StreamableHttpHandler[Any]): String =
@@ -190,7 +192,7 @@ class RequestCleanupTest extends AnyFunSuite with Matchers:
     )
     val init = runUnsafe(
       ZIO.scoped(
-        routes.runZIO(
+        routes.runLocal(
           Request
             .post(URL(Path.root / "mcp"), zio.http.Body.fromString(initFrame))
             .addHeader(Header.Custom("content-type", "application/json"))
@@ -210,13 +212,13 @@ class RequestCleanupTest extends AnyFunSuite with Matchers:
     val first = runUnsafe(
       Scope.make.flatMap { scope =>
         routes
-          .runZIO(get)
+          .runLocal(get)
           .provideEnvironment(ZEnvironment[Scope](scope))
           .flatMap(response => scope.close(Exit.interrupt(FiberId.None)).as(response.status))
       }
     )
     first shouldBe Status.Ok
 
-    val second = runUnsafe(ZIO.scoped(routes.runZIO(get).map(_.status)))
+    val second = runUnsafe(ZIO.scoped(routes.runLocal(get).map(_.status)))
     second shouldBe Status.Ok
   }
