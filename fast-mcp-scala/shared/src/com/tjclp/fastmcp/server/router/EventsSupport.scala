@@ -8,6 +8,7 @@ import scala.annotation.tailrec
 import zio.*
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.codec.JsonLimits
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
 import com.tjclp.fastmcp.server.{EventSettings, McpContext}
@@ -43,6 +44,10 @@ private[fastmcp] final class EventRegistry[R](
   def nonEmpty: Boolean = entries.get().nonEmpty
 
   def get(name: String): Option[Entry[R]] = entries.get().get(name)
+
+  /** Per event type, what its `inputSchema` declares and the server does not enforce. */
+  def unenforced: Map[String, List[String]] =
+    entries.get().transform((_, entry) => entry.validator.unenforced)
 
   def inputSchemaOf(name: String): Option[Json] = get(name).map(_.inputSchema)
 
@@ -106,7 +111,10 @@ private[fastmcp] final class EventRegistry[R](
           )
         )
         .unless(entry.event.delivery.contains(mode))
-      _ <- ZIO.foreachDiscard(entry.validator.validate(arguments))(reason =>
+      problem = Option
+        .when(JsonLimits.repeatsMember(arguments))("an object has two members of the same name")
+        .orElse(entry.validator.validate(arguments))
+      _ <- ZIO.foreachDiscard(problem)(reason =>
         ZIO.fail(McpError.invalidParams(s"Invalid arguments for event '$name': $reason"))
       )
     yield entry.event

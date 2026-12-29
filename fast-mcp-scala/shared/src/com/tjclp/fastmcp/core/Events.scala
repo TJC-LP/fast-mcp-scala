@@ -384,9 +384,15 @@ final class McpEvent[Args, Payload, -R] private (
         pollSource.map(_ => new McpEvent.PushSource.Polling(every))
     }
 
+  private lazy val validator = JsonSchemaValidator.compile(inputSchema)
+
   private def decode(arguments: Json.Obj, context: McpDecodeContext): Task[Args] =
     ZIO
-      .attempt(McpServerCore.decodeArguments(decoder, name, arguments.fields.toMap, context))
+      .attempt {
+        // The request was validated (`EventRegistry.resolve`); see `judgeRounding`.
+        val checked = validator.judgeRounding(arguments, identity)
+        McpServerCore.decodeArguments(decoder, name, checked, context)
+      }
       .mapError(McpEvent.argumentError(name, _))
 
   private def encoded(event: EventOccurrence[Payload]): Task[EventOccurrence[Json.Obj]] =

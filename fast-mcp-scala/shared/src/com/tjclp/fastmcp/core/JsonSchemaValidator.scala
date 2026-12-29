@@ -49,7 +49,12 @@ import zio.json.ast.Json
   * steps, and for the schemas the library derives a small constant per value node. Numbers are
   * compared without expanding their exponent, string lengths are counted in one pass, and object
   * members are looked up in tables built from the SCHEMA's own property names, never from the
-  * client's keys. The first violation ends the walk.
+  * client's keys. The first violation ends the walk. A member name that occurs twice is judged
+  * twice; the callers refuse such an object first, because a decoder keeps one of the two.
+  *
+  * Rounding. Numbers are compared as the decimals the client wrote. A handler may receive them as
+  * `Double` or `Float`; `tools/call` therefore also refuses a number that satisfies a bound,
+  * `enum`, `const` or `not` as written and breaks it once rounded to the parameter's type.
   *
   * Depth. The walk recurses once per nesting level of the value. Values that arrive on the wire are
   * bounded by `LimitSettings.maxDepth` before they get here.
@@ -60,7 +65,9 @@ final class JsonSchemaValidator private (
       * descriptions of unusable `$ref`s, sorted. Empty when every constraint in the schema is
       * enforced.
       */
-    val unenforced: List[String]
+    val unenforced: List[String],
+    /** The numbers the schema compares with. */
+    numbers: List[java.math.BigDecimal]
 ):
   import JsonSchemaValidator.*
 
@@ -71,6 +78,33 @@ final class JsonSchemaValidator private (
   def validate(value: Json): Option[String] =
     val failure = check(root, value)
     if failure eq NoFailure then None else Some(failure.render)
+
+  /** The numbers the schema states, by the `Double` and the `Float` they round to. */
+  private lazy val constants = new FloatNarrowing.Constants(numbers)
+
+  /** `value`, which conforms, ready for a decoder that may round its numbers.
+    *
+    * [[validate]] compares the decimals of the request. A `Double` or `Float` parameter receives a
+    * rounded one, which can land on a bound the schema excludes or on a constant it forbids. Where
+    * that would break a constraint, the number carries the verdict along, and
+    * `DefaultDecodeContext.decodeRaw` applies it once it is known which type the number became.
+    * Everything else comes back as it is: `value` itself, in nearly every call.
+    */
+  private[fastmcp] def judgeRounding(value: Json, describe: String => String): Json =
+    if numbers.isEmpty || !FloatNarrowing.touches(value, constants) then value
+    else
+      def verdict(target: java.math.BigDecimal => Option[java.math.BigDecimal]): Option[String] =
+        validate(FloatNarrowing.rewrite(value)(target)).map(describe)
+      val ifFloat = verdict(constants.floatTarget)
+      val ifDouble = verdict(constants.doubleTarget)
+      if ifFloat.isEmpty && ifDouble.isEmpty then value
+      else
+        val shared = new FloatNarrowing.Verdict(constants, ifDouble, ifFloat)
+        FloatNarrowing.rewrite(value)(n =>
+          Option.when(constants.asDouble(n) || constants.asFloat(n))(
+            new FloatNarrowing.Judged(n, shared)
+          )
+        )
 
   /** Whether the schema constrains anything at all (`false` for `{}`, `true` and schemas made only
     * of annotations and unenforced keywords).
@@ -286,7 +320,7 @@ object JsonSchemaValidator:
   def compile(schema: Json): JsonSchemaValidator =
     val compiler = new Compiler(schema)
     val root = compiler.compileDocument()
-    new JsonSchemaValidator(root, compiler.unenforced.toList.sorted)
+    new JsonSchemaValidator(root, compiler.unenforced.toList.sorted, compiler.numbers.toList)
 
   /** Compile a tool's advertised `inputSchema`. */
   def compile(schema: ToolInputSchema): JsonSchemaValidator = compile(schema.toAst)
@@ -495,6 +529,14 @@ object JsonSchemaValidator:
   private final class Compiler(document: Json):
 
     val unenforced: mutable.Set[String] = mutable.Set.empty
+    val numbers: mutable.ListBuffer[java.math.BigDecimal] = mutable.ListBuffer.empty
+
+    private def collectNumbers(json: Json): Unit =
+      json match
+        case Json.Num(n) => numbers += n
+        case Json.Arr(elements) => elements.foreach(collectNumbers)
+        case Json.Obj(fields) => fields.foreach((_, value) => collectNumbers(value))
+        case _ => ()
 
     /** `$ref` targets already compiled, by reference string (shared, so the result is a DAG). */
     private val resolved = mutable.HashMap.empty[String, Node]
@@ -541,6 +583,7 @@ object JsonSchemaValidator:
       var patternProperties = false
 
       obj.fields.foreach { (key, value) =>
+        if NumericComparisons(key) then collectNumbers(value)
         key match
           case "type" =>
             typeMask(value) match
@@ -701,7 +744,7 @@ object JsonSchemaValidator:
         resolved.get(reference) match
           case Some(node) => node
           case None =>
-            locate(reference) match
+            EmbeddedSchema.locate(document, reference) match
               case Some(target) =>
                 resolving += reference
                 val node = compile(target)
@@ -712,22 +755,7 @@ object JsonSchemaValidator:
                 unenforced += s"$$ref $reference (not a reference inside this schema)"
                 Accept
 
-    /** The schema a local reference (`#`, `#/$defs/Name`, any JSON Pointer fragment) points at. */
-    private def locate(reference: String): Option[Json] =
-      if reference == "#" then Some(document)
-      else if !reference.startsWith("#/") then None
-      else
-        reference
-          .substring(2)
-          .split("/", -1)
-          .foldLeft(Option(document)) { (current, escaped) =>
-            val segment = escaped.replace("~1", "/").replace("~0", "~")
-            current.flatMap {
-              case Json.Obj(members) => members.collectFirst { case (`segment`, value) => value }
-              case Json.Arr(elements) =>
-                segment.toIntOption.filter(i => i >= 0 && i < elements.length).map(elements(_))
-              case _ => None
-            }
-          }
+  private val NumericComparisons: Set[String] =
+    Set("enum", "const", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
 
   private val MaxCount = java.math.BigDecimal.valueOf(Int.MaxValue.toLong)
