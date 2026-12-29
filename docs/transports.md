@@ -532,12 +532,13 @@ hold:
 | Per session | Bound | Worst case |
 | --- | --- | --- |
 | `clientInfo` + `capabilities` | 256 JSON values, 16 KiB of text | under 100 KiB of heap on the JVM: the text at up to two bytes a character (32 KiB) plus object overhead per value |
+| Cancellations of requests not seen yet | 64 ids of at most 512 characters; dropped after 10 s, at the session's next request or cancellation | 32 Ki characters, about 64 KiB |
 | `resources/subscribe` URIs (only with `resourcesSubscribe = true`) | `limits.maxSubscriptionsPerSession` × `limits.maxUriChars` (1024 × 8192) | 8 Mi characters, about 16 MiB |
 | Legacy tasks (only with `tasks.enabled`) | `TaskSettings` caps, in entries and in bytes | see [tasks.md](tasks.md#memory-bounds) |
 | Messages buffered for the GET stream (JVM; server-emitted, not client-supplied) | `limits.maxOutboundMessages` messages (256); a count, not a byte bound | see [Messages outside a request](#messages-outside-a-request) |
 
 At the defaults (`maxSessions = Some(1000)`, subscriptions and tasks off) the client-supplied data
-the store can pin is therefore at most about **100 MiB**, and a few hundred kilobytes in normal
+the store can pin is therefore at most about **170 MiB**, and a few hundred kilobytes in normal
 use. The value and character bounds are exact; the heap figure is a rounded-up estimate of object
 overhead on top of them (sessions built to sit exactly at the budget measured between 5 and 50 KiB
 each on a 64-bit JVM, depending on the shape). `maxSessions = None` removes the bound on the number
@@ -647,7 +648,11 @@ cannot be disabled, only moved; the constructor rejects out-of-range values at c
 | `maxNumberExponent` | `512` | Absolute value of a number's exponent (the part after `e` / `E`). Hard ceiling `LimitSettings.MaxSupportedNumberExponent` (4096). |
 | `maxUriChars` | `8192` | A client-supplied resource URI (`resources/read`, `resources/subscribe`, `resources/unsubscribe`, `subscriptions/listen` entries). |
 | `maxSubscriptionsPerSession` | `1024` | Distinct URIs one legacy session may hold via `resources/subscribe`. |
-| `maxOutboundMessages` | `256` | Server→client messages one session buffers outside a request's own response stream — see [Messages outside a request](#messages-outside-a-request). Applies to the stdio session (back-pressure at the bound) and to each legacy JVM HTTP session (oldest dropped at the bound); sessions with no reader buffer nothing. |
+| `maxOutboundMessages` | `256` | Server→client messages one session buffers outside a request's own response stream — see [Messages outside a request](#messages-outside-a-request). Applies to the stdio session (back-pressure at the bound) and to each legacy JVM HTTP session (oldest dropped at the bound); sessions with no reader buffer nothing. Also the unread messages of one HTTP request's reply, on every backend and in both eras: at the bound further log and progress messages are dropped until the client reads, and nothing else is. |
+
+One limit is fixed: a string request id or `_meta.progressToken` holds at most **512 characters**, on
+every transport. A request with a longer id is answered `-32600` with a null id, one with a longer
+token `-32602`; neither error repeats the value.
 
 A frame that violates `maxFrameChars`, `maxDepth`, `maxObjectFields`, `maxArrayElements`,
 `maxValues`, `maxNumberDigits` or `maxNumberExponent` is answered with JSON-RPC `-32700` (HTTP 400)
@@ -955,7 +960,8 @@ stdout and are told apart by that id. What is acknowledged:
 - `taskIds`, when tasks are enabled: see [tasks.md](./tasks.md#task-status-notifications).
 
 A request that is acknowledged for nothing stays open and silent, as every `subscriptions/listen`
-did before 1.3.0, and is not counted as a listener.
+did before 1.3.0. It is counted as a listener like any other, also on a server that publishes
+nothing.
 
 **Legacy.** A session is sent nothing before its `notifications/initialized`, and a change
 notification never rides the reply stream of a POST, even when a handler of that very request
@@ -971,27 +977,28 @@ is told once about each thing that changed while it was busy.
 
 | Bound | Default | At the bound |
 |---|---|---|
-| `changeNotifications.maxListeners` | 1024 | open `subscriptions/listen` requests that hold at least one acknowledged filter, per server; one more is refused with `-32003` before any acknowledgement |
+| `changeNotifications.maxListeners` | 1024 | open `subscriptions/listen` requests, whatever was acknowledged, per server; one more is refused with `-32003` before any acknowledgement |
 | `changeNotifications.maxListenersPerClient` | 64 | the same per client: the peer address on HTTP (requests without one share a bucket; behind a reverse proxy every client is the proxy), the one connection on stdio. `-32003` |
 | `limits.maxSubscriptionsPerSession`, `changeNotifications.maxSubscribedChars` | 1024, 64 KiB | URIs / task ids kept per `subscriptions/listen` request (above) |
 | `limits.maxOutboundMessages` | 256 | see below |
+| the request itself | fixed: 256 JSON values and 16 KiB of text without `notifications`; for `notifications`, `2 × maxSubscriptionsPerSession` values and `maxSubscribedChars` of text, each plus that budget; for the whole body, twice the text allowed | the request is kept for as long as it is open, so a larger one is refused with `-32602` before it is acknowledged |
 
 What a receiver that does not read costs, per transport:
 
 - **stdio** (both eras): the write waits for the stdout writer, as every out-of-request message
   does there. Up to `maxOutboundMessages` messages sit in the channel; behind them the pending
   set, one entry per topic.
-- **2026-07-28 over HTTP**: a request's reply queue is not bounded by the transport, so the
-  listener checks it before each batch. When the transport has not taken `maxOutboundMessages`
-  messages, the client is not reading: the server **ends the subscription**, logs a warning, and
-  the request is answered with the spec's graceful-closure result (`resultType: "complete"`, the
-  subscription id in `_meta`). The client learns of later changes when it listens again. The most
-  such a stream ever holds is `maxOutboundMessages - 1` messages plus one notification per topic
-  of its filter. The check measures what the transport has not taken from the request's queue.
-  The socket backend writes blocking, so there that is what the client has not read. zio-http
-  3.11.4 awaits each chunk's write before it pulls the next (its `NettyBodyWriter`, read in
-  source), and Bun pulls its `ReadableStream`; how much either holds below our queue for a
-  stalled client was not measured, and no test drives a real client that stops reading.
+- **2026-07-28 over HTTP**: change notifications are never dropped from a request's reply, so the
+  listener checks its backlog before each batch. When the transport has not taken
+  `maxOutboundMessages` messages, the client is not reading: the server **cuts the subscription
+  off** and logs a warning. The unread messages are released together with the listener's slot, and
+  the connection is closed without waiting for the client: at once on zio-http, within a few
+  seconds on Bun (`server.timeout`), and by the 30 s write timeout on the socket backend. The
+  client gets no result; it learns of later changes when it listens again. The most such a stream
+  ever holds is `maxOutboundMessages - 1` messages plus one notification per topic of its filter,
+  encoded one at a time as they are written. A `notifications/tasks` can carry a result of
+  megabytes, so it is written only once the transport has taken everything before it: one waits at
+  most, and later changes of the task stay pending, once.
 - **legacy streamable HTTP (JVM, Scala Native)**: the session's channel drops its oldest message
   at `maxOutboundMessages`, as documented under
   [Messages outside a request](#messages-outside-a-request); a client that never opens its GET

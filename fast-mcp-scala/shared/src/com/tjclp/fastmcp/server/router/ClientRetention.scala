@@ -4,6 +4,10 @@ import scala.annotation.tailrec
 
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.core.McpEvents
+import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError}
+import com.tjclp.fastmcp.server.McpServerSettings
+
 /** The budget for what a durable legacy session keeps from its client's `initialize`.
   *
   * A stored session holds the decoded `clientInfo` and `capabilities` for as long as it lives
@@ -20,6 +24,10 @@ import zio.json.ast.Json
   *   - '''characters''': member names, string values and number digits, in UTF-16 code units.
   *
   * A typical `initialize` weighs a few dozen values and a few hundred characters.
+  *
+  * The same budget holds for what an open stream keeps: a `subscriptions/listen` or `events/stream`
+  * request stays reachable, params and `_meta` included, until the client leaves
+  * ([[listenOverBudget]], [[streamOverBudget]], [[streamFrameTooLong]]).
   */
 private[fastmcp] object ClientRetention:
 
@@ -38,7 +46,7 @@ private[fastmcp] object ClientRetention:
     params match
       case Json.Obj(fields) =>
         val members = fields.iterator.collect { case (name, value) if Retained(name) => value }
-        val (values, chars) = weigh(members :: Nil, 0, 0L)
+        val (values, chars) = weigh(members :: Nil, 0, 0L, MaxValues, MaxChars)
         if values > MaxValues then
           Some(s"clientInfo and capabilities together hold more than $MaxValues JSON values")
         else if chars > MaxChars then
@@ -48,27 +56,102 @@ private[fastmcp] object ClientRetention:
         else None
       case _ => None
 
+  /** `None` when the params of an `events/stream` request are within the budget. */
+  def streamOverBudget(params: Json): Option[String] =
+    refusal("params", List(params), MaxValues, MaxChars)
+
+  /** `None` when the params of a `subscriptions/listen` request are within the budget. The filter
+    * is weighed apart, against what the server can acknowledge of it plus the budget: entries
+    * beyond the acknowledged ones are still left out of the acknowledgement, not refused, until the
+    * filter is that much larger.
+    */
+  def listenOverBudget(
+      params: Json,
+      maxSubscriptions: Int,
+      maxSubscribedChars: Int
+  ): Option[String] =
+    params match
+      case Json.Obj(fields) =>
+        val (filter, rest) = fields.partition(_._1 == "notifications")
+        refusal("params without `notifications`", List(Json.Obj(rest)), MaxValues, MaxChars)
+          .orElse(
+            refusal(
+              "`notifications`",
+              filter.map(_._2),
+              // URIs and task ids: two lists.
+              saturated(2L * maxSubscriptions + MaxValues),
+              saturated(maxSubscribedChars.toLong + MaxChars)
+            )
+          )
+      case _ => None
+
+  /** The refusal of a stream request whose raw body is much longer than params within the budget
+    * can be: an HTTP backend may hold the body it received for as long as it writes the reply
+    * (zio-http does), padding included.
+    */
+  def streamFrameTooLong(
+      request: JsonRpcMessage.Request,
+      frameChars: Int,
+      settings: McpServerSettings
+  ): Option[McpError] =
+    val max = 2 * (settings.changeNotifications.maxSubscribedChars.toLong + 2 * MaxChars)
+    request.method match
+      case Methods.SubscriptionsListen | McpEvents.MethodStream if frameChars > max =>
+        Some(
+          McpError.invalidParams(s"${request.method}: the request is longer than $max characters")
+        )
+      case _ => None
+
+  private def refusal(
+      what: String,
+      parts: Iterable[Json],
+      maxValues: Int,
+      maxChars: Int
+  ): Option[String] =
+    val (values, chars) = weigh(parts.iterator :: Nil, 0, 0L, maxValues, maxChars)
+    if values > maxValues then Some(s"$what: more than $maxValues JSON values")
+    else if chars > maxChars then
+      Some(s"$what: more than $maxChars characters of names, strings and numbers")
+    else None
+
+  private def saturated(bound: Long): Int = math.min(bound, Int.MaxValue.toLong).toInt
+
   /** Weigh the pending values, stopping at the first step past either bound — a frame-sized member
     * costs a few hundred steps, not a walk of the whole frame. Depth is bounded by the frame's
     * `limits.maxDepth`; the explicit stack keeps the walk independent of it anyway.
     */
   @tailrec
-  private def weigh(pending: List[Iterator[Json]], values: Int, chars: Long): (Int, Long) =
-    if values > MaxValues || chars > MaxChars then (values, chars)
+  private def weigh(
+      pending: List[Iterator[Json]],
+      values: Int,
+      chars: Long,
+      maxValues: Int,
+      maxChars: Int
+  ): (Int, Long) =
+    if values > maxValues || chars > maxChars then (values, chars)
     else
       pending match
         case Nil => (values, chars)
         case current :: rest =>
-          if !current.hasNext then weigh(rest, values, chars)
+          if !current.hasNext then weigh(rest, values, chars, maxValues, maxChars)
           else
             current.next() match
               case Json.Obj(fields) =>
                 val names = fields.foldLeft(0L)((sum, field) => sum + field._1.length)
-                weigh(fields.iterator.map(_._2) :: pending, values + 1, chars + names)
-              case Json.Arr(elements) => weigh(elements.iterator :: pending, values + 1, chars)
-              case Json.Str(text) => weigh(pending, values + 1, chars + text.length)
-              case Json.Num(number) => weigh(pending, values + 1, chars + digits(number))
-              case _ => weigh(pending, values + 1, chars)
+                weigh(
+                  fields.iterator.map(_._2) :: pending,
+                  values + 1,
+                  chars + names,
+                  maxValues,
+                  maxChars
+                )
+              case Json.Arr(elements) =>
+                weigh(elements.iterator :: pending, values + 1, chars, maxValues, maxChars)
+              case Json.Str(text) =>
+                weigh(pending, values + 1, chars + text.length, maxValues, maxChars)
+              case Json.Num(number) =>
+                weigh(pending, values + 1, chars + digits(number), maxValues, maxChars)
+              case _ => weigh(pending, values + 1, chars, maxValues, maxChars)
 
   /** The decimal digits a number keeps, from the bit length of its unscaled value (about 3.3 bits a
     * digit, rounded up to one digit per 3 bits). Constant time: no digit string is rendered and no

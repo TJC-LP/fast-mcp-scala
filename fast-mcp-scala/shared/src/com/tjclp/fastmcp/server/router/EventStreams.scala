@@ -34,6 +34,9 @@ private[fastmcp] final class EventStreams[R](
 
   def serve(session: Session, params: Json, context: McpContext): ZIO[R, McpError, Json] =
     for
+      _ <- ZIO.foreachDiscard(ClientRetention.streamOverBudget(params))(reason =>
+        ZIO.fail(McpError.invalidParams(s"${McpEvents.MethodStream}: $reason"))
+      )
       request <- ZIO.fromEither(EventRegistry.StreamRequest.decode(params))
       event <- registry.resolve(request.name, request.arguments, EventDeliveryMode.Push)
       source <- ZIO
@@ -173,7 +176,9 @@ private[fastmcp] final class EventStreams[R](
       else send(active(state.cursor, true)).map(Option.when(_)(state.copy(gapReported = true)))
 
     /** Send unless the client does not read: false after it left a full backlog unread for a whole
-      * heartbeat interval. On stdio the channel itself makes the sender wait.
+      * heartbeat interval. The reply is cut off then: the stream's slot is about to be given back,
+      * and what the client has not read must go with it. On stdio the channel itself makes the
+      * sender wait.
       */
     private def send(message: JsonRpcMessage): UIO[Boolean] =
       def attempt(deadlineMs: Long): UIO[Boolean] =
@@ -187,8 +192,7 @@ private[fastmcp] final class EventStreams[R](
                 s"events/stream '$name': the client has not read $backlog messages for " +
                   s"$heartbeatMs ms (limits.maxOutboundMessages = $maxBacklog); the stream is " +
                   "closed. The client resumes from its last cursor."
-              )
-              .as(false)
+              ) *> session.cutOffSink.as(false)
           else clock.sleep(BacklogCheck) *> attempt(deadlineMs)
         }
       ZIO.suspendSucceed(attempt(clock.monotonicMs() + heartbeatMs))

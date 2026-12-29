@@ -31,8 +31,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
 
+### Security
+
+- A string request id or progress token is at most 512 characters, on every transport and revision. A
+  legacy session could be made to remember 64 cancelled ids of a megabyte each, and every message of
+  a stream repeats the value. Remembered cancellations are now also dropped after 10 seconds
+  (TJC-9388).
+- Messages of an HTTP reply are encoded as they are written, not a whole backlog at once, on zio-http
+  and the socket backend (TJC-9388).
+- The unread messages of one HTTP request are bounded by `limits.maxOutboundMessages`: beyond it log
+  and progress messages are dropped until the client reads. The queue was unbounded (TJC-9388).
+- A `subscriptions/listen` or `events/stream` request whose client does not read is cut off: its
+  unread messages are released and its connection is closed. Both stayed until the client left, while
+  the slot that counted them was free again (TJC-9388).
+- `tasks/update` for a finished task, or with unknown keys, no longer notifies the task's listeners,
+  and a listener that does not read holds at most one task result (TJC-9388).
+- Bun: every way a streamed reply ends now closes its queue, so a fiber the handler left behind stops
+  at its next message instead of filling it (TJC-9388).
+- A client that disconnects during `notifications/initialized` can no longer leave its legacy session
+  in the change-notification registry for ever (TJC-9388).
+- Every open `subscriptions/listen` counts towards `changeNotifications.maxListeners` and
+  `maxListenersPerClient`, and `subscriptions/listen` and `events/stream` refuse a request with
+  oversized metadata, which was kept for as long as the stream was open (TJC-9388).
+
 ### Compatibility
 
+- A request with a string id over 512 characters is answered `-32600` with a null id, and one with a
+  `_meta.progressToken` over 512 characters `-32602`. A client response or cancellation with such an
+  id is not matched to anything.
+- A tool that reports more than `limits.maxOutboundMessages` (256) log or progress messages ahead of
+  what its HTTP client reads loses the newest of them. Raise the limit to keep more. The final reply
+  and server-to-client requests always arrive.
+- A `subscriptions/listen` whose HTTP client stops reading ends with a closed connection, no longer
+  with the graceful-closure result.
+- `subscriptions/listen` on a server that publishes nothing is refused with `-32003` beyond 64 open
+  requests per client address (1024 per server). Behind a reverse proxy all clients share one address:
+  raise `maxListenersPerClient` there. A request that holds more than 256 JSON values or 16 KiB of
+  text besides its filter is refused with `-32602`, as is a filter far beyond
+  `limits.maxSubscriptionsPerSession` and `maxSubscribedChars`.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.

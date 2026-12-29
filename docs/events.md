@@ -135,8 +135,12 @@ buffer that drops, such as `Hub.sliding`.
 | fails with anything else | `notifications/events/error`, then the result | reconnects with its last cursor |
 | ends | the result | reconnects with its last cursor |
 
-A stream is also closed when an HTTP client leaves `limits.maxOutboundMessages` (256) messages unread
-for a whole heartbeat interval. Log and progress notifications sent from a source are not delivered
+A stream is also cut off when an HTTP client leaves `limits.maxOutboundMessages` (256) messages unread
+for a whole heartbeat interval: the unread messages are dropped and the connection is closed, without
+a result. The client resumes from the last cursor it read.
+
+An open stream keeps its request, so `events/stream` refuses with `-32602` a request whose `params`,
+`_meta` included, hold more than 256 JSON values or 16 KiB of text. Log and progress notifications sent from a source are not delivered
 over HTTP, because the stream carries the subscription's messages only.
 
 `McpServerSettings(events = EventSettings(...))`:
