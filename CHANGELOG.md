@@ -31,8 +31,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
 
+### Security
+
+- **A `StackOverflowError` in a handler no longer ends the JVM server** (TJC-9387). A client that
+  could make a tool, prompt, resource, completion, event source or extension recurse with the length
+  of its input ended the process for everybody. The call now fails, on zio-http, the socket backend
+  and stdio. An `OutOfMemoryError` stays fatal.
+- **Malformed UTF-8 on stdin no longer ends the JVM stdio server** (TJC-9387). It is read as U+FFFD,
+  as on Scala Native and Bun, and the frames around it are answered.
+- **A defect in a handler is answered with a fixed text and logged** (TJC-9387). The `-32603` reply
+  carried the exception's message, and nothing was logged. A handler that throws before it returns
+  its effect, and a result encoder that throws, now fail like the effect itself, on both registration
+  paths.
+- **Failing prompts, completions, extension methods, event sources and settings callbacks no longer
+  send the exception's message to the client** (TJC-9387). They answer with a fixed text, and the
+  exception is logged.
+- **A failing skill provider no longer sends its exception's message to the client** (TJC-9387), in
+  `skills/list`, `skills/get` and `resources/directory/read`.
+- **`McpServerSettings.maskToolErrors`** (TJC-9387) keeps the messages of tool exceptions from the
+  client; it is off by default. In either case the exception is now logged, and its class name is no
+  longer sent when it has no message.
+- **Overlapping resource templates are resolved the same way every time, most specific first**
+  (TJC-9387). Which of `repos://private/{name}` and `repos://{owner}/{name}` answered depended on hash
+  order. A template that differs from a registered one only in placeholder names now replaces it.
+
 ### Compatibility
 
+- Replies change where a handler fails with an exception that is not an `McpError`; the codes are the
+  same. Prompts say `Error rendering prompt '<name>'` without the cause; completions, extension methods
+  and event sources `Internal error`, `Invalid argument`, `Invalid params` or `Operation timed out`;
+  skill providers `The skill provider failed`. `McpError.fromThrowable` returns these texts too. Fail
+  with an `McpError` to tell the client something. A tool's defect (`ZIO.die`, a throw outside the
+  effect) is now an `isError` result like any other tool failure, not a `-32603` error.
+- Exceptions from handlers now appear in the server's log, as warnings with a stack trace.
+- When several resource templates match a URI, another one than before may answer. See the README.
+- `McpServerSettings` has a 27th field, `maskToolErrors`.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
