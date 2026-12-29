@@ -133,6 +133,22 @@ class StreamMemorySpec extends AsyncFunSuite:
   private val AtBound = "x" * 512
   private val TooLong = "secret" + "x" * 507
 
+  test("a cut-off interrupts the reader: a transport must not take it for the end of the reply") {
+    run(for
+      channel <- ReplyChannel.make(4)
+      // Not blocked in a write: it waits for the next message.
+      waiting <- channel.next.fork
+      _ <- Eventually("the reader waits")(waiting.status.map(_.isSuspended))(identity)
+      _ <- channel.cutOff
+      ended <- waiting.await
+      // The request releases its channel afterwards; that does not turn it into an ordinary end.
+      _ <- channel.shutdown
+      later <- channel.next.exit
+    yield
+      assert(ended.isInterrupted)
+      assert(later.isInterrupted))
+  }
+
   test("a string request id over 512 characters is refused in both eras, with a null id and no echo") {
     val server = McpServer("Ids", "1.0.0")
     def ping(id: String) = s"""{"jsonrpc":"2.0","id":"$id","method":"ping"}"""
