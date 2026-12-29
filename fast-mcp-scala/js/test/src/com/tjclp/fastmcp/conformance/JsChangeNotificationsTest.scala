@@ -20,14 +20,14 @@ import com.tjclp.fastmcp.server.transport.{
   MessageLoop,
   startStatefulHttp
 }
-import com.tjclp.fastmcp.testkit.Eventually
+import com.tjclp.fastmcp.testkit.{Eventually, ManualClock}
 
 /** Change notifications on Bun (TJC-7021): a 2026-07-28 `subscriptions/listen` stream over a real
   * `Bun.serve` listener and the global `fetch`, what a legacy Bun HTTP session is told (it has no
   * out-of-request channel), and both protocol eras over the production stdin callbacks. The JVM /
   * Scala Native twins are `ChangeNotificationsHandlerTest` and `ChangeNotificationsStdioTest`.
   *
-  * Ports 28955–28956: no other Scala.js suite uses them.
+  * Ports 28955–28957: no other Scala.js suite uses them.
   */
 class JsChangeNotificationsTest extends AsyncFlatSpec with Matchers:
 
@@ -165,6 +165,40 @@ class JsChangeNotificationsTest extends AsyncFlatSpec with Matchers:
         before shouldBe 1
         after shouldBe 0
     }
+  }
+
+  "a quiet stream (Bun HTTP)" should "get a comment every `connections.tcpKeepAliveIdle` without `keepAliveInterval`" in {
+    val clock = new ManualClock
+    val quiet = com.tjclp.fastmcp.server.McpServer(
+      "JsQuiet",
+      "0.1.0",
+      McpServerSettings(
+        host = "127.0.0.1",
+        port = 28957,
+        connections = ConnectionSettings(tcpKeepAliveIdle = java.time.Duration.ofSeconds(90)),
+        changeNotifications = ChangeNotificationSettings.all
+      )
+    )
+    val handle = com.tjclp.fastmcp.server.transport.startHttpHandleOn(quiet, clock)
+    val checked = for
+      resp <- fetchAt(
+        28957,
+        js.Dynamic.literal(
+          method = "POST",
+          headers = headers(
+            "mcp-protocol-version" -> "2026-07-28",
+            "mcp-method" -> "subscriptions/listen"
+          ),
+          body = listenBody("quiet", """{"toolsListChanged":true}""")
+        )
+      )
+      reader = resp.body.getReader()
+      _ <- readUntil(reader, "")(_.contains("\n\n"))
+      _ <- runZio(clock.awaitSleeping(90.seconds) *> clock.advance(90.seconds))
+      comment <- readUntil(reader, "")(_.contains("\n\n"))
+      _ <- fromJsPromise(reader.cancel().asInstanceOf[js.Promise[js.Any]])
+    yield comment should startWith(": ping")
+    checked.andThen { case _ => handle.stop() }
   }
 
   "a legacy session (Bun HTTP)" should "not be told to expect change notifications: Bun serves no GET stream" in {

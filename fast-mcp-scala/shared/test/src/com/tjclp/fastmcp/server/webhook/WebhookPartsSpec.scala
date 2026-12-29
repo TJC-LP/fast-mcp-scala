@@ -188,16 +188,16 @@ class WebhookPartsSpec extends AsyncFunSuite:
 
   test("the ledger is bounded, whoever fills it, and empties as time passes") {
     val clock = new ManualClock()
-    val ledger = new VerificationLedger(clock)
+    val ledger = new VerificationLedger(clock, maxPerCaller = 5, maxPerAddress = 10)
     def address(n: Int) =
       IpAddress.fromBytes(Array(93, (n >> 16).toByte, (n >> 8).toByte, n.toByte)).getOrElse(fail("address"))
     // One caller, however often it asks.
-    assert((1 to 1000).count(_ => ledger.caller("alice").isRight) == VerificationLedger.MaxPerCaller)
-    assert(ledger.size == VerificationLedger.MaxPerCaller)
+    assert((1 to 1000).count(_ => ledger.caller("alice").isRight) == 5)
+    assert(ledger.size == 5)
     val made = (1 to 20_000).count(n => ledger.connection(address(n)).isRight)
-    assert(ledger.size == VerificationLedger.MaxEntries && made == ledger.size - VerificationLedger.MaxPerCaller)
+    assert(ledger.size == VerificationLedger.MaxEntries && made == ledger.size - 5)
     assert(ledger.caller("bob").isLeft)
     clock.advanceMs(60_000L)
-    assert((1 to 11).count(_ => ledger.connection(address(1)).isRight) == VerificationLedger.MaxPerDestination)
-    assert(ledger.size == VerificationLedger.MaxPerDestination)
+    assert((1 to 11).count(_ => ledger.connection(address(1)).isRight) == 10)
+    assert(ledger.size == 10)
   }

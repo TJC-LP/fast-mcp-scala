@@ -402,7 +402,8 @@ case class EventSettings(
   * "Connection limits".
   *
   * A socket backend built with `JvmSocketHttpBackend.withSettings(...)` or
-  * `NativeHttpBackend.withSettings(...)` uses the four values given there instead.
+  * `NativeHttpBackend.withSettings(...)` uses the four values given there instead, and the other
+  * two from here.
   *
   * @param idleTimeout
   *   a connection with no request on it is closed after this long. On Bun also the time a request
@@ -422,19 +423,32 @@ case class EventSettings(
   *   may hold; one more is answered 503. `None` is three quarters of the connection ceiling, so
   *   that one client cannot take all of it with streams that say nothing. Raise it when every
   *   client arrives through one proxy. Not applied on Bun, which has no ceiling to protect.
+  * @param tcpKeepAliveIdle
+  *   how long a connection is quiet before the server checks that its client is still there: the
+  *   kernel then asks six times, 10 seconds apart, so a client that vanished is given up a minute
+  *   later. In whole seconds, from 1 second to 32767. On Bun, which has no such option, it is the
+  *   interval of the comment sent on an open event stream when `keepAliveInterval` is unset.
   */
 case class ConnectionSettings(
     idleTimeout: java.time.Duration = java.time.Duration.ofSeconds(60),
     requestReadTimeout: java.time.Duration = java.time.Duration.ofSeconds(60),
     writeStallTimeout: java.time.Duration = java.time.Duration.ofSeconds(30),
     maxConnections: Option[Int] = None,
-    maxStreamsPerClient: Option[Int] = None
+    maxStreamsPerClient: Option[Int] = None,
+    tcpKeepAliveIdle: java.time.Duration = java.time.Duration.ofSeconds(60)
 ):
   ConnectionSettings.requireTimeout("idleTimeout", idleTimeout)
   ConnectionSettings.requireTimeout("requestReadTimeout", requestReadTimeout)
   ConnectionSettings.requireTimeout("writeStallTimeout", writeStallTimeout)
   require(maxConnections.forall(_ >= 1), "connections.maxConnections must be >= 1")
   require(maxStreamsPerClient.forall(_ >= 1), "connections.maxStreamsPerClient must be >= 1")
+  // Linux takes no more than 32767 seconds.
+  require(
+    tcpKeepAliveIdle.getSeconds >= 1L && tcpKeepAliveIdle.getSeconds <= 32767L,
+    "connections.tcpKeepAliveIdle must be between 1 and 32767 seconds"
+  )
+
+  private[fastmcp] def tcpKeepAliveIdleSeconds: Int = tcpKeepAliveIdle.getSeconds.toInt
 
   /** [[maxStreamsPerClient]] under a ceiling of `connections`. */
   private[fastmcp] def streamsPerClient(connections: Int): Int =
@@ -1360,6 +1374,20 @@ object McpServerSettings:
   *   costs a small constant per number. A number outside the bounds is refused from its text,
   *   without work proportional to its magnitude. Hard ceiling
   *   [[LimitSettings.MaxSupportedNumberExponent]].
+  * @param maxIdChars
+  *   Max length (chars) of a string request id and of a string `_meta.progressToken`. The server
+  *   repeats both in every message of a request's stream, and a stored legacy session remembers up
+  *   to 64 ids of cancelled requests. A longer id is answered `-32600` with a null id, a longer
+  *   token `-32602`. The default, 512, is far beyond what clients send (a UUID has 36).
+  * @param maxRetainedValues
+  *   Max JSON values the server keeps of one client's request for longer than a call: of
+  *   `clientInfo` and `capabilities` together for a stored legacy HTTP session, and of the params
+  *   of an open `subscriptions/listen` or `events/stream` (the filter of the former has room of its
+  *   own on top). More is refused with `-32602`. Default 256; raise it for clients that declare
+  *   large `experimental` or `extensions` capabilities.
+  * @param maxRetainedChars
+  *   The same in characters of member names, strings and numbers. Default 16384. Memory for it is
+  *   held by each stored session and each open stream.
   */
 case class LimitSettings(
     maxFrameChars: Int = 4 * 1024 * 1024,
@@ -1371,7 +1399,10 @@ case class LimitSettings(
     maxArrayElements: Int = 4096, // = codec.JsonLimits.DefaultMaxArrayElements
     maxValues: Int = 65536, // = codec.JsonLimits.DefaultMaxValues
     maxNumberDigits: Int = 512, // = codec.JsonLimits.DefaultMaxNumberDigits
-    maxNumberExponent: Int = 512 // = codec.JsonLimits.DefaultMaxNumberExponent
+    maxNumberExponent: Int = 512, // = codec.JsonLimits.DefaultMaxNumberExponent
+    maxIdChars: Int = 512,
+    maxRetainedValues: Int = 256,
+    maxRetainedChars: Int = 16 * 1024
 ):
   require(maxFrameChars >= 1, "limits.maxFrameChars must be >= 1")
   require(
@@ -1392,6 +1423,9 @@ case class LimitSettings(
     maxNumberExponent >= 1 && maxNumberExponent <= LimitSettings.MaxSupportedNumberExponent,
     s"limits.maxNumberExponent must be in 1..${LimitSettings.MaxSupportedNumberExponent}"
   )
+  require(maxIdChars >= 1, "limits.maxIdChars must be >= 1")
+  require(maxRetainedValues >= 1, "limits.maxRetainedValues must be >= 1")
+  require(maxRetainedChars >= 1, "limits.maxRetainedChars must be >= 1")
 
   /** The JSON bounds in the shape the codec layer consumes — built once per settings value, so the
     * per-frame path allocates nothing for it.
@@ -1441,7 +1475,88 @@ case class LimitSettings(
       maxOutboundMessages = maxOutboundMessages
     )
 
+  // Binary compatibility with 1.1.0 to 1.3.0: the 10-field constructor. Later fields take their
+  // defaults; the one repeated below is checked like the one above.
+  private[fastmcp] def this(
+      maxFrameChars: Int,
+      maxDepth: Int,
+      maxObjectFields: Int,
+      maxUriChars: Int,
+      maxSubscriptionsPerSession: Int,
+      maxOutboundMessages: Int,
+      maxArrayElements: Int,
+      maxValues: Int,
+      maxNumberDigits: Int,
+      maxNumberExponent: Int
+  ) =
+    this(
+      maxFrameChars,
+      maxDepth,
+      maxObjectFields,
+      maxUriChars,
+      maxSubscriptionsPerSession,
+      maxOutboundMessages,
+      maxArrayElements,
+      maxValues,
+      maxNumberDigits,
+      maxNumberExponent,
+      maxIdChars = 512
+    )
+
+  // Binary compatibility with 1.1.0 to 1.3.0: the 10-field `copy`. Later fields keep their values.
+  private[fastmcp] def copy(
+      maxFrameChars: Int,
+      maxDepth: Int,
+      maxObjectFields: Int,
+      maxUriChars: Int,
+      maxSubscriptionsPerSession: Int,
+      maxOutboundMessages: Int,
+      maxArrayElements: Int,
+      maxValues: Int,
+      maxNumberDigits: Int,
+      maxNumberExponent: Int
+  ): LimitSettings =
+    copy(
+      maxFrameChars,
+      maxDepth,
+      maxObjectFields,
+      maxUriChars,
+      maxSubscriptionsPerSession,
+      maxOutboundMessages,
+      maxArrayElements,
+      maxValues,
+      maxNumberDigits,
+      maxNumberExponent,
+      maxIdChars = maxIdChars
+    )
+
 object LimitSettings:
+
+  // Binary compatibility with 1.1.0 to 1.3.0: the 10-field `apply`.
+  private[fastmcp] def apply(
+      maxFrameChars: Int,
+      maxDepth: Int,
+      maxObjectFields: Int,
+      maxUriChars: Int,
+      maxSubscriptionsPerSession: Int,
+      maxOutboundMessages: Int,
+      maxArrayElements: Int,
+      maxValues: Int,
+      maxNumberDigits: Int,
+      maxNumberExponent: Int
+  ): LimitSettings =
+    new LimitSettings(
+      maxFrameChars,
+      maxDepth,
+      maxObjectFields,
+      maxUriChars,
+      maxSubscriptionsPerSession,
+      maxOutboundMessages,
+      maxArrayElements,
+      maxValues,
+      maxNumberDigits,
+      maxNumberExponent
+    )
 
   // Binary compatibility with 1.0.x: the 5-field `apply`.
   private[fastmcp] def apply(

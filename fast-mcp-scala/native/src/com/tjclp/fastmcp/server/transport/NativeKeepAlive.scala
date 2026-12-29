@@ -25,35 +25,35 @@ private[transport] object NativeKeepAlive extends TcpKeepAlive:
 
   private val MacIdle = 0x10 // TCP_KEEPALIVE
 
-  override def listening(port: Int, writeStallTimeoutMs: Int): Unit =
-    val times = options(writeStallTimeoutMs)
+  override def listening(port: Int, idleSeconds: Int, writeStallTimeoutMs: Int): Unit =
+    val times = options(idleSeconds, writeStallTimeoutMs)
     if times.nonEmpty then
       descriptorsOf(port).foreach { fd =>
         val _ = set(fd, socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         times.foreach((option, value) => set(fd, in.IPPROTO_TCP, option, value))
       }
 
-  override def accepted(connection: Socket): Unit =
-    super.accepted(connection)
+  override def accepted(connection: Socket, idleSeconds: Int): Unit =
+    super.accepted(connection, idleSeconds)
     if LinktimeInfo.isMac then
       Descriptors
         .find(fd => localPort(fd) == connection.getLocalPort && peerPort(fd) == connection.getPort)
         .foreach { fd =>
-          val _ = set(fd, in.IPPROTO_TCP, MacIdle, TcpKeepAlive.IdleSeconds)
+          val _ = set(fd, in.IPPROTO_TCP, MacIdle, idleSeconds)
         }
 
   /** TCP option numbers and values; posixlib does not name these options. */
-  private def options(writeStallTimeoutMs: Int): List[(Int, Int)] =
+  private def options(idleSeconds: Int, writeStallTimeoutMs: Int): List[(Int, Int)] =
     if LinktimeInfo.isLinux then
       List(
-        4 -> TcpKeepAlive.IdleSeconds, // TCP_KEEPIDLE
+        4 -> idleSeconds, // TCP_KEEPIDLE
         5 -> TcpKeepAlive.IntervalSeconds, // TCP_KEEPINTVL
         6 -> TcpKeepAlive.Probes, // TCP_KEEPCNT
-        18 -> TcpKeepAlive.unacknowledgedMs(writeStallTimeoutMs) // TCP_USER_TIMEOUT
+        18 -> TcpKeepAlive.unacknowledgedMs(idleSeconds, writeStallTimeoutMs) // TCP_USER_TIMEOUT
       )
     else if LinktimeInfo.isMac then
       List(
-        MacIdle -> TcpKeepAlive.IdleSeconds,
+        MacIdle -> idleSeconds,
         0x101 -> TcpKeepAlive.IntervalSeconds, // TCP_KEEPINTVL
         0x102 -> TcpKeepAlive.Probes // TCP_KEEPCNT
       )

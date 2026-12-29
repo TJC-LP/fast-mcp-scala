@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verifies the endpoint, signs per Standard Webhooks, retries, and connects to globally routable
   addresses only. A `WebhookStore` keeps subscriptions across restarts. On Scala Native a program that
   uses `WebhookSettings` links against libcurl (7.85 or newer).
+- Settings for the limits that this release adds or that were fixed; the defaults are the same.
+  `LimitSettings.maxIdChars` (512) for request ids and progress tokens, `maxRetainedValues` (256) and
+  `maxRetainedChars` (16384) for what a legacy session or an open stream keeps of its client's request,
+  `ConnectionSettings.tcpKeepAliveIdle` (60 s) for finding vanished clients, and
+  `WebhookSettings.withVerificationLimits` (5 per caller, 10 per address and minute) (TJC-9411).
 - `McpServerSettings.connections` (`ConnectionSettings`): idle, request-read and stalled-write
   timeouts, the connection ceiling and the share of it one client may hold with event streams, on
   every HTTP backend (TJC-9389). See `docs/transports.md`, "Connection limits".
@@ -98,7 +103,8 @@ All of these concern what reaches a handler (TJC-9386).
 - The `terminated` message to a webhook endpoint ends with its last retry, and its subscription
   counts towards the limits until then. It could wait for ever.
 
-- A string request id or progress token is at most 512 characters, on every transport and revision. A
+- A string request id or progress token is at most 512 characters (`limits.maxIdChars`), on every
+  transport and revision. A
   legacy session could be made to remember 64 cancelled ids of a megabyte each, and every message of
   a stream repeats the value. Remembered cancellations are now also dropped after 10 seconds
   (TJC-9388).

@@ -94,7 +94,7 @@ class SourceCompatibilityTest extends AnyFunSuite with Matchers:
   test("apply as a function value has one meaning: the current parameter list") {
     // With a visible old-arity overload each of these would be an ambiguous reference.
     val limits = LimitSettings.apply
-    limits(1, 2, 3, 4, 5, 6, 7, 8, 9, 10).maxNumberExponent shouldBe 10
+    limits(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13).maxRetainedChars shouldBe 13
     val tasks = TaskSettings.apply
     tasks(
       true,

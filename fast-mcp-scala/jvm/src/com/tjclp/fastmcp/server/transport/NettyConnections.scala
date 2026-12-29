@@ -48,7 +48,7 @@ private[transport] object NettyConnections:
     // One arm per type: in a native image, where the type is pinned to NIO, no other transport
     // class may be initialized.
     def epoll = (new EpollServerSocketChannel(): ServerChannel, epollOptions(settings))
-    def kqueue = (new KQueueServerSocketChannel(): ServerChannel, kqueueOptions)
+    def kqueue = (new KQueueServerSocketChannel(): ServerChannel, kqueueOptions(settings))
     def nio =
       val channel = new NioServerSocketChannel()
       // NIO accepts a batch before it hands over the first: one at a time keeps the ceiling exact.
@@ -56,7 +56,7 @@ private[transport] object NettyConnections:
         case batches: MaxMessagesRecvByteBufAllocator =>
           val _ = batches.maxMessagesPerRead(1)
         case _ => ()
-      (channel: ServerChannel, nioOptions)
+      (channel: ServerChannel, nioOptions(settings))
     () =>
       val (channel, options) = channelType match
         case ChannelType.NIO => nio
@@ -75,23 +75,28 @@ private[transport] object NettyConnections:
 
   private def epollOptions(settings: ConnectionSettings): Options =
     List(
-      EpollChannelOption.TCP_KEEPIDLE -> TcpKeepAlive.IdleSeconds,
+      EpollChannelOption.TCP_KEEPIDLE -> settings.tcpKeepAliveIdleSeconds,
       EpollChannelOption.TCP_KEEPINTVL -> TcpKeepAlive.IntervalSeconds,
       EpollChannelOption.TCP_KEEPCNT -> TcpKeepAlive.Probes,
       EpollChannelOption.TCP_USER_TIMEOUT ->
-        TcpKeepAlive.unacknowledgedMs(settings.writeStallTimeout.toMillis.toInt)
+        TcpKeepAlive.unacknowledgedMs(
+          settings.tcpKeepAliveIdleSeconds,
+          settings.writeStallTimeout.toMillis.toInt
+        )
     )
 
   /** macOS: `IPPROTO_TCP` and its option numbers, which netty does not name. */
-  private def kqueueOptions: Options =
+  private def kqueueOptions(settings: ConnectionSettings): Options =
     List(
-      new IntegerUnixChannelOption("TCP_KEEPALIVE", 6, 0x10) -> TcpKeepAlive.IdleSeconds,
+      new IntegerUnixChannelOption("TCP_KEEPALIVE", 6, 0x10) -> settings.tcpKeepAliveIdleSeconds,
       new IntegerUnixChannelOption("TCP_KEEPINTVL", 6, 0x101) -> TcpKeepAlive.IntervalSeconds,
       new IntegerUnixChannelOption("TCP_KEEPCNT", 6, 0x102) -> TcpKeepAlive.Probes
     )
 
-  private def nioOptions: Options =
-    JvmKeepAlive.times.map((option, value) => NioChannelOption.of(option) -> value)
+  private def nioOptions(settings: ConnectionSettings): Options =
+    JvmKeepAlive
+      .times(settings.tcpKeepAliveIdleSeconds)
+      .map((option, value) => NioChannelOption.of(option) -> value)
 
   /** Counts connections and equips each. At the ceiling the listener stops accepting, so further
     * clients wait in the kernel's backlog, as on the socket backend.

@@ -71,7 +71,10 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     maxArrayElements = 8,
     maxValues = 9,
     maxNumberDigits = 10,
-    maxNumberExponent = 11
+    maxNumberExponent = 11,
+    maxIdChars = 12,
+    maxRetainedValues = 13,
+    maxRetainedChars = 14
   )
 
   // ---------------------------------------------------------------------------------------------
@@ -158,6 +161,7 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     copied shouldBe limitsWithNewFields.copy(maxUriChars = 99)
     copied.maxOutboundMessages shouldBe 7
     copied.maxNumberExponent shouldBe 11
+    copied.maxRetainedChars shouldBe 14
     OldSettings.limitFields(limitsWithNewFields.copy(maxFrameChars = 3)) shouldBe ((3, 1024))
   }
 
@@ -490,6 +494,26 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
         "maxSubscriptionsPerSession"
       ),
       List(int, int, int, int, int),
+      LimitSettings(),
+      limitsWithNewFields
+    ),
+    Shape(
+      "1.1.0 to 1.3.0",
+      classOf[LimitSettings],
+      LimitSettings,
+      List(
+        "maxFrameChars",
+        "maxDepth",
+        "maxObjectFields",
+        "maxUriChars",
+        "maxSubscriptionsPerSession",
+        "maxOutboundMessages",
+        "maxArrayElements",
+        "maxValues",
+        "maxNumberDigits",
+        "maxNumberExponent"
+      ),
+      List.fill(10)(int),
       LimitSettings(),
       limitsWithNewFields
     )

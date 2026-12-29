@@ -78,7 +78,8 @@ Hardening knobs worth knowing when you deploy over HTTP
   backend: idle (60 s), a request that arrives too slowly (a 60 s allowance extended by one second
   per 4 KiB received, then 408), and a reply the client does not read (30 s). A slow handler and a
   quiet event stream are not cut. A client that vanished without closing its connection is found by
-  TCP keepalive after two minutes on zio-http and the socket backend; on Bun, and on the JVM socket
+  TCP keepalive after two minutes (`connections.tcpKeepAliveIdle`, 60 s, and one minute of asking)
+  on zio-http and the socket backend; on Bun, and on the JVM socket
   backend while sent data is unacknowledged, only when the system's retransmissions end (about 15
   minutes on Linux), and on Bun during a call that has not begun to answer, when it answers.
 - One peer address may hold at most three quarters of the connection ceiling with event streams
@@ -167,11 +168,12 @@ Hardening knobs worth knowing when you deploy over HTTP
   `maxListenersPerClient`, also on a server that publishes nothing.
 - A string request id or `_meta.progressToken` may hold at most 512 characters, on every transport:
   the server repeats both in what it sends and may remember an id. A longer id is answered
-  `-32600` with a null id, a longer token `-32602`. The limit is fixed.
+  `-32600` with a null id, a longer token `-32602`. `limits.maxIdChars` moves the limit.
 - `maxSessions` (`Some(1000)`) caps the legacy session store, and what each stored session keeps
   from its client is bounded too: a session is stored only for an `initialize` that succeeded, and
   its `clientInfo` + `capabilities` may hold at most 256 JSON values and 16 KiB of text (`-32602`
-  otherwise; a fixed budget, independent of `maxRequestBodyBytes`). It also remembers at most 64
+  otherwise; set by `limits.maxRetainedValues` and `maxRetainedChars`, independent of
+  `maxRequestBodyBytes`). It also remembers at most 64
   cancellations of requests it has not seen, each an id of at most 512 characters, for 10 seconds.
   The store's worst case is
   therefore `maxSessions` × the per-session budget — about 170 MiB of heap at the defaults; the

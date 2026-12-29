@@ -11,14 +11,15 @@ import com.tjclp.fastmcp.server.transport.http.TcpKeepAlive
   */
 private[transport] object JvmKeepAlive extends TcpKeepAlive:
 
-  /** The keepalive times this platform lets a socket have. */
-  lazy val times: List[(SocketOption[Integer], Integer)] =
+  private lazy val supported: java.util.Set[SocketOption[?]] =
     val probe = new Socket()
-    val supported =
-      try probe.supportedOptions()
-      finally probe.close()
+    try probe.supportedOptions()
+    finally probe.close()
+
+  /** The keepalive times this platform lets a socket have. */
+  def times(idleSeconds: Int): List[(SocketOption[Integer], Integer)] =
     List(
-      "TCP_KEEPIDLE" -> TcpKeepAlive.IdleSeconds,
+      "TCP_KEEPIDLE" -> idleSeconds,
       "TCP_KEEPINTERVAL" -> TcpKeepAlive.IntervalSeconds,
       "TCP_KEEPCOUNT" -> TcpKeepAlive.Probes
     ).flatMap { (name, value) =>
@@ -29,6 +30,6 @@ private[transport] object JvmKeepAlive extends TcpKeepAlive:
         .orElse(Nil)
     }
 
-  override def accepted(socket: Socket): Unit =
+  override def accepted(socket: Socket, idleSeconds: Int): Unit =
     socket.setKeepAlive(true)
-    times.foreach((option, value) => socket.setOption(option, value))
+    times(idleSeconds).foreach((option, value) => socket.setOption(option, value))

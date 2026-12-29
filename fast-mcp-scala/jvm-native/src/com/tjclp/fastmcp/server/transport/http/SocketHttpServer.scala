@@ -96,6 +96,8 @@ private[fastmcp] object SocketHttpServer:
     *   a single write blocked this long (the peer stopped reading) closes the connection
     * @param keepAlive
     *   how accepted sockets get TCP keepalive on this platform
+    * @param keepAliveIdleSeconds
+    *   how long a connection is quiet before the kernel asks whether its client is there
     */
   final case class Config(
       maxBodyBytes: Int,
@@ -104,7 +106,8 @@ private[fastmcp] object SocketHttpServer:
       idleTimeoutMs: Int = 60_000,
       requestReadTimeoutMs: Int = 60_000,
       writeStallTimeoutMs: Int = 30_000,
-      keepAlive: TcpKeepAlive = TcpKeepAlive.System
+      keepAlive: TcpKeepAlive = TcpKeepAlive.System,
+      keepAliveIdleSeconds: Int = 60
   )
 
   /** `accept` wakes this often so a shutdown request is honoured promptly even on platforms where
@@ -230,7 +233,11 @@ private[fastmcp] object SocketHttpServer:
           server.setReuseAddress(true)
           server.bind(bindAddress(host, port), Backlog)
           server.setSoTimeout(AcceptPollMs)
-          config.keepAlive.listening(server.getLocalPort, config.writeStallTimeoutMs)
+          config.keepAlive.listening(
+            server.getLocalPort,
+            config.keepAliveIdleSeconds,
+            config.writeStallTimeoutMs
+          )
           new Listener[R](server, runtime, executor, app, config)
         }
       )(l => ZIO.attemptBlocking(l.shutdown()).ignore)
@@ -524,7 +531,7 @@ private[fastmcp] object SocketHttpServer:
       try
         socket.setTcpNoDelay(true)
         // Best effort: a platform that refuses the option still serves.
-        try owner.config.keepAlive.accepted(socket)
+        try owner.config.keepAlive.accepted(socket, owner.config.keepAliveIdleSeconds)
         catch case NonFatal(e) => debugLog(s"no TCP keepalive: $e")
         socket.setSoTimeout(idleTimeoutMs)
         var keepAlive = true

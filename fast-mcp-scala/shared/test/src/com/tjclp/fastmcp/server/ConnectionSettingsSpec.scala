@@ -22,7 +22,9 @@ class ConnectionSettingsSpec extends AsyncFunSuite:
       () => ConnectionSettings(writeStallTimeout = Duration.ofNanos(999_999)),
       () => ConnectionSettings(idleTimeout = Duration.ofDays(40)),
       () => ConnectionSettings(maxConnections = Some(0)),
-      () => ConnectionSettings(maxStreamsPerClient = Some(0))
+      () => ConnectionSettings(maxStreamsPerClient = Some(0)),
+      () => ConnectionSettings(tcpKeepAliveIdle = Duration.ofMillis(999)),
+      () => ConnectionSettings(tcpKeepAliveIdle = Duration.ofSeconds(32768))
     )
     assert(bad.map(build => scala.util.Try(build()).isFailure) == bad.map(_ => true))
   }

@@ -14,7 +14,7 @@ import zio.json.ast.Json
 import com.tjclp.fastmcp.{*, given}
 import com.tjclp.fastmcp.core.{LoggingLevel, ProgressToken, TaskSupport}
 import com.tjclp.fastmcp.server.TaskSettings
-import com.tjclp.fastmcp.server.transport.http.SocketHttpServer
+import com.tjclp.fastmcp.server.transport.http.{SocketHttpServer, TcpKeepAlive}
 import com.tjclp.fastmcp.testkit.Await
 
 /** Wire-level contract of the `java.net.ServerSocket` HTTP backend, driven by a hand-rolled
@@ -1371,6 +1371,29 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
       next.header("mcp-session-id").isDefined shouldBe true
       stream.close()
     }
+  }
+
+  test("`connections.tcpKeepAliveIdle` reaches the listener and each connection, also with `withSettings`") {
+    val seen = new java.util.concurrent.ConcurrentLinkedQueue[(String, Int)]
+    val recording = new TcpKeepAlive:
+      override def listening(port: Int, idleSeconds: Int, writeStallTimeoutMs: Int): Unit =
+        val _ = seen.add("listener" -> idleSeconds)
+      override def accepted(socket: java.net.Socket, idleSeconds: Int): Unit =
+        val _ = seen.add("connection" -> idleSeconds)
+    val settings =
+      baseSettings.copy(connections = ConnectionSettings(tcpKeepAliveIdle = 90.seconds))
+    val backend = new SocketHttpBackend(
+      summon[TransportBackend],
+      SocketHttpBackend.limits(4, 5.seconds, 5.seconds, 5.seconds),
+      keepAlive = recording
+    )
+    withServer(settings, backend) { port =>
+      val client = new RawClient(port, readTimeoutMs = 20_000)
+      client.send(post(addFrame, accept = "application/json"))
+      val _ = client.readReply()
+      client.close()
+    }
+    seen.toArray.toList shouldBe List("listener" -> 90, "connection" -> 90)
   }
 
   test("a client that stops reading a reply is disconnected, which frees its connection slot") {
