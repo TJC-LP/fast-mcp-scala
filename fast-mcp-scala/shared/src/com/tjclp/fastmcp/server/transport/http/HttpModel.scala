@@ -35,6 +35,9 @@ import com.tjclp.fastmcp.server.transport.MessageLoop
   *   [[com.tjclp.fastmcp.server.transport.HttpHeaderValidation.repeatedHeader]], which refuses a
   *   repeated routing header instead of letting `header` pick its first value. A backend that can
   *   see repeats MUST supply it: the default (no names) disables that check
+  * @param onLoopback
+  *   the connection arrived on a loopback address of this machine
+  *   ([[com.tjclp.fastmcp.server.transport.HttpRequestGuards.hostGate]])
   */
 private[fastmcp] final case class HttpRequest(
     method: String,
@@ -43,7 +46,8 @@ private[fastmcp] final case class HttpRequest(
     gateHeader: String => Option[String],
     body: IO[Throwable, String],
     clientKey: Option[String] = None,
-    headerNames: () => Iterator[String] = HttpRequest.NoHeaderNames
+    headerNames: () => Iterator[String] = HttpRequest.NoHeaderNames,
+    onLoopback: Boolean = false
 )
 
 private[fastmcp] object HttpRequest:

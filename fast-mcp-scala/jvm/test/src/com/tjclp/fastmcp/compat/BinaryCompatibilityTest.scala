@@ -53,7 +53,8 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     changeNotifications = ChangeNotificationSettings.all,
     events = EventSettings(listChanged = true),
     acknowledgedUnenforcedSchemas = Set("kept"),
-    maskToolErrors = true
+    maskToolErrors = true,
+    sessionPrincipal = Some(ctx => ZIO.succeed(ctx.header("x-user")))
   )
 
   private val tasksWithNewFields = TaskSettings(

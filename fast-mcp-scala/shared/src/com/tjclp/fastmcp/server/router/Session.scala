@@ -42,6 +42,10 @@ final class Session private (
       * derived from request content.
       */
     val clientKey: Option[String],
+    /** Who opened a durable legacy session, as `McpServerSettings.sessionPrincipal` names callers.
+      * `None` when the server does not set it; the session id alone then grants access.
+      */
+    private[fastmcp] val principal: Option[String],
     /** True only for a durable legacy streamable-HTTP session — the one case where [[sessionId]] is
       * a protocol session id (the `Mcp-Session-Id` value) rather than a stand-in.
       */
@@ -652,7 +656,8 @@ object Session:
       sessionId: String,
       clientKey: Option[String] = None,
       outboundCapacity: Int = DefaultOutboundCapacity,
-      clock: ServerClock = ServerClock.system
+      clock: ServerClock = ServerClock.system,
+      principal: Option[String] = None
   ): UIO[Session] =
     build(
       sessionId,
@@ -661,7 +666,8 @@ object Session:
       isProtocolSession = true,
       outboundCapacity,
       AtBound.DropOldest,
-      clock
+      clock,
+      principal
     )
 
   private def build(
@@ -671,7 +677,8 @@ object Session:
       isProtocolSession: Boolean,
       outboundCapacity: Int,
       atBound: AtBound,
-      clock: ServerClock
+      clock: ServerClock,
+      principal: Option[String] = None
   ): UIO[Session] =
     // One effect for the queue, then a single synchronous step for everything else: a 2026-07-28
     // request builds a Session of its own, so a dozen chained `Ref.make`s here are a dozen
@@ -694,6 +701,7 @@ object Session:
           sessionId,
           supportsTasks,
           clientKey,
+          principal,
           isProtocolSession,
           outboundCapacity,
           Ref.unsafe.make(""),

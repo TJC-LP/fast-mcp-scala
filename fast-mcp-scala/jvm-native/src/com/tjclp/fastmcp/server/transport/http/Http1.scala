@@ -199,6 +199,14 @@ private[fastmcp] object Http1:
           failure.toLeft(Head(method, target, version, headers.reverse))
         }
 
+  /** RFC 9112 §3.2: an HTTP/1.1 request without a `Host` field is a `400`. HTTP/1.0 has no such
+    * rule; there the Host/Origin guard refuses the request wherever it checks `Host` names.
+    */
+  def requireHost(head: Head): Either[Rejection, Head] =
+    if head.version == Version.Http11 && head.header("host").isEmpty then
+      Left(Rejection(400, "Host header is required"))
+    else Right(head)
+
   /** `true` when every CR is followed by LF, every LF follows a CR, and no other control byte (HTAB
     * aside) or DEL occurs.
     */

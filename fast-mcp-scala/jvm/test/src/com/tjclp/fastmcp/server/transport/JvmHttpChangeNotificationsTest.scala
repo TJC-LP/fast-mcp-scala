@@ -11,6 +11,7 @@ import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.server.*
 import com.tjclp.fastmcp.server.transport.JvmTransportBackend.given
 import com.tjclp.fastmcp.testkit.Eventually
+import com.tjclp.fastmcp.testkit.LocalRoutes.*
 
 /** Change notifications through the zio-http backend (TJC-7021): the bytes of a 2026-07-28
   * `subscriptions/listen` reply stream and of a legacy session's GET stream, and the listener
@@ -65,7 +66,7 @@ class JvmHttpChangeNotificationsTest extends AnyFunSuite with Matchers:
       .addHeader(Header.Custom("content-type", "application/json"))
       .addHeader(Header.Custom("accept", "application/json, text/event-stream"))
     val req = sid.fold(base)(s => base.addHeader(Header.Custom(SessionIdHeader, s)))
-    runUnsafe(ZIO.scoped(routes.runZIO(req)))
+    runUnsafe(ZIO.scoped(routes.runLocal(req)))
 
   /** Read a response's SSE body on a fiber of its own and hand its `data:` lines to a queue. */
   private def dataLines(response: Response): ZIO[Any, Nothing, (Queue[String], Fiber.Runtime[?, ?])] =
@@ -92,7 +93,7 @@ class JvmHttpChangeNotificationsTest extends AnyFunSuite with Matchers:
     val (contentType, buffering, acknowledgement, changed) = runUnsafe(
       ZIO.scoped {
         for
-          response <- routes.runZIO(listenRequest("jvm-1"))
+          response <- routes.runLocal(listenRequest("jvm-1"))
           (lines, reader) <- dataLines(response)
           acknowledgement <- take(lines)
           _ <- server.notifyToolsListChanged
@@ -126,7 +127,7 @@ class JvmHttpChangeNotificationsTest extends AnyFunSuite with Matchers:
     val (explicit, registered) = runUnsafe(
       ZIO.scoped {
         for
-          response <- routes.runZIO(
+          response <- routes.runLocal(
             Request.get(URL(Path.root / "mcp")).addHeader(Header.Custom(SessionIdHeader, sid))
           )
           (lines, reader) <- dataLines(response)
@@ -149,7 +150,7 @@ class JvmHttpChangeNotificationsTest extends AnyFunSuite with Matchers:
     val (server, routes) = fixture()
     def openReadAckAndDrop(id: Int): ZIO[Any, Throwable, Unit] =
       ZIO.scoped {
-        routes.runZIO(listenRequest(s"drop-$id")).flatMap { response =>
+        routes.runLocal(listenRequest(s"drop-$id")).flatMap { response =>
           response.body.asStream
             .via(ZPipeline.utf8Decode)
             .scan("")(_ + _)

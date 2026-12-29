@@ -47,7 +47,7 @@ class SseRetryHandlerTest extends AnyFunSuite with Matchers:
   )
 
   private def request(method: String, headers: List[(String, String)], body: String): HttpRequest =
-    val all = base ++ headers
+    val all = ("host" -> "localhost") :: base ++ headers
     def first(name: String): Option[String] =
       all.collectFirst { case (n, v) if n.equalsIgnoreCase(name) => v }
     HttpRequest(method, "/mcp", first, first, ZIO.succeed(body))

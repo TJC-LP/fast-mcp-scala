@@ -303,8 +303,7 @@ object RouterBuilder:
       notificationHandlers = notificationHandlers,
       middlewares = middlewares,
       hooks = hooks,
-      toolInputSchemas =
-        toolManager.listDefinitions().map(d => d.name -> d.inputSchema.toAst).toMap,
+      toolInputSchemas = Map.empty, // see `toolInputSchemaOf`
       tasksEnabled = tasksOn,
       resourcesSubscribe = resourcesSubscribe,
       listChanged = listChanged,
@@ -312,10 +311,8 @@ object RouterBuilder:
       clock = clock,
       extensionDeclarations = extensionDeclarations,
       changes = changes,
-      // The snapshot above is the tools of this moment. A server that announces tool changes is
-      // asked at each call instead, so a tool registered later has its header rules checked.
-      toolInputSchemaOf = Option.when(changes.tools)((name: String) =>
-        toolManager.getToolDefinition(name).map(_.inputSchema.toAst)
-      ),
+      // Asked at each call: a tool can be registered or replaced while the server runs, and its
+      // header rules must be those of the definition whose handler is about to run.
+      toolInputSchemaOf = Some(toolManager.inputSchemaOf),
       events = events
     )

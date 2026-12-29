@@ -143,7 +143,8 @@ class SourceCompatibilityTest extends AnyFunSuite with Matchers:
       ChangeNotificationSettings(),
       EventSettings(),
       Set.empty,
-      false
+      false,
+      None
     ) shouldBe allServerFields
     val routers = RouterBuilder.build[Any]
     val settings = McpServerSettings()

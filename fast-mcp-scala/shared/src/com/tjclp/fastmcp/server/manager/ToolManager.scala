@@ -160,6 +160,12 @@ class ToolManager[R](validateInput: Boolean = true) extends Manager[ToolDefiniti
       check
     }
 
+  /** The parsed `inputSchema` of the definition currently stored under `name`, kept with its
+    * compiled check so that a call does not parse it again.
+    */
+  private[fastmcp] def inputSchemaOf(name: String): Option[Json] =
+    getToolDefinition(name).map(inputCheckFor(name, _).schema)
+
   /** Whether calls to `name` are validated against its `inputSchema`, and what that schema declares
     * that the validator does not enforce. `None` for an unknown tool.
     */
@@ -296,7 +302,8 @@ object ToolManager:
       val definition: ToolDefinition,
       val requested: Boolean,
       val validator: JsonSchemaValidator
-  )
+  ):
+    lazy val schema: Json = definition.inputSchema.toAst
 
   private object InputCheck:
 
