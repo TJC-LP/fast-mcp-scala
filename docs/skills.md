@@ -405,10 +405,14 @@ This SDK has no MCP client layer, so the host-side half stops at pure, network-i
 | Helper | Outcome |
 |---|---|
 | `SkillVerifier.validateEntry(entry)` | entry-level rules checkable without fetching: canonical `SKILL.md` URI, final segment = `frontmatter.name`, non-empty duplicate-free manifest containing the skill's own URI, every URI within the root, digest format, non-negative sizes, checked total, the 512 / 16 MiB limits (optional). |
-| `SkillVerifier.verifyFile(held, uri, bytes)` | `Verified(uri, size, digest)` when size and digest match the held entry; `Failed(UnlistedFile)` for a file the entry does not list; `Failed(SizeMismatch / DigestMismatch)` otherwise; `Unverifiable(uri)` for a dynamic entry (after a containment check). |
+| `SkillVerifier.verifyFile(held, uri, bytes)` | `Verified(uri, size, digest)` when size and digest match the held entry; `Failed(UnlistedFile)` for a file the entry does not list; `Failed(InvalidEntry)` when the entry lists a file twice; `Failed(SizeMismatch / DigestMismatch)` otherwise; `Unverifiable(uri)` for a dynamic entry (after a containment check). |
 | `SkillVerifier.verifySkillMd(held, bytes)` | `verifyFile` plus a field-by-field comparison of the parsed frontmatter with the entry's — a discrepancy is `Failed(FrontmatterMismatch)` even for a dynamic entry. |
 | `SkillVerifier.verifyContents(held, resourceContents)` | decodes a `resources/read` payload (`text` → UTF-8 bytes, `blob` → base64-decoded bytes) and verifies it. |
-| `HeldEntry(serverLabel, entry)` | an immutable held entry keyed by `SkillIdentity(hostAssignedServerLabel, uri)`; `approvalKey` is the `(uri, digest)` set a persisted approval binds to (`None` for dynamic); `sameContentSet(fresh)` tells whether a refreshed entry revokes it. |
+| `HeldEntry(serverLabel, entry)` | an immutable held entry keyed by `SkillIdentity(hostAssignedServerLabel, uri)`; `approvalKey` is the `(uri, digest)` set a persisted approval binds to (`None` for dynamic, and for an entry that lists a file twice); `sameContentSet(fresh)` is false when a refreshed entry revokes it: another `uri`, another content set, or an entry `validateEntry` refuses. |
+
+**Validate every entry you receive, each refreshed one included, with `validateEntry` before you hold
+it or compare it.** `HeldEntry` can be built from any entry. For one that lists a file more than once
+the helpers fail closed: no approval key, never the same content set, and no file verifies.
 
 A dynamic skill can be valid without being integrity-verified (`Unverifiable`). Verification
 never returns success for an unlisted file, a stale digest, a size mismatch or a metadata
