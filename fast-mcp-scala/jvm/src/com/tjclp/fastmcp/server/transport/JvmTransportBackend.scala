@@ -36,7 +36,10 @@ object JvmTransportBackend extends TransportBackend:
   override private[fastmcp] def containingStackOverflow[R, E, A](
       serve: ZIO[R, E, A]
   ): ZIO[R, E, A] =
-    zio.internal.fastmcp.StackOverflowContainment.contained(serve)
+    // It uses members internal to ZIO. With a later ZIO that lacks them the server must still start,
+    // and a stack overflow is fatal again.
+    try zio.internal.fastmcp.StackOverflowContainment.contained(serve)
+    catch case _: LinkageError => serve
 
   override def serveStdio[R](
       router: McpRouter[R],
