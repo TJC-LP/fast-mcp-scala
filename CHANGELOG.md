@@ -30,9 +30,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpContext.principal`: the caller as `WebhookSettings` identified it, in event sources.
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
+- `TaskOwnerKey.CustomWithHeaders`: a task owner key derived from an allow-listed request header.
+
+### Security
+
+- **A cancelled or expired task stays charged for its request while its body runs** (TJC-9391). The
+  byte budgets of `TaskSettings` released the charge when the task ended, although a synchronous
+  body still held the request, so a client could make the server keep several times the configured
+  bytes. The charge now ends with the body, on `tasks/cancel`, TTL expiry, session release and
+  shutdown.
+- **Legacy task limits apply per client, not per session** (TJC-9391). One client could open many
+  legacy sessions and fill the pool that all legacy clients share. The running, stored and byte
+  limits now hold across all sessions of one peer address (or `TaskSettings.ownerKey`).
+- **Task limits per user behind a proxy** (TJC-9391). `TaskOwnerKey.Custom` never saw the identity an
+  authenticating proxy forwards, so users behind one could not be told apart.
+  `TaskOwnerKey.CustomWithHeaders` can read the headers listed in `contextHeaders`. See
+  `docs/tasks.md`, "Per-client limits behind a proxy".
+- **Input request keys use SHA-256** (TJC-9391). The key that ties an answer to its question was a
+  64-bit FNV-1a hash, for which two questions with the same key can be constructed; asked in
+  parallel, one could receive the other's answer.
 
 ### Compatibility
 
+- Legacy (2025-11-25) tasks of all sessions from one peer address now share one owner allowance
+  (`maxConcurrentPerSession`, `maxStoredPerOwner`, `maxBytesPerOwner`). Behind a reverse proxy that
+  is all legacy clients together: set `TaskOwnerKey.CustomWithHeaders`. An existing
+  `TaskOwnerKey.Custom` function is now called for legacy tasks too, and one that throws fails their
+  creation.
+- A create or a result can be refused (`-32003`) while cancelled bodies that have not returned hold
+  the byte budget.
+- The keys in `inputRequests` are longer (`input-<64 hex digits>-<n>`). A multi-round-trip exchange
+  that was started on an older version and is retried on this one does not match its answers: the
+  client is asked again.
+- `TaskOwnerKey` has a third case, `CustomWithHeaders`; a `match` over it that must be exhaustive
+  needs it.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.

@@ -7,6 +7,7 @@ import zio.json.ast.Json
 import core.*
 import jsonrpc.{McpError, McpErrorCarrier}
 import server.{ServerClock, TaskSettings}
+import server.router.RequestHeaders
 
 private[fastmcp] final case class TaskSnapshot(
     task: Task,
@@ -40,8 +41,9 @@ private[fastmcp] enum PoolKind:
   *   visibility scope: `Some(sid)` = legacy task visible only to that protocol session; `None` =
   *   modern bearer task visible to bearer-scope callers presenting its id
   * @param ownerKey
-  *   accounting bucket for the running / stored caps. Legacy tasks use the session id; bearer tasks
-  *   use the transport-supplied client key (`None` = the shared anonymous bucket)
+  *   accounting bucket for the running / stored / byte caps: the client behind the task, as
+  *   `TaskSettings.ownerKey` names it. A bearer task without one is charged to the shared anonymous
+  *   bucket (`None`), a legacy task without one to its session
   */
 final case class TaskScope(sessionId: Option[String], ownerKey: Option[String]):
 
@@ -52,6 +54,13 @@ object TaskScope:
 
   def session(sessionId: String): TaskScope =
     TaskScope(Some(sessionId), Some(s"session:$sessionId"))
+
+  /** A legacy task of the session `sessionId`, charged to the client that holds the session, so
+    * that opening more sessions gives a client no further allowance. The prefix differs from
+    * [[bearer]]'s: what a client runs in one pool does not count against it in the other.
+    */
+  private[fastmcp] def legacy(sessionId: String, clientKey: Option[String]): TaskScope =
+    clientKey.fold(session(sessionId))(k => TaskScope(Some(sessionId), Some(s"legacy-client:$k")))
 
   def bearer(clientKey: Option[String]): TaskScope =
     TaskScope(None, clientKey.map(k => s"client:$k"))
@@ -117,7 +126,8 @@ private object TaskEntry:
   val noNotify: Task => UIO[Unit] = _ => ZIO.unit
 
 /** Running (non-terminal) and total (terminal included) entry counts, and the estimated bytes
-  * ([[RetainedBytes]]) those entries are charged.
+  * ([[RetainedBytes]]) charged for them and for the bodies that outlived theirs
+  * ([[TaskStore.lingering]]).
   */
 private[fastmcp] final case class Counts(running: Int, total: Int, bytes: Long = 0L)
 
@@ -135,6 +145,9 @@ private[fastmcp] final case class TaskStoreStats(
     lingering: Int = 0
 )
 
+/** A task body that is still running after its entry stopped being a running one. */
+private final case class LingeringBody(owner: Option[String], pool: PoolKind, bytes: Long)
+
 /** The task store: entries plus O(1) per-owner and per-pool indices, and the sweeper claim flag.
   * Every mutation goes through these methods so the indices stay consistent with `entries`.
   */
@@ -147,26 +160,39 @@ private final case class TaskStore(
     /** Task bodies that are still running although their entry stopped counting as running: the
       * entry was recorded `Cancelled` by a cancel that stopped waiting (`cancelGraceMs`), or it was
       * removed while running (TTL sweep, session release). Such a body is being interrupted, but a
-      * synchronous one runs until it returns. Keyed by task id, with the owner and pool whose
-      * running caps it still counts against; removed when the body's fiber ends.
+      * synchronous one runs until it returns, and holds its request until then. Keyed by task id,
+      * with the owner and pool whose running caps it still counts against and the bytes it is still
+      * charged (included in `owners` and `pools`); removed when the body's fiber ends.
       */
-    lingering: Map[String, (Option[String], PoolKind)] = Map.empty
+    lingering: Map[String, LingeringBody] = Map.empty
 ):
 
-  /** `entry`'s body goes on running without a running entry. */
+  /** `entry`'s body goes on running without a running entry. It takes over a charge of its own for
+    * the request it holds; the caller ends the entry's.
+    */
   def lingers(entry: TaskEntry): TaskStore =
     if entry.fiber.isEmpty then this
-    else copy(lingering = lingering.updated(entry.taskId, (entry.ownerKey, entry.pool)))
+    else
+      val body = LingeringBody(entry.ownerKey, entry.pool, entry.bytes)
+      copy(lingering = lingering.updated(entry.taskId, body)).charge(body, body.bytes)
 
   /** The fiber of `taskId` has ended. */
   def bodyEnded(taskId: String): TaskStore =
-    if lingering.contains(taskId) then copy(lingering = lingering.removed(taskId)) else this
+    lingering.get(taskId) match
+      case None => this
+      case Some(body) => copy(lingering = lingering.removed(taskId)).charge(body, -body.bytes)
+
+  private def charge(body: LingeringBody, dBytes: Long): TaskStore =
+    copy(
+      owners = drop(owners, body.owner, bump(owners.get(body.owner), 0, 0, dBytes)),
+      pools = drop(pools, body.pool, bump(pools.get(body.pool), 0, 0, dBytes))
+    )
 
   def lingeringOf(owner: Option[String]): Int =
-    if lingering.isEmpty then 0 else lingering.valuesIterator.count(_._1 == owner)
+    if lingering.isEmpty then 0 else lingering.valuesIterator.count(_.owner == owner)
 
   def lingeringIn(pool: PoolKind): Int =
-    if lingering.isEmpty then 0 else lingering.valuesIterator.count(_._2 == pool)
+    if lingering.isEmpty then 0 else lingering.valuesIterator.count(_.pool == pool)
 
   def insert(entry: TaskEntry): TaskStore =
     val e = entry.copy(seq = nextSeq)
@@ -206,13 +232,16 @@ private final case class TaskStore(
       else
         val dRunning = if e.status.isTerminal then 0 else -1
         // A running entry is removed before its body has ended (the caller interrupts it): the
-        // body keeps its place under the running caps until its fiber is gone.
+        // body keeps its place under the running caps, and its byte charge, until its fiber is gone.
         val left = if e.status.isTerminal then s else s.lingers(e)
         left.copy(
           entries = s.entries.removed(e.taskId),
-          owners =
-            drop(s.owners, e.ownerKey, bump(s.owners.get(e.ownerKey), dRunning, -1, -e.bytes)),
-          pools = drop(s.pools, e.pool, bump(s.pools.get(e.pool), dRunning, -1, -e.bytes))
+          owners = drop(
+            left.owners,
+            e.ownerKey,
+            bump(left.owners.get(e.ownerKey), dRunning, -1, -e.bytes)
+          ),
+          pools = drop(left.pools, e.pool, bump(left.pools.get(e.pool), dRunning, -1, -e.bytes))
         )
     }
 
@@ -300,7 +329,7 @@ private final case class TaskStore(
     Counts(base.running + dRunning, base.total + dTotal, base.bytes + dBytes)
 
   private def drop[K](m: Map[K, Counts], k: K, next: Counts): Map[K, Counts] =
-    if next.total <= 0 then m.removed(k) else m.updated(k, next)
+    if next.total <= 0 && next.bytes <= 0L then m.removed(k) else m.updated(k, next)
 
 private object TaskStore:
 
@@ -339,7 +368,9 @@ private object TaskStore:
   * pool stay within `maxBytesPerOwner` / `maxBytesTotal` at all times: a create that does not fit
   * evicts stale results in the stored-cap order and is otherwise refused (`-32003`); a finishing
   * task whose result does not fit evicts the same way and otherwise ends `failed` with the result
-  * discarded. A terminal entry holds neither its fiber nor anything of the request.
+  * discarded. A terminal entry holds neither its fiber nor anything of the request; a body that
+  * outlives its entry (cancelled past the grace, swept, released, shut down) still holds the
+  * request, and stays charged for it until its fiber ends.
   *
   * Clocks. Wire timestamps (`createdAt`, `lastUpdatedAt`) are wall-clock; expiry, the retention
   * grace and eviction order use the monotonic clock (the manager's `ServerClock`) so an NTP step or
@@ -430,7 +461,7 @@ class TaskManager[R] private[manager] (
     * `requestBytes` is the [[RetainedBytes]] estimate of the request the task was created from (its
     * params, and on the 2026-07-28 path the request context its fiber inherits). It is refused with
     * [[TaskRequestTooLarge]] (`-32602`) above `settings.maxRequestBytes`, before anything is
-    * forked, and otherwise charged to the owner and the pool until the task is terminal.
+    * forked, and otherwise charged to the owner and the pool until the task's fiber has ended.
     */
   private[fastmcp] def createSized(
       scope: TaskScope,
@@ -788,8 +819,8 @@ class TaskManager[R] private[manager] (
     * terminal status it really ended in: `Cancelled`, or whatever it raced to. A synchronous body
     * observes the interrupt only when it returns. When the grace passes first, the task is recorded
     * `Cancelled` here: its result promise fails with [[TaskCancelledError]], the status callback
-    * fires, and the entry drops the fiber and the request's byte charge. The body itself cannot be
-    * stopped; it runs to its end, still counted against the running caps (`TaskStore.lingering`),
+    * fires, and the entry drops the fiber. The body itself cannot be stopped; it runs to its end,
+    * still counted against the running caps and charged for its request (`TaskStore.lingering`),
     * and [[recordTerminal]] drops whatever it returns.
     */
   def cancel(taskId: String, sessionId: Option[String]): UIO[Either[String, Task]] =
@@ -987,21 +1018,26 @@ class TaskManager[R] private[manager] (
 
   // ------- lifecycle -------
 
-  /** Drop every task charged to `scope.ownerKey`, interrupting the running ones. Registered by the
-    * legacy task path as a session finalizer, so a `DELETE`d or idle-evicted session no longer pins
-    * invisible tasks until their TTL. The anonymous bearer bucket (`ownerKey = None`) is shared and
-    * is never bulk-released.
+  /** Drop every task of `scope`, interrupting the running ones: the tasks of its session for a
+    * legacy scope (never those of another session of the same client), the tasks charged to its
+    * owner for a bearer scope. Registered by the legacy task path as a session finalizer, so a
+    * `DELETE`d or idle-evicted session no longer pins invisible tasks until their TTL. The
+    * anonymous bearer bucket (`ownerKey = None`) is shared and is never bulk-released.
     */
   def releaseScope(scope: TaskScope): UIO[Unit] =
-    scope.ownerKey match
-      case None => ZIO.unit
-      case Some(key) =>
-        storeRef
-          .modify { s =>
-            val mine = s.entries.values.filter(_.ownerKey.contains(key)).toList
-            (mine, s.remove(mine))
-          }
-          .flatMap(interruptRunning)
+    if scope.sessionId.isEmpty && scope.ownerKey.isEmpty then ZIO.unit
+    else
+      storeRef
+        .modify { s =>
+          val mine = s.entries.values
+            .filter(e =>
+              if scope.sessionId.isDefined then e.sessionId == scope.sessionId
+              else e.ownerKey == scope.ownerKey
+            )
+            .toList
+          (mine, s.remove(mine))
+        }
+        .flatMap(interruptRunning)
 
   /** Stop the sweeper (awaiting its exit), then drain the store, interrupting running tasks. For
     * embedders that stop a server without exiting the process, and for test cleanup — the sweeper
@@ -1010,20 +1046,36 @@ class TaskManager[R] private[manager] (
     * Order matters against a racing `create`: the drain resets `sweeperActive`, so a create that
     * lands afterwards starts a fresh sweeper, and one that landed in between is drained here.
     * Draining first could leave `sweeperActive = true` with no live sweeper.
+    *
+    * A body that does not stop stays counted and charged until it returns, as after a cancel.
     */
   def shutdown: UIO[Unit] =
     for
       sweeper <- sweeperRef.getAndSet(None)
       _ <- ZIO.foreachDiscard(sweeper)(_.interrupt)
-      drained <- storeRef.getAndSet(TaskStore.empty)
-      _ <- interruptRunning(drained.entries.values)
+      drained <- storeRef.modify { s =>
+        val all = s.entries.values.toList
+        (all, s.remove(all).copy(sweeperActive = false))
+      }
+      _ <- interruptRunning(drained)
     yield ()
 
-  /** Resolve the bucket key of a modern bearer task per `settings.ownerKey`. */
+  /** Resolve the bucket key of a task per `settings.ownerKey`, for a request without headers. */
   def ownerKeyFor(ctx: TaskOwnerContext): IO[Throwable, Option[String]] =
+    ownerKeyFor(ctx, Map.empty)
+
+  /** Resolve the bucket key of a task per `settings.ownerKey`. `headers` are the allow-listed
+    * headers of the request that creates it ([[server.router.RequestHeaders]]).
+    */
+  private[fastmcp] def ownerKeyFor(
+      ctx: TaskOwnerContext,
+      headers: Map[String, String]
+  ): IO[Throwable, Option[String]] =
     settings.ownerKey match
       case TaskOwnerKey.Transport => ZIO.succeed(ctx.transportClientKey)
       case TaskOwnerKey.Custom(f) => ZIO.attempt(f(ctx))
+      case TaskOwnerKey.CustomWithHeaders(f) =>
+        ZIO.attempt(f(ctx, name => headers.get(RequestHeaders.normaliseName(name))))
 
   private[fastmcp] def stats: UIO[TaskStoreStats] = storeRef.get.map(_.stats)
 
@@ -1125,7 +1177,8 @@ class TaskManager[R] private[manager] (
           case Some(entry) if entry.status.isTerminal => ((None, None), s)
           case Some(entry) =>
             // The terminal entry drops the fiber handle (and with it everything the fiber
-            // inherited from the request) and swaps the request's byte charge for the result's.
+            // inherited from the request) and swaps the request's byte charge for the result's. A
+            // body that is still running keeps the request, and its charge (`lingers`).
             def terminal(as: Settled): TaskEntry =
               entry.copy(
                 status = as.status,
@@ -1166,10 +1219,10 @@ class TaskManager[R] private[manager] (
       _ <- checkpoint("settled")
     yield ()
 
-/** Raised by [[TaskManager.create]] when the calling owner (legacy session, or modern client
-  * bucket) is already running `settings.maxConcurrentPerSession` tasks. Dispatch layers catch this
-  * and surface a spec-compliant JSON-RPC error. `sessionId` is `None` for bearer tasks — a derived
-  * client key is never echoed on the wire.
+/** Raised by [[TaskManager.create]] when the calling owner (the client a task is charged to) is
+  * already running `settings.maxConcurrentPerSession` tasks. Dispatch layers catch this and surface
+  * a spec-compliant JSON-RPC error. `sessionId` is `None` for bearer tasks — a derived client key
+  * is never echoed on the wire.
   */
 final class TaskConcurrencyLimitExceeded(
     val sessionId: Option[String],

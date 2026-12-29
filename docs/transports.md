@@ -400,6 +400,8 @@ def whoami(ctx: McpContext): String =
 - **The values are whatever the peer sent.** Listing a name is your statement that the proxy sets
   or strips that header on every request. A client that can reach the server directly can send
   any header it likes, so keep the listener on loopback or a private network behind the proxy.
+- **Task limits can be keyed on a listed header**, so that users behind one proxy do not share an
+  allowance: [Per-client limits behind a proxy](./tasks.md#per-client-limits-behind-a-proxy).
 - The library never logs these values. Treat them as credentials in your own logging too.
 - Same behaviour on the JVM (zio-http and the socket backend), Bun and Scala Native. On stdio
   `ctx.header` is always `None` and `ctx.headers` is empty.
