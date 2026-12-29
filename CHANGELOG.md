@@ -78,6 +78,22 @@ All of these concern what reaches a handler (TJC-9386).
   (TJC-9387). Which of `repos://private/{name}` and `repos://{owner}/{name}` answered depended on hash
   order. A template that differs from a registered one only in placeholder names now replaces it.
 
+- **Skill approvals** (TJC-9392): an entry that lists a file more than once has no
+  `HeldEntry.approvalKey`, is never the `sameContentSet` as another, and verifies no file. A server
+  could swap the two listings and have content loaded that the user never approved. `sameContentSet`
+  is also false for an entry with another `uri` and for one `SkillVerifier.validateEntry` refuses.
+- **Webhooks**, none of it in a release (TJC-9392): an endpoint's reply is checked for depth and
+  size before it is parsed; on Scala Native a deeply nested one ended the process.
+- Webhook verifications are limited per caller (5 a minute) and per address connected to (10 a
+  minute), no longer per host name: names cost nothing, and one caller could use up a shared host's
+  allowance. The record of them has a fixed maximum size.
+- What webhook subscriptions keep of their requests is limited in bytes
+  (`WebhookSettings.withMaxSubscriptionBytes`).
+- An event that a webhook endpoint refuses no longer makes the server remember every later one that
+  was accepted.
+- The `terminated` message to a webhook endpoint ends with its last retry, and its subscription
+  counts towards the limits until then. It could wait for ever.
+
 ### Compatibility
 
 - **Calls that were accepted and are now refused** (`isError`, or an error reply for prompts and
@@ -104,6 +120,9 @@ All of these concern what reaches a handler (TJC-9386).
   effect) is now an `isError` result like any other tool failure, not a `-32603` error.
 - Exceptions from handlers now appear in the server's log, as warnings with a stack trace.
 - When several resource templates match a URI, another one than before may answer. See the README.
+- `HeldEntry.approvalKey`, `HeldEntry.sameContentSet` and `SkillVerifier.verifyFile` fail closed on
+  malformed entries, see Security. For an entry that `validateEntry` accepts nothing changes, except
+  that a refreshed entry with another `uri` is not the same content set.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.

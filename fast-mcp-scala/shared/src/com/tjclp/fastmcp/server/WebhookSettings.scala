@@ -30,6 +30,9 @@ final class WebhookSettings private (
     private[fastmcp] val store: Option[WebhookStore],
     private[fastmcp] val maxSubscriptions: Int,
     private[fastmcp] val maxPerPrincipal: Int,
+    private[fastmcp] val maxSubscriptionBytes: Long,
+    private[fastmcp] val maxPrincipalBytes: Long,
+    private[fastmcp] val maxTotalBytes: Long,
     private[fastmcp] val maxInFlight: Int,
     private[fastmcp] val requestTimeout: Duration,
     private[fastmcp] val retryDelays: List[Duration],
@@ -58,11 +61,33 @@ final class WebhookSettings private (
   def withStore(store: WebhookStore): WebhookSettings = copy(store = Some(store))
 
   /** Subscriptions the server holds, in all and for one principal. 1024 and 64 unless set. One more
-    * is refused with `-32025`.
+    * is refused with `-32025`. One that the event source ended counts until its endpoint was told,
+    * or the retries of that are over.
     */
   def withMaxSubscriptions(total: Int, perPrincipal: Int): WebhookSettings =
     require(total >= 1 && perPrincipal >= 1, "the subscription limits must be at least 1")
     copy(maxSubscriptions = total, maxPerPrincipal = perPrincipal)
+
+  /** Memory the subscriptions may keep of the requests that made them, above all their `arguments`:
+    * for one subscription, for one principal and in all. 256 KiB, 4 MiB and 64 MiB unless set. The
+    * size is an estimate of the heap, several times that of the JSON text when it is made of many
+    * small values. A larger subscription is refused with `-32602`, one more than there is room for
+    * with `-32025`. Subscriptions from the store are counted, and resumed whatever their size.
+    */
+  def withMaxSubscriptionBytes(
+      perSubscription: Long,
+      perPrincipal: Long,
+      total: Long
+  ): WebhookSettings =
+    require(
+      perSubscription >= 1L && perPrincipal >= perSubscription && total >= perPrincipal,
+      "the memory limits must be at least 1, and each at least the one before it"
+    )
+    copy(
+      maxSubscriptionBytes = perSubscription,
+      maxPrincipalBytes = perPrincipal,
+      maxTotalBytes = total
+    )
 
   /** How many events of one subscription are under way at once, those waiting for a retry included.
     * 16 unless set. The event source is not read further while they are.
@@ -108,6 +133,9 @@ final class WebhookSettings private (
       store: Option[WebhookStore] = store,
       maxSubscriptions: Int = maxSubscriptions,
       maxPerPrincipal: Int = maxPerPrincipal,
+      maxSubscriptionBytes: Long = maxSubscriptionBytes,
+      maxPrincipalBytes: Long = maxPrincipalBytes,
+      maxTotalBytes: Long = maxTotalBytes,
       maxInFlight: Int = maxInFlight,
       requestTimeout: Duration = requestTimeout,
       retryDelays: List[Duration] = retryDelays,
@@ -124,6 +152,9 @@ final class WebhookSettings private (
       store,
       maxSubscriptions,
       maxPerPrincipal,
+      maxSubscriptionBytes,
+      maxPrincipalBytes,
+      maxTotalBytes,
       maxInFlight,
       requestTimeout,
       retryDelays,
@@ -151,6 +182,9 @@ object WebhookSettings:
       store = None,
       maxSubscriptions = 1024,
       maxPerPrincipal = 64,
+      maxSubscriptionBytes = 256L * 1024,
+      maxPrincipalBytes = 4L * 1024 * 1024,
+      maxTotalBytes = 64L * 1024 * 1024,
       maxInFlight = 16,
       requestTimeout = 5.seconds,
       retryDelays = List(5.seconds, 30.seconds, 2.minutes, 5.minutes),

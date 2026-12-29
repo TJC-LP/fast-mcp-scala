@@ -36,6 +36,8 @@ private[webhook] final case class Grant(deadlineMs: Option[Long], expiresAt: Opt
   */
 private[webhook] final class WebhookSubscription(
     val key: SubscriptionKey,
+    /** What [[SubscriptionQuota]] holds for it. */
+    val charged: Long,
     secret: Chunk[Byte],
     grant: Grant,
     startAt: Option[String],
@@ -124,7 +126,7 @@ private[webhook] final class WebhookSubscription(
             messageId <- randomId.map(id => s"msg_${id.filter(_ != '-')}")
             // Decided once: a retry is the same message.
             body = occurrence(event, watermark.get().cursorFor(id)).toJson
-            _ <- retried(messageId, body)
+            _ <- retried(messageId)(attempt(messageId, body))
             _ <- ZIO.succeed(watermark.updateAndGet(_.settle(id)))
           yield ()
         _ <- fibers.fork(work, after = release)
@@ -143,38 +145,35 @@ private[webhook] final class WebhookSubscription(
     else
       slots.withPermits(settings.maxInFlight.toLong) {
         for
-          id <- randomId
-          sent <- retried(
-            s"msg_gap_${id.filter(_ != '-')}",
-            Json
-              .Obj(
-                "type" -> Json.Str("gap"),
-                "cursor" -> cursor.orElse(this.cursor).fold[Json](Json.Null)(Json.Str(_))
-              )
-              .toJson
-          )
+          messageId <- randomId.map(id => s"msg_gap_${id.filter(_ != '-')}")
+          body = Json
+            .Obj(
+              "type" -> Json.Str("gap"),
+              "cursor" -> cursor.orElse(this.cursor).fold[Json](Json.Null)(Json.Str(_))
+            )
+            .toJson
+          sent <- retried(messageId)(attempt(messageId, body))
           _ <- ZIO.succeed(gapMissed.set(true)).unless(sent)
           _ <- pass(cursor)
         yield ()
       }
 
-  /** Tell the endpoint that the subscription is over. */
+  /** Tell the endpoint that the subscription is over. Nobody refreshes one that is gone, so this
+    * neither waits for that nor counts towards a suspension: it ends with the last retry.
+    */
   def terminated(error: Json): UIO[Unit] =
-    randomId.flatMap(id =>
-      // Nobody refreshes a subscription that is gone, so there is nothing to wait for.
-      ZIO.succeed(live.updateAndGet(_.copy(suspension = None))) *>
-        retried(
-          s"msg_terminated_${id.filter(_ != '-')}",
-          Json.Obj("type" -> Json.Str("terminated"), "error" -> error).toJson
-        ).unit
-    )
+    val body = Json.Obj("type" -> Json.Str("terminated"), "error" -> error).toJson
+    for
+      messageId <- randomId.map(id => s"msg_terminated_${id.filter(_ != '-')}")
+      _ <- retried(messageId)(post(messageId, body))
+    yield ()
 
   // ---- delivery ----
 
   /** Deliver one message, with its retries. False when it was given up. */
-  private def retried(messageId: String, body: String): UIO[Boolean] =
+  private def retried(messageId: String)(attempt: UIO[Outcome]): UIO[Boolean] =
     def go(delays: List[Duration]): UIO[Boolean] =
-      awaitActive *> attempt(messageId, body).flatMap {
+      attempt.flatMap {
         case Outcome.Accepted => ZIO.succeed(true)
         case Outcome.Rejected(_) => ZIO.succeed(false)
         case Outcome.Failed(category) =>
@@ -193,7 +192,11 @@ private[webhook] final class WebhookSubscription(
   private def awaitActive: UIO[Unit] =
     ZIO.suspendSucceed(live.get().suspension.fold(ZIO.unit)(_.over.await *> awaitActive))
 
+  /** One attempt of a live subscription: waits while it is suspended, and may suspend it. */
   private def attempt(messageId: String, body: String): UIO[Outcome] =
+    awaitActive *> post(messageId, body).tap(record)
+
+  private def post(messageId: String, body: String): UIO[Outcome] =
     ZIO.suspendSucceed {
       sender
         .send(key.url, key.id, live.get().keys(clock.monotonicMs()), messageId, body)
@@ -206,7 +209,6 @@ private[webhook] final class WebhookSubscription(
             else if response.status == 413 then Outcome.Rejected(Some(ErrorCategory.Http4xx))
             else Outcome.Failed(WebhookSender.categoryOf(response.status))
         )
-        .tap(record)
     }
 
   private def record(outcome: Outcome): UIO[Unit] =

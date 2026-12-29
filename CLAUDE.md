@@ -352,7 +352,10 @@ that address is connected to (never hand the host to a client that resolves by i
 proxy, certificate checked against the host; the source is opened before the endpoint is contacted, and
 again at each refresh (`permitted`); errors to the client carry a category, never a response, an address
 or a store's message; background fibers run with the server's `FiberRefs` (`detached`), never a
-request's; a subscription is never closed from one of its own fibers (`endLater`); the Native transport
+request's; a subscription is never closed from one of its own fibers (`endLater`), and is charged to
+`SubscriptionQuota` (count and estimated bytes) until its `terminated` notice is over; verifications are
+counted by `VerificationLedger`, per principal and per address connected to, never per host name; an
+endpoint's reply goes through `JsonLimits.preScan` before the parser; the Native transport
 is reached only through `WebhookSettings`, so other programs do not link libcurl. Reference:
 `docs/events.md`, pins + matrix `docs/events-conformance.md`.
 

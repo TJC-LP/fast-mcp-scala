@@ -195,12 +195,12 @@ and closed at once: `McpError.forbidden` then ends the subscription.
 
 | | |
 | --- | --- |
-| **Asks the endpoint first** | a new endpoint gets a signed `verification` message and has to return its `challenge`; otherwise `-32027`, with only a category such as `timeout` or `http_4xx` as the reason. At most ten of these per host and minute |
+| **Asks the endpoint first** | a new endpoint gets a signed `verification` message and has to return its `challenge`; otherwise `-32027`, with only a category such as `timeout` or `http_4xx` as the reason. How many of these are sent is [limited](#how-many-verifications-are-sent) |
 | **Signs** | [Standard Webhooks](https://www.standardwebhooks.com/) headers with the client's `whsec_` secret, and `X-MCP-Subscription-Id`. After a change of secret both sign for ten minutes |
 | **Retries** | anything but a 2xx, after 5 s, 30 s, 2 min and 5 min, then the event is given up. `410` and `413` are final at once. Events may arrive out of order |
-| **Keeps the cursor safe** | the `cursor` of a message never passes an event that is still being delivered, so a client may always store the last one |
+| **Keeps the cursor safe** | the `cursor` of a message never passes an event that is still being delivered, so a client may always store the last one. One event that is retried for minutes holds the cursor back and nothing else |
 | **Reports gaps** | a `gap` message, or `truncated` in the next reply to `events/subscribe` when it could not be delivered |
-| **Ends** | when the client does not refresh in time, silently; when the source refuses, with a `terminated` message |
+| **Ends** | when the client does not refresh in time, silently; when the source refuses, with a `terminated` message, which is retried like an event and then given up |
 | **Suspends** | after 95 % of at least 100 attempts within an hour failed. A refresh resumes it, and `deliveryStatus` in its reply says what went wrong |
 | **Reopens the source** | after 1 s, 5 s, 15 s and then every minute, when it ends or fails |
 
@@ -220,13 +220,32 @@ A client chooses the address, so the server must not be a way into your network:
 
 If the server can only reach the internet through a proxy, webhooks do not work.
 
+### How many verifications are sent
+
+A verification goes to an address that has not agreed to anything yet, so in any minute there are at
+most
+
+- **5 for one caller** (the principal), whatever URLs it names. This is looked at first: a caller over
+  its limit uses up nothing that others need.
+- **10 connections to one address**, for all callers together and whatever names lead there. It is
+  the address the server connects to that counts, an IPv6 /64 as one. A verification tries at most
+  three addresses of a host, one after the other, and each of them counts.
+
+Those that fail count too. Beyond either limit the answer is `-32025` with
+`data.limit: "verifications"` and the number in `data.max`. An endpoint stays verified for its caller
+as long as a subscription to it lasts, so refreshing in time needs none. A URL that names a private
+address outright is refused (`-32027`, `connection_refused`) without being counted. The server
+remembers at most 16384 of these events; while that many are less than a minute old, every new
+verification is refused.
+
 ### Settings
 
 | `WebhookSettings` | Default | |
 | --- | --- | --- |
 | `withTtl(default, min, max)` | 1 h, 1 min, 1 h | how long a subscription lasts without a refresh |
 | `withStore(store)` | none | see below |
-| `withMaxSubscriptions(total, perPrincipal)` | 1024, 64 | `-32025` beyond |
+| `withMaxSubscriptions(total, perPrincipal)` | 1024, 64 | `-32025` beyond. One that the source ended counts until its endpoint was told, or the retries of that are over |
+| `withMaxSubscriptionBytes(perSubscription, perPrincipal, total)` | 256 KiB, 4 MiB, 64 MiB | memory for what subscriptions keep of their requests (`arguments`, URL, `cursor`), estimated: many small values take several times their JSON text. `-32602` for one that is too large, `-32025` with `data.limit: "subscriptionBytes"` when there is no room |
 | `withMaxInFlight(n)` | 16 | events of one subscription under way at once, waiting for a retry included. The source is not read further meanwhile |
 | `withRequestTimeout(d)` | 5 s | for one request |
 | `withRetryDelays(delays)` | 5 s, 30 s, 2 min, 5 min | one attempt more than there are delays |
@@ -235,7 +254,8 @@ If the server can only reach the internet through a proxy, webhooks do not work.
 
 Subscriptions are in memory. A restart loses them until the clients refresh, which is why the longest
 lifetime is an hour. With a `WebhookStore` (`load`, `save`, `delete`) they survive, and a client may
-ask for one without expiry. The store does not keep cursors: a resumed subscription starts from now
+ask for one without expiry. Resumed subscriptions count towards the limits, and are
+resumed even when those are lower by now. The store does not keep cursors: a resumed subscription starts from now
 and the client is told of a `gap`. One without expiry is dropped after 24 hours of suspension.
 
 - A stored subscription whose URL `withAllowedUrls` no longer allows is not resumed; it stays in the
@@ -290,10 +310,10 @@ the source failed (`Internal error`); the exception is in the server's log.
 
 | Code | Constructor | When |
 | --- | --- | --- |
-| `-32602` | `McpError.invalidParams` | malformed params, arguments that do not match `inputSchema`, a cursor the source refuses |
+| `-32602` | `McpError.invalidParams` | malformed params, arguments that do not match `inputSchema` or are too large for a webhook subscription, a cursor the source refuses |
 | `-32023` | `McpError.notFound` | unknown event name (`data.kind: "event"`), or no such webhook subscription (`"subscription"`) |
 | `-32024` | `McpError.forbidden` | raised by the event source; a webhook request without a principal, or with a URL that is not allowed |
-| `-32025` | `McpError.resourceExhausted` | too many open streams or webhooks (`data.limit: "subscriptions"`), too many challenges for one host (`"verifications"`); also for event sources with a quota |
+| `-32025` | `McpError.resourceExhausted` | too many open streams or webhooks (`data.limit: "subscriptions"`), no room for a webhook's arguments (`"subscriptionBytes"`), too many challenges for one caller or address (`"verifications"`); also for event sources with a quota |
 | `-32026` | `McpError.unsupported` | a delivery mode or option the event type does not offer |
 | `-32027` | | the webhook endpoint did not confirm; `data.reason` is a category |
 

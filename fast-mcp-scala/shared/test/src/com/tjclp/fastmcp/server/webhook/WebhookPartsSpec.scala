@@ -10,6 +10,7 @@ import zio.json.*
 import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.skills.Sha256
+import com.tjclp.fastmcp.testkit.ManualClock
 
 /** The parts webhook security rests on: which addresses and URLs are accepted, the signature, and
   * what identifies a subscription. On all three platforms.
@@ -140,4 +141,63 @@ class WebhookPartsSpec extends AsyncFunSuite:
     assert(later.cursor.contains("c0") && later.head.contains("c4"))
     assert(later.settle(a).cursor.contains("c4"))
     assert(Watermark(None).add(None)._2.settle(0L).cursor.isEmpty)
+  }
+
+  test("the watermark keeps at most one settled entry next to each open one") {
+    val (first, start) = Watermark(Some("c0")).add(Some("open"))
+    // Thousands accepted behind one open event.
+    val many = (1 to 5000).foldLeft(start) { (mark, n) =>
+      val (id, added) = mark.add(Some(s"c$n"))
+      val settled = added.settle(id)
+      assert(added.size <= 3 && settled.size == 2)
+      assert(settled.cursor.contains("c0") && settled.head.contains(s"c$n"))
+      settled
+    }
+    assert(many.settle(first).cursor.contains("c5000") && many.settle(first).size == 0)
+  }
+
+  test("several open events are settled in any order without losing a position or passing one") {
+    val inFlight = 4
+    val random = new scala.util.Random(7)
+    // The open events, oldest first, as (id, number); compared with the rule itself.
+    val last = (1 to 4000).foldLeft((Watermark(Some("c0")), Vector.empty[(Long, Int)])) {
+      case ((mark, open), n) =>
+        val (id, added) = mark.add(Some(s"c$n"))
+        val all = open :+ (id, n)
+        val (next, left) =
+          if all.size < inFlight && random.nextBoolean() then (added, all)
+          else
+            val (done, _) = all(random.nextInt(all.size))
+            (added.settle(done), all.filterNot(_._1 == done))
+        assert(next.size <= 2 * inFlight + 1)
+        assert(next.cursor.contains(s"c${left.headOption.fold(n)(_._2 - 1)}"))
+        assert(next.head.contains(s"c$n"))
+        (next, left)
+    }
+    val end = last._2.reverse.foldLeft(last._1)((mark, entry) => mark.settle(entry._1))
+    assert(end.cursor.contains("c4000") && end.size == 0)
+  }
+
+  test("a destination is an IPv4 address or an IPv6 /64, also behind the NAT64 prefix") {
+    def destination(text: String) = IpAddress.parse(text).map(_.destination.text)
+    assert(destination("8.8.8.8").contains("8.8.8.8"))
+    assert(destination("64:ff9b::8.8.8.8").contains("8.8.8.8"))
+    assert(destination("2606:4700:1:2:3:4:5:6") == destination("2606:4700:1:2::1"))
+    assert(destination("2606:4700:1:2::1") != destination("2606:4700:1:3::1"))
+  }
+
+  test("the ledger is bounded, whoever fills it, and empties as time passes") {
+    val clock = new ManualClock()
+    val ledger = new VerificationLedger(clock)
+    def address(n: Int) =
+      IpAddress.fromBytes(Array(93, (n >> 16).toByte, (n >> 8).toByte, n.toByte)).getOrElse(fail("address"))
+    // One caller, however often it asks.
+    assert((1 to 1000).count(_ => ledger.caller("alice").isRight) == VerificationLedger.MaxPerCaller)
+    assert(ledger.size == VerificationLedger.MaxPerCaller)
+    val made = (1 to 20_000).count(n => ledger.connection(address(n)).isRight)
+    assert(ledger.size == VerificationLedger.MaxEntries && made == ledger.size - VerificationLedger.MaxPerCaller)
+    assert(ledger.caller("bob").isLeft)
+    clock.advanceMs(60_000L)
+    assert((1 to 11).count(_ => ledger.connection(address(1)).isRight) == VerificationLedger.MaxPerDestination)
+    assert(ledger.size == VerificationLedger.MaxPerDestination)
   }

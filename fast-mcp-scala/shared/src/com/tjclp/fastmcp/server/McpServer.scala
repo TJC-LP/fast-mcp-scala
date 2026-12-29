@@ -235,6 +235,7 @@ final class McpServer[R](
               eventRegistry,
               new router.EventFeeds(eventRegistry, clock),
               webhooks,
+              settings.limits.jsonBounds,
               clock,
               backend.randomId(),
               backend.sha256,

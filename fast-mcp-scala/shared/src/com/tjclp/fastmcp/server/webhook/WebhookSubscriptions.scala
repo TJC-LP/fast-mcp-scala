@@ -3,12 +3,11 @@ package com.tjclp.fastmcp.server.webhook
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 
-import scala.annotation.tailrec
-
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.codec.JsonLimits
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
 import com.tjclp.fastmcp.server.{
@@ -33,6 +32,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
     registry: EventRegistry[R],
     feeds: EventFeeds[R],
     settings: WebhookSettings,
+    jsonBounds: JsonLimits.Bounds,
     clock: ServerClock,
     randomId: UIO[String],
     sha256: Array[Byte] => Array[Byte],
@@ -44,9 +44,10 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   private val sender = new WebhookSender(settings, clock, sha256)
   private val subscriptions = new AtomicReference(Map.empty[String, WebhookSubscription])
-  private val admitted = new AtomicReference(Map.empty[String, Int])
+  // Whoever takes a subscription out of `subscriptions` gives back what it is charged.
+  private val quota = new SubscriptionQuota(settings)
   private val verified = new AtomicReference(Map.empty[(String, String), Long])
-  private val challenges = new AtomicReference(Map.empty[String, List[Long]])
+  private val ledger = new VerificationLedger(clock)
   private val locks = new KeyedLock[String]
 
   /** The last write to the store for an id, while it is under way. */
@@ -68,6 +69,15 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   /** The position of each live subscription. For tests. */
   def cursors: List[Option[String]] = subscriptions.get().values.map(_.cursor).toList
+
+  /** What is kept of the clients' requests, in estimated bytes. For tests. */
+  def retainedBytes: Long = quota.bytes
+
+  /** Entries of the verification ledger. For tests. */
+  def verifications: Int = ledger.size
+
+  /** Fibers that belong to no subscription, those telling an endpoint of its end. For tests. */
+  def underWay: Int = background.size
 
   // ---- the server's lifecycle ----
 
@@ -128,12 +138,9 @@ private[fastmcp] final class WebhookSubscriptions[R](
           // First whoever may add a subscription, then those there are, then what they left to do.
           _ <- background.drain
           live <- ZIO.succeed(subscriptions.getAndSet(Map.empty).values.toList)
-          _ <- ZIO.foreachDiscard(live)(_.fibers.close)
+          _ <- ZIO.foreachDiscard(live)(one => one.fibers.close *> release(one))
           _ <- background.drain
-          _ <- ZIO.succeed {
-            admitted.set(Map.empty)
-            ended.set(None)
-          }
+          _ <- ZIO.succeed(ended.set(None))
         yield ()
     }.uninterruptible
 
@@ -174,11 +181,12 @@ private[fastmcp] final class WebhookSubscriptions[R](
     )
 
   private def resumed(key: SubscriptionKey, secret: Chunk[Byte], grant: Grant): URIO[R, Unit] =
-    make(key, secret, grant, None).flatMap { subscription =>
-      val _ = admit(key.principal, limited = false)
+    val charged = SubscriptionQuota.bytesOf(key, None)
+    make(key, charged, secret, grant, None).flatMap { subscription =>
+      quota.readmit(key.principal, charged)
       markVerified(key, grant)
       insertUnlessStopped(subscription).flatMap {
-        case false => ZIO.unit
+        case false => release(subscription)
         case true =>
           registry
             .resolve(key.event, key.arguments, EventDeliveryMode.Webhook)
@@ -264,9 +272,10 @@ private[fastmcp] final class WebhookSubscriptions[R](
       event: McpEvent[?, ?, R],
       request: EventRegistry.SubscribeRequest
   ): ZIO[R, McpError, Json] =
+    val charged = SubscriptionQuota.bytesOf(key, request.cursor, settings.maxSubscriptionBytes)
     ZIO.uninterruptibleMask { restore =>
       for
-        _ <- ZIO.fromEither(admit(key.principal, limited = true))
+        _ <- ZIO.fromEither(quota.admit(key.principal, charged))
         scope <- Scope.make
         floor <- EventRegistry.floor(request.maxAgeMs.filter(_ => request.cursor.isDefined))
         result <- restore(
@@ -282,7 +291,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
         ).flatMap { (feed, grant) =>
           markVerified(key, grant)
           for
-            subscription <- make(key, request.key, grant, feed.cursor)
+            subscription <- make(key, charged, request.key, grant, feed.cursor)
             inserted <- insertUnlessStopped(subscription)
             _ <- ZIO.fail(McpError.internalError("The server is stopping")).unless(inserted)
             _ = if feed.truncated then subscription.startsWithGap()
@@ -295,7 +304,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
         }.onError(cause =>
           // It may have been saved before the request was cancelled.
           closed(scope, Exit.failCause(cause)) *> forget(key.id) *>
-            ZIO.succeed(release(key.principal))
+            ZIO.succeed(quota.release(key.principal, charged))
         )
       yield result
     }
@@ -350,7 +359,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
             case Some(live) =>
               // Whatever the store does, nothing more is delivered. The client hears of a failure,
               // since the subscription would be back after a restart, and may try again.
-              close(live) *> deleteStored(key.id).tapError(_ =>
+              close(live).flatMap(release(live).when(_)) *> deleteStored(key.id).tapError(_ =>
                 ZIO.succeed(undeleted.updateAndGet(_ + key.id))
               )
           )
@@ -374,6 +383,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
 
   private def make(
       key: SubscriptionKey,
+      charged: Long,
       secret: Chunk[Byte],
       grant: Grant,
       cursor: Option[String]
@@ -383,6 +393,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
       changed <- Queue.sliding[Unit](1)
     yield new WebhookSubscription(
       key,
+      charged,
       secret,
       grant,
       cursor,
@@ -400,10 +411,17 @@ private[fastmcp] final class WebhookSubscriptions[R](
       val id = subscription.key.id
       val _ = subscriptions.updateAndGet(_.updated(id, subscription))
       val serving = !stopped.get()
-      if !serving then
-        val _ = subscriptions.updateAndGet(_ - id)
-      serving
+      serving || !taken(subscription)
     }
+
+  /** Take the subscription out; false when somebody else did. */
+  private def taken(subscription: WebhookSubscription): Boolean =
+    val id = subscription.key.id
+    val isCurrent = (all: Map[String, WebhookSubscription]) => all.get(id).exists(_ eq subscription)
+    isCurrent(subscriptions.getAndUpdate(all => if isCurrent(all) then all - id else all))
+
+  private def release(subscription: WebhookSubscription): UIO[Unit] =
+    ZIO.succeed(quota.release(subscription.key.principal, subscription.charged))
 
   private def begin(
       subscription: WebhookSubscription,
@@ -516,14 +534,17 @@ private[fastmcp] final class WebhookSubscriptions[R](
           Some(McpError.internalError("The endpoint did not accept deliveries for too long"))
         )
 
-  /** End `subscription` on a fiber that is none of its own, and tell the endpoint why. */
+  /** End `subscription` on a fiber that is none of its own, and tell the endpoint why. It counts
+    * towards the limits until that is over: these fibers would have no other bound.
+    */
   private def endLater(
       subscription: WebhookSubscription,
       error: Option[McpError],
       onlyIfExpired: Boolean = false
   ): UIO[Unit] =
     val id = subscription.key.id
-    background.fork(
+    val owed = new AtomicReference(false)
+    val ending =
       locks(id) {
         ZIO.suspendSucceed {
           val current = subscriptions.get().get(id).exists(_ eq subscription)
@@ -535,49 +556,28 @@ private[fastmcp] final class WebhookSubscriptions[R](
             subscription.fibers
               .fork(detached(subscription.awaitEnd.flatMap(expired(subscription, _))))
               .as(false)
-          else (close(subscription) *> forget(id)).uninterruptible.as(true)
+          else
+            close(subscription)
+              .tap(mine => ZIO.succeed(owed.set(mine)))
+              .zipLeft(forget(id))
+              .uninterruptible
         }
       }.flatMap(ended =>
         ZIO.foreachDiscard(error.filter(_ => ended))(e => subscription.terminated(errorJson(e)))
       )
+    background.fork(
+      detached(ending),
+      after = ZIO.suspendSucceed(release(subscription).when(owed.get()))
     )
 
-  /** Stop delivering at once. Never from a fiber of the subscription. */
-  private def close(subscription: WebhookSubscription): UIO[Unit] =
+  /** Stop delivering at once. Never from a fiber of the subscription. True when the caller has to
+    * [[release]] it.
+    */
+  private def close(subscription: WebhookSubscription): UIO[Boolean] =
     ZIO.succeed {
       noteEnd(subscription.key.id)
-      val _ = subscriptions.updateAndGet(_ - subscription.key.id)
-      release(subscription.key.principal)
-    } *> subscription.fibers.close
-
-  // ---- limits ----
-
-  private def admit(principal: String, limited: Boolean): Either[McpError, Unit] =
-    @tailrec
-    def go(): Either[McpError, Unit] =
-      val current = admitted.get()
-      val own = current.getOrElse(principal, 0)
-      if limited && own >= settings.maxPerPrincipal then
-        Left(exhausted("this caller already holds", settings.maxPerPrincipal))
-      else if limited && current.values.sum >= settings.maxSubscriptions then
-        Left(exhausted("the server already holds", settings.maxSubscriptions))
-      else if admitted.compareAndSet(current, current.updated(principal, own + 1)) then Right(())
-      else go()
-    go()
-
-  private def exhausted(who: String, max: Int): McpError =
-    McpError.resourceExhausted(
-      s"${McpEvents.MethodSubscribe}: $who $max webhook subscriptions",
-      "subscriptions",
-      Some(max.toLong)
-    )
-
-  private def release(principal: String): Unit =
-    val _ = admitted.updateAndGet(current =>
-      current.get(principal) match
-        case Some(held) if held > 1 => current.updated(principal, held - 1)
-        case _ => current - principal
-    )
+      taken(subscription)
+    } <* subscription.fibers.close
 
   // ---- endpoint verification ----
 
@@ -590,7 +590,8 @@ private[fastmcp] final class WebhookSubscriptions[R](
         ZIO.unlessZIODiscard(
           if known then ZIO.succeed(true) else holds(settings.trustsUrl, key.url)
         )(
-          ZIO.fromEither(admitChallenge(key.url.host)) *> challenge(key, keys)
+          sender.checkLiteral(key.url).mapError(callbackError) *>
+            ZIO.fromEither(ledger.caller(key.principal)) *> challenge(key, keys)
         )
       }
     )
@@ -605,15 +606,17 @@ private[fastmcp] final class WebhookSubscriptions[R](
           key.id,
           keys,
           s"msg_verification_${id.filter(_ != '-')}",
-          Json.Obj("type" -> Json.Str("verification"), "challenge" -> Json.Str(nonce)).toJson
+          Json.Obj("type" -> Json.Str("verification"), "challenge" -> Json.Str(nonce)).toJson,
+          connecting = address => ZIO.fromEither(ledger.connection(address))
         )
-        .mapError(callbackError)
+        .mapError {
+          case category: ErrorCategory => callbackError(category)
+          case refused: McpError => refused
+        }
       _ <- ZIO
         .fail(callbackError(WebhookSender.categoryOf(response.status)))
         .unless(WebhookSender.isSuccess(response.status))
-      echoed = new String(response.body, java.nio.charset.StandardCharsets.UTF_8)
-        .fromJson[Json]
-        .toOption
+      echoed = parsed(new String(response.body, java.nio.charset.StandardCharsets.UTF_8))
         .flatMap(JsonFields.get(_, "challenge"))
         .collect { case Json.Str(text) => text }
       _ <- ZIO
@@ -622,6 +625,16 @@ private[fastmcp] final class WebhookSubscriptions[R](
       // Until the grant says for how long: the rest of this request.
       _ <- ZIO.succeed(remember((key.principal, key.url.raw), clock.monotonicMs() + 60_000L))
     yield ()
+
+  /** Text from an endpoint. The parser recurses, and on Scala Native an overflow ends the process:
+    * nothing gets there before its depth is known.
+    */
+  private def parsed(text: String): Option[Json] =
+    Option
+      .when(JsonLimits.preScan(text, Int.MaxValue, jsonBounds).isEmpty)(
+        text.fromJson[Json].toOption
+      )
+      .flatten
 
   private def callbackError(category: ErrorCategory): McpError =
     McpError.callbackEndpoint("The callback endpoint could not be verified", category.wireName)
@@ -644,28 +657,6 @@ private[fastmcp] final class WebhookSubscriptions[R](
   ): Map[(String, String), Long] =
     val used = subscriptions.get().values.map(s => (s.key.principal, s.key.url.raw)).toSet
     current.filter((target, untilMs) => untilMs > now && used(target))
-
-  /** Subscribing must not be a way to make the server flood a host with challenges. */
-  private def admitChallenge(host: String): Either[McpError, Unit] =
-    val now = clock.monotonicMs()
-    val before = challenges.getAndUpdate { current =>
-      val recent = current.view
-        .mapValues(_.filter(_ > now - ChallengeWindowMs))
-        .filter(_._2.nonEmpty)
-        .toMap
-      val sent = recent.getOrElse(host, Nil)
-      if sent.length >= MaxChallenges then recent else recent.updated(host, now :: sent)
-    }
-    Either.cond(
-      before.getOrElse(host, Nil).count(_ > now - ChallengeWindowMs) < MaxChallenges,
-      (),
-      McpError.resourceExhausted(
-        s"${McpEvents.MethodSubscribe}: too many endpoint verifications for this host; try again " +
-          "in a minute",
-        "verifications",
-        Some(MaxChallenges.toLong)
-      )
-    )
 
   // ---- the store ----
 
@@ -805,10 +796,6 @@ private[fastmcp] final class WebhookSubscriptions[R](
     )
 
 private[fastmcp] object WebhookSubscriptions:
-
-  /** Challenges sent to one host in [[ChallengeWindowMs]]. */
-  private val MaxChallenges = 10
-  private val ChallengeWindowMs = 60_000L
 
   private val StoreTimeout: Duration = 10.seconds
 
