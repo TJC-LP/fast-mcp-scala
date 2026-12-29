@@ -33,6 +33,11 @@ object JvmTransportBackend extends TransportBackend:
   override def sha256(bytes: Array[Byte]): Array[Byte] =
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
 
+  override private[fastmcp] def containingStackOverflow[R, E, A](
+      serve: ZIO[R, E, A]
+  ): ZIO[R, E, A] =
+    zio.internal.fastmcp.StackOverflowContainment.contained(serve)
+
   override def serveStdio[R](
       router: McpRouter[R],
       settings: McpServerSettings
