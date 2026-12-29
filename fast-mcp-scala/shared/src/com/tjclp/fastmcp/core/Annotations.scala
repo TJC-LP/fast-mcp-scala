@@ -155,12 +155,17 @@ class Tool(
   *   `additionalProperties`, `allOf` / `anyOf` / `oneOf` / `not` and local `$ref`. It does NOT
   *   cover `pattern`, `format`, `multipleOf` or `uniqueItems` (full list:
   *   [[com.tjclp.fastmcp.core.JsonSchemaValidator]]) — those are advertised only, so check them in
-  *   the method. The override replaces the whole derived property, including the `null` alternative
-  *   of an `Option` parameter: write `"type": ["string", "null"]` (and `null` in an `enum`) if
-  *   clients may send an explicit `null`. The `description` and `examples` of the same `@Param` are
-  *   added to the fragment unless the fragment states its own. A literal that is not JSON, or is
-  *   not a JSON object (or `true` / `false`), is a compile-time error. Only tools have an input
-  *   schema, so this applies to `@Tool` parameters and typed-tool fields.
+  *   the method; the server warns about them at startup. The override replaces the whole derived
+  *   property, including the `null` alternative of an `Option` parameter: write `"type": ["string",
+  *   "null"]` (and `null` in an `enum`) if clients may send an explicit `null`. On a number, an
+  *   override that names no JSON type keeps the derived `type`, so `{"minimum": 1}` does not admit
+  *   the string `"0"`. A local `$ref` points into the literal, which must hold its target. A
+  *   case-class field is described under the name its codec uses (`@jsonField`,
+  *   `@jsonMemberNames`); `@jsonAliases` on an input field is a compile-time error. The
+  *   `description` and `examples` of the same `@Param` are added to the fragment unless the
+  *   fragment states its own. A literal that is not JSON, or is not a JSON object (or `true` /
+  *   `false`), is a compile-time error. Only tools have an input schema, so this applies to `@Tool`
+  *   parameters and typed-tool fields.
   * @since 0.2.1
   */
 class Param(
