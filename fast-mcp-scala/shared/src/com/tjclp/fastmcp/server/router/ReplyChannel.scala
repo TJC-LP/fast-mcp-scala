@@ -60,7 +60,7 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
       @scala.annotation.tailrec
       def loop(): UIO[Unit] =
         state.get() match
-          case Closed => ZIO.interrupt
+          case Closed | CutOff => ZIO.interrupt
           // A heartbeat behind another message says nothing that message does not say.
           case open: Open if open.size > 0 && MessageLoop.isKeepAliveSentinel(message) => ZIO.unit
           case open: Open if open.size >= capacity && isDroppable(message) => shed
@@ -70,7 +70,10 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
       loop()
     }.uninterruptible
 
-  /** The next message, waiting for one; `None` once the channel is closed. */
+  /** The next message, waiting for one; `None` once the channel is closed. After a cut-off the
+    * reader is interrupted instead: a transport that saw an ordinary end would finish the reply and
+    * keep the connection.
+    */
   def next: UIO[Option[JsonRpcMessage]] =
     step.flatMap {
       case Left(arrival) => arrival.await *> next
@@ -83,6 +86,7 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
       def loop(): UIO[Either[Signal, Option[JsonRpcMessage]]] =
         state.get() match
           case Closed => ZIO.succeed(Right(None))
+          case CutOff => ZIO.interrupt
           case open: Open if open.size > 0 =>
             val (message, rest) = open.messages.dequeue
             val last = open.size == 1
@@ -104,7 +108,7 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
   def size: UIO[Int] =
     ZIO.suspendSucceed {
       state.get() match
-        case Closed => ZIO.interrupt
+        case Closed | CutOff => ZIO.interrupt
         case open: Open => ZIO.succeed(open.size)
     }
 
@@ -123,7 +127,7 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
 
   /** Close the channel and return what was in it. */
   def closeAndDrain: UIO[Chunk[JsonRpcMessage]] =
-    close.map(_.fold(Chunk.empty)(open => Chunk.fromIterable(open.messages)))
+    close(Closed).map(_.fold(Chunk.empty)(open => Chunk.fromIterable(open.messages)))
 
   /** The reply is over, however it ended: drop what is unread. Idempotent. */
   def shutdown: UIO[Unit] = closeAndDrain.unit
@@ -133,7 +137,7 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
     * the reply is over. Does nothing once the channel is closed.
     */
   def cutOff: UIO[Unit] =
-    close.flatMap {
+    close(CutOff).flatMap {
       case None => ZIO.unit
       case Some(_) => ZIO.suspendSucceed(onCut.getAndSet(None).getOrElse(ZIO.unit))
     }.uninterruptible
@@ -147,11 +151,14 @@ private[fastmcp] final class ReplyChannel private (capacity: Int) extends Reques
       if before.isDefined && onCut.compareAndSet(before, Some(hook)) then ZIO.unit else hook
     }
 
-  /** What the channel held; `None` when it was closed already. */
-  private def close: UIO[Option[Open]] =
+  /** What the channel held; `None` when it had ended already, which `end` then does not change. */
+  private def close(end: State): UIO[Option[Open]] =
     ZIO.suspendSucceed {
-      state.getAndSet(Closed) match
-        case Closed => ZIO.none
+      state.getAndUpdate {
+        case _: Open => end
+        case ended => ended
+      } match
+        case Closed | CutOff => ZIO.none
         case open: Open => (wake(open.arrival) *> wake(open.taken)).as(Some(open))
     }.uninterruptible
 
@@ -181,6 +188,9 @@ private[fastmcp] object ReplyChannel:
       taken: Option[Signal]
   ) extends State
   private case object Closed extends State
+
+  /** Closed because the client does not read. */
+  private case object CutOff extends State
 
   private def newSignal(): Signal =
     Unsafe.unsafe(implicit unsafe => Promise.unsafe.make[Nothing, Unit](FiberId.None))
