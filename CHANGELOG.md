@@ -53,9 +53,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every open `subscriptions/listen` counts towards `changeNotifications.maxListeners` and
   `maxListenersPerClient`, and `subscriptions/listen` and `events/stream` refuse a request with
   oversized metadata, which was kept for as long as the stream was open (TJC-9388).
+- Where the Host/Origin guard checks names, a request without `Host` is refused; it used to pass. The
+  socket backend answers an HTTP/1.1 request without `Host` with 400 (TJC-9390).
+- A listener on `0.0.0.0` or `::` with no allow-list holds connections that arrive on loopback to the
+  loopback names, so a web page in a browser on the same machine cannot reach it by DNS rebinding
+  (TJC-9390).
+- A loopback `host` in an unusual spelling no longer runs without the guard: IPv4-mapped forms are
+  recognised, a host name that resolves to loopback is covered, and an empty or ambiguous value is
+  refused at startup (TJC-9390).
+- Scala Native: a `host` that does not resolve, or a bracketed IPv6 literal (`[::1]`), no longer binds
+  every interface. The first fails at startup, the second binds the address it names (TJC-9390).
+- Bun: a `Host` that is not one `host[:port]` is refused before the request path is read, whatever
+  the guard checks, and a target with a `#` is no longer the endpoint. The spellings that do reach
+  the endpoint are documented (TJC-9390).
+- An integer `Mcp-Param-*` header is accepted as `42` or `42.0` only. `+42`, `042`, `4.2e1` and other
+  spellings of the same number, which a gateway may read differently, are a mismatch (TJC-9390).
+- The `Mcp-Param-*` rules of a tool registered or replaced while the server runs are checked, also
+  without `changeNotifications` (TJC-9390).
+- A request in an older protocol version whose `Mcp-Method`, `Mcp-Name` or `Mcp-Param-*` header
+  disagrees with its body is refused before dispatch. These headers were ignored there (TJC-9390).
+- `McpServerSettings.sessionPrincipal` ties a legacy session to the caller that opened it. A session
+  id is documented as the credential it is (TJC-9390).
 
 ### Compatibility
 
+- **A reverse proxy or sidecar on the same machine in front of a `0.0.0.0` listener** needs
+  `allowedHosts` with the public name it forwards; without it the proxy's requests are now 403. See
+  `docs/upgrading.md`.
+- A request without `Host` is 403 (400 for HTTP/1.1 on the socket backend) where it was served. HTTP/1.0
+  health probes must send one.
+- An empty `host`, or an IPv4 `host` that is not four decimal numbers (`127.1`, `0`), fails at startup
+  unless `allowedHosts` is set or `dnsRebindingProtection = false`.
+- Bun: a `Host` with an empty port (`example.com:`) is refused also when the guard is off.
+- A legacy POST that repeats `Mcp-Method`, `Mcp-Name` or an `Mcp-Param-*` header, or whose header
+  contradicts its body, is 400 with `-32020`.
 - A request with a string id over 512 characters is answered `-32600` with a null id, and one with a
   `_meta.progressToken` over 512 characters `-32602`. A client response or cancellation with such an
   id is not matched to anything.
@@ -72,9 +103,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
-- `McpServerSettings` gained a 26th field, `events`. The 25-field constructor, `apply` and `copy` of
-  1.3.0 stay as hidden forwarders. Source code that uses `McpServerSettings.apply` as a function
-  value, or matches all 25 fields in a pattern, needs the new field.
+- `McpServerSettings` gained the fields `events` and `sessionPrincipal`. The 25-field constructor,
+  `apply` and `copy` of 1.3.0 stay as hidden forwarders. Source code that uses
+  `McpServerSettings.apply` as a function value, or matches all 25 fields in a pattern, needs the new
+  fields.
 - `McpServerApp` has a new member `events`. An application object that already defines a member of
   that name must rename it.
 

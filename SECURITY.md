@@ -41,17 +41,25 @@ Hardening knobs worth knowing when you deploy over HTTP
   a web page open in a browser on the same machine. That is the job of the Host/Origin guard in
   the next item, which is why it is on by default for a loopback bind.
 - The DNS-rebinding / browser-CSRF guard checks every request's `Host` and `Origin` (403 on
-  refusal). The `Host` hostname must be an allowed name, and a present `Origin` is matched as a
+  refusal). The `Host` hostname must be an allowed name (a request without `Host` is refused the
+  same way; the socket backend and Bun answer an HTTP/1.1 one with 400), and a present `Origin` is matched as a
   full origin (`scheme://host:port`) against the request `Host` or the `allowedOrigins`
   allow-list; cross-port loopback origins, `null`, and malformed ports are refused. Which names
   are allowed:
   - **loopback bind, nothing configured (the default): on automatically**, for `localhost`,
-    `127.0.0.1`, `[::1]` and the bound address, on any port;
+    `127.0.0.1`, `[::1]` and the bound address, on any port. Loopback is recognised in the form
+    `localhost`, `127.x.y.z` (four decimal numbers), and any spelling of `::1` or of an IPv4-mapped
+    `127.x.y.z`. An empty `host` and other IPv4 forms (`127.1`, `2130706433`, `0x7f000001`) are
+    refused at startup, because platforms read them differently;
   - `allowedHosts = Some(names)`: exactly those names, on any bind address. IPv6 literals are
     listed in bracket form (`"[::1]"`). This is what a loopback listener behind a reverse proxy
     that forwards its own `Host` needs;
-  - **non-loopback bind (`0.0.0.0`, a LAN address) with no allow-list: OFF**, because the names
-    clients use cannot be inferred — startup logs a WARN. Such a deployment needs `allowedHosts`
+  - **non-loopback bind (`0.0.0.0`, a LAN address, a host name) with no allow-list: only
+    connections on loopback are checked**, for the loopback names (and `host` itself when it is a
+    name): a browser on the same machine reaches such a listener too. Everything that arrives on
+    another address is served whatever its `Host`, because the names clients use cannot be
+    inferred — startup logs a WARN. zio-http and Bun report only where a connection came from, so
+    there "on loopback" means from `127.0.0.1` or `::1`. Such a deployment needs `allowedHosts`
     (and `allowedOrigins` for browser front-ends on another origin) **and** an authenticating
     proxy in front of it;
   - `dnsRebindingProtection = false` is the explicit opt-out: every `Host` and `Origin` is
@@ -76,12 +84,34 @@ Hardening knobs worth knowing when you deploy over HTTP
   framing must be exact. Anything else is answered `400` and the connection is closed. This
   narrows what a front end can be made to disagree about; it does not replace a proxy that
   normalises or rejects malformed requests itself.
-- On a 2026-07-28 POST the routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`,
-  `Mcp-Param-*`) must each appear once: a repeat is refused with `-32020` on every backend, so a
-  gateway that authorises on one occurrence and the server can never act on different ones. A
-  gateway should still reject repeats itself rather than pick one. (Bun joins a repeated header
-  into one value before the server sees it; there the joined value is what is compared with the
-  body.)
+- The routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) must each
+  appear once on a POST: a repeat is refused with `-32020` on every backend, so a gateway that
+  authorises on one occurrence and the server can never act on different ones. (Bun joins a
+  repeated header into one value before the server sees it; there the joined value is what is
+  compared with the body.) A tool's `Mcp-Param-*` rules are those of the tool as registered at the
+  moment of the call.
+- **A gateway that authorises on these headers** must do three things itself:
+  - Require `MCP-Protocol-Version: 2026-07-28`, and refuse a request without it. The client chooses
+    the protocol version, and older versions, which the server also speaks (`stateless = true` does
+    not turn them off), have no routing headers: on such a request the server refuses a header that
+    contradicts the body, but it cannot ask for one that is missing.
+  - Decode the value before comparing it. `Mcp-Name` and `Mcp-Param-*` may be sent plain or as
+    `=?base64?...?=` (padded, canonical Base64 of the UTF-8 text), whether or not the value needs
+    it. The server accepts both spellings and compares the decoded text exactly, with one
+    exception: an integer `N` is accepted as its decimal digits, or those followed by `.0`
+    (`42`, `42.0`; the specification asks for that), and never as `+42`, `042`, `42.00` or `4.2e1`.
+  - Refuse a repeated header, and any spelling it cannot bring to that form.
+- A live `Mcp-Session-Id` (legacy sessions) is a bearer credential: whoever presents it can use the
+  session, read and cancel its tasks, answer its pending requests and end it. Keep it out of logs,
+  traces and tool results; `McpContext.sessionId` and `protocolSessionId` return it. On a server
+  that several users reach through an authenticating proxy, set `sessionPrincipal`: a session then
+  belongs to the caller that opened it, and its id is an unknown one to everybody else
+  ([docs/transports.md](docs/transports.md#who-may-use-a-session-sessionprincipal)).
+- On Bun the path of a request is read from a URL that Bun builds, not from the request line. A
+  `Host` that is not one `host[:port]` is refused before the path is looked at, and
+  [docs/transports.md](docs/transports.md#the-endpoint-path-and-methods) lists the spellings of the
+  request target that reach the endpoint there. A proxy that decides by path should forward
+  normalised paths only.
 - `contextHeaders` (empty by default) exposes the listed request headers to handlers through
   `McpContext.header`. The library does not authenticate them: they are whatever the peer sent,
   so list a header only when a proxy in front of the server sets or strips it on every request,
