@@ -109,6 +109,10 @@ private[fastmcp] object HttpRequestGuards:
       Left(
         s"contextHeaders entries are not HTTP header names: ${badHeaders.toList.sorted.map(n => s"'$n'").mkString(", ")}"
       )
+    else if settings.sessionPrincipal.nonEmpty && settings.contextHeaders.isEmpty then
+      Left(
+        "sessionPrincipal has nothing to name a caller from: list the headers it reads in contextHeaders"
+      )
     else if settings.maxRequestBodyBytes <= 0 then Left("maxRequestBodyBytes must be positive")
     else if settings.maxSessions.exists(_ <= 0) then
       Left("maxSessions must be positive (use None to disable the cap)")

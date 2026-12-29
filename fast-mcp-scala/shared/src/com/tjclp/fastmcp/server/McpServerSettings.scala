@@ -397,8 +397,9 @@ case class EventSettings(
 /** Settings for an MCP server. HTTP-specific fields (`host`, `port`, `httpEndpoint`, `stateless`,
   * `keepAliveInterval`, `sessionIdleTimeout`, `disallowDelete`, `allowedHosts`, `allowedOrigins`,
   * `maxRequestBodyBytes`, `maxSessions`, `contextHeaders`, `dnsRebindingProtection`,
-  * `sseRetryInterval`, `httpRoutes`) are ignored under stdio transports; `stdioDrainTimeout`
-  * applies to stdio only. `limits`, `tasks` and `validateToolInput` apply on every transport.
+  * `sseRetryInterval`, `httpRoutes`, `sessionPrincipal`) are ignored under stdio transports;
+  * `stdioDrainTimeout` applies to stdio only. `limits`, `tasks` and `validateToolInput` apply on
+  * every transport.
   */
 case class McpServerSettings(
     // Spec: HTTP servers SHOULD bind to localhost by default (DNS-rebinding surface). Deployments
@@ -443,8 +444,10 @@ case class McpServerSettings(
     // `None` (default) = AUTOMATIC. When `host` is a loopback bind address (`127.0.0.0/8`, `::1`,
     // `localhost`) the guard is ON with the loopback names `localhost`, `127.0.0.1`, `[::1]` and
     // the bound address itself, on any port. On any other bind address (`0.0.0.0`, a LAN address,
-    // a host name) nothing can be inferred, so the guard is off and `runHttp()` logs a WARN at
-    // startup until an allow-list is set here or in `allowedOrigins`.
+    // a host name) nothing can be inferred for clients elsewhere, so only a request that arrives
+    // on a loopback address is held to those names, and `runHttp()` logs a WARN at startup until an
+    // allow-list is set here or in `allowedOrigins`. A reverse proxy on the same machine arrives
+    // on loopback: list the name it forwards here.
     //
     // `Some(names)` = exactly these names, whatever the bind address: a request whose `Host`
     // hostname (port ignored; a verbatim `host:port` entry also matches) is not listed is refused
@@ -457,7 +460,7 @@ case class McpServerSettings(
     // default port per scheme): it must appear in `allowedOrigins`, or its hostname must be an
     // allowed `Host` name AND its host:port must equal the request's `Host` authority. `null`,
     // empty, malformed, cross-port and cross-scheme-default-port origins are refused; an absent
-    // `Host`/`Origin` passes (not the browser threat this guards). To turn the guard off, see
+    // `Origin` passes, an absent `Host` does not. To turn the guard off, see
     // `dnsRebindingProtection`.
     allowedHosts: Option[Set[String]] = None,
     // Explicit browser origins (`https://app.example.com`, `http://localhost:5173`) admitted in
@@ -570,7 +573,16 @@ case class McpServerSettings(
     changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings(),
     // Optional io.modelcontextprotocol/events extension: heartbeats and caps of push streams, and
     // `listChanged`. Event types are registered with `McpServer.event`. See [[EventSettings]].
-    events: EventSettings = EventSettings()
+    events: EventSettings = EventSettings(),
+    // Legacy HTTP sessions only: who is calling, named from the request's `contextHeaders` (the
+    // context the function gets holds those headers and nothing else), as `WebhookSettings` does:
+    // `Some(ctx => ZIO.succeed(ctx.header("x-forwarded-user")))`. `None` (default): a session id
+    // alone grants access to its session. When set, a session belongs to the caller named at its
+    // `initialize`, and any other caller that presents its id gets the answer an unknown id gets,
+    // on every method, without touching the session. Name a stable identity, not a token that is
+    // renewed. A caller the function does not name (`None`, an empty string, a failure) is refused.
+    // The function runs for every request of the session adapter. Requires `contextHeaders`.
+    sessionPrincipal: Option[McpContext => zio.Task[Option[String]]] = None
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger

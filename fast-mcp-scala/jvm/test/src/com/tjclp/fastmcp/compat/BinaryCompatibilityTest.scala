@@ -51,7 +51,8 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     sseRetryInterval = Some(java.time.Duration.ofSeconds(3)),
     httpRoutes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok")))),
     changeNotifications = ChangeNotificationSettings.all,
-    events = EventSettings(listChanged = true)
+    events = EventSettings(listChanged = true),
+    sessionPrincipal = Some(ctx => ZIO.succeed(ctx.header("x-user")))
   )
 
   private val tasksWithNewFields = TaskSettings(

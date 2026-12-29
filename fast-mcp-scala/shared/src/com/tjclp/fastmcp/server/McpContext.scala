@@ -91,6 +91,8 @@ open class McpContext private[fastmcp] (
   /** The legacy connection/session id, or a stand-in: the ephemeral request id used by the modern
     * transport, `"stateless"` on the legacy stateless adapter, `"stdio"` on stdio. Use
     * [[protocolSessionId]] for "the protocol session, if there is one".
+    *
+    * A protocol session id is a credential: see [[protocolSessionId]] before you log it.
     */
   def sessionId: Option[String] = session.map(_.sessionId)
 
@@ -98,6 +100,11 @@ open class McpContext private[fastmcp] (
     * legacy (pre-2026-07-28) streamable-HTTP session. `None` for a 2026-07-28 request, for legacy
     * stateless mode and for stdio — none of which has a protocol session, whatever [[sessionId]]
     * returns for them.
+    *
+    * A live session id is a bearer credential: whoever presents it can use the session, read and
+    * cancel its tasks, answer its pending requests and end it. Do not write it to a log and do not
+    * return it from a tool. On a server that several users share,
+    * `McpServerSettings.sessionPrincipal` ties a session to the caller that opened it.
     */
   def protocolSessionId: Option[String] = session.filter(_.isProtocolSession).map(_.sessionId)
 
@@ -428,6 +435,12 @@ object McpContext:
 
   /** Default empty context — used by macros / direct calls when no session is available. */
   def empty: McpContext = new McpContext
+
+  /** The context `McpServerSettings.sessionPrincipal` names a caller from: the allow-listed headers
+    * of the HTTP request, and nothing else.
+    */
+  private[fastmcp] def forHeaders(requestHeaders: Map[String, String]): McpContext =
+    new McpContext(requestHeaders = requestHeaders)
 
   /** The context of an event source that works for a webhook subscription. */
   private[fastmcp] def forPrincipal(

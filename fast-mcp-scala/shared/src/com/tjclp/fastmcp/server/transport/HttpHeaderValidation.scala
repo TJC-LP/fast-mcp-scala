@@ -109,6 +109,44 @@ private[fastmcp] object HttpHeaderValidation:
         else Right(())
     yield ()
 
+  /** The check of a POST on the legacy adapter. Those revisions have no routing headers, so none is
+    * required; but an intermediary may have acted on one that is present, so each must agree with
+    * the body: `Mcp-Method` with the method, `Mcp-Name` with what the body names (nothing, for most
+    * methods and for a client response), and an `Mcp-Param-*` the called tool declares with the
+    * argument it mirrors.
+    */
+  private[fastmcp] def validateLegacy(
+      message: JsonRpcMessage,
+      header: String => Option[String],
+      toolInputSchemas: String => Option[Json]
+  ): Either[McpError, Unit] =
+    def agrees(name: String, expected: Option[String], decode: Boolean): Either[McpError, Unit] =
+      header(name.toLowerCase) match
+        case None => Right(())
+        case sent =>
+          expected.fold(
+            Left(McpError.headerMismatch(s"Header mismatch: $name does not match request body"))
+          )(matchRequired(sent, _, name, decode))
+    def check(method: Option[String], named: Option[String]): Either[McpError, Unit] =
+      agrees("Mcp-Method", method, decode = false)
+        .flatMap(_ => agrees("Mcp-Name", named, decode = true))
+    message match
+      case request @ JsonRpcMessage.Request(_, method, params) =>
+        val field =
+          if isTaskMethod(method) || method == "tasks/result" then "taskId" else nameField(method)
+        val named = params
+          .flatMap(JsonFields.get(_, field))
+          .collect { case Json.Str(value) if field.nonEmpty => value }
+        check(Some(method), named).flatMap { _ =>
+          if method == "tools/call" then
+            validateParamHeaders(request, header, toolInputSchemas, onlyPresent = true)
+          else Right(())
+        }
+      case JsonRpcMessage.Notification(method, _) => check(Some(method), None)
+      case _: JsonRpcMessage.Success | _: JsonRpcMessage.Failure => check(None, None)
+      // Refused by the router whatever its headers say.
+      case _: JsonRpcMessage.Invalid => Right(())
+
   /** Validate the standard method header for a JSON-RPC notification. Notifications do not carry
     * the per-request metadata object, but modern HTTP POSTs still require `Mcp-Method`.
     */
@@ -122,11 +160,7 @@ private[fastmcp] object HttpHeaderValidation:
       request: JsonRpcMessage.Request,
       header: String => Option[String]
   ): Either[McpError, Unit] =
-    val sourceField = request.method match
-      case "tools/call" | "prompts/get" => "name"
-      case "resources/read" => "uri"
-      case method if EventRegistry.isNamedMethod(method) => "name"
-      case _ => ""
+    val sourceField = nameField(request.method)
     if isTaskMethod(request.method) then validateTaskName(request, header)
     else if sourceField.isEmpty then Right(())
     else
@@ -137,6 +171,14 @@ private[fastmcp] object HttpHeaderValidation:
         case None =>
           Left(McpError.headerMismatch(s"Header mismatch: body is missing `$sourceField`"))
         case Some(value) => matchRequired(header("mcp-name"), value, "Mcp-Name", decode = true)
+
+  /** The parameter `Mcp-Name` repeats, or `""` for a method without one. */
+  private def nameField(method: String): String =
+    method match
+      case "tools/call" | "prompts/get" => "name"
+      case "resources/read" => "uri"
+      case named if EventRegistry.isNamedMethod(named) => "name"
+      case _ => ""
 
   private def isTaskMethod(method: String): Boolean =
     method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel"
@@ -161,10 +203,14 @@ private[fastmcp] object HttpHeaderValidation:
   def annotationProblem(schema: Json): Option[String] =
     collectHeaderProperties(schema).left.toOption.map(_.message)
 
+  /** `onlyPresent` judges the headers that were sent and requires none; a tool whose annotations
+    * are invalid then declares no header at all.
+    */
   private def validateParamHeaders(
       request: JsonRpcMessage.Request,
       header: String => Option[String],
-      schemas: String => Option[Json]
+      schemas: String => Option[Json],
+      onlyPresent: Boolean = false
   ): Either[McpError, Unit] =
     val name = request.params
       .flatMap(JsonFields.get(_, "name"))
@@ -175,7 +221,12 @@ private[fastmcp] object HttpHeaderValidation:
     name.flatMap(schemas) match
       case None => Right(()) // an unknown tool or event is classified by its handler
       case Some(schema) =>
-        collectHeaderProperties(schema).flatMap { annotations =>
+        val declared = collectHeaderProperties(schema)
+        val judged =
+          if onlyPresent then
+            Right(declared.getOrElse(Nil).filter(p => header(s"mcp-param-${p.name}").nonEmpty))
+          else declared
+        judged.flatMap { annotations =>
           annotations.foldLeft[Either[McpError, Unit]](Right(())) { case (acc, annotation) =>
             acc.flatMap(_ => validateToolHeader(annotation, args, header))
           }
@@ -275,6 +326,11 @@ private[fastmcp] object HttpHeaderValidation:
           else Left(McpError.headerMismatch(s"Header mismatch: $name does not match request body"))
         }
 
+  /** The header holds the body's integer in one of two spellings: its canonical decimal digits
+    * (what a client is to send), or those followed by `.0`, since the specification asks servers to
+    * take `42.0` and `42` as equal. No other spelling of the number is accepted (`+42`, `042`,
+    * `42.00`, `4.2e1`, digits of another script): an intermediary may read it differently.
+    */
   private def matchInteger(
       actual: Option[String],
       expected: String,
@@ -284,14 +340,8 @@ private[fastmcp] object HttpHeaderValidation:
       case None => Left(McpError.headerMismatch(s"Header mismatch: missing required $name header"))
       case Some(raw) =>
         decodeHeaderValue(raw).flatMap { decoded =>
-          Try(BigDecimal(decoded)).toEither.left
-            .map(_ => McpError.headerMismatch(s"Header mismatch: $name is not an integer"))
-            .flatMap { value =>
-              if value.isWhole && value.abs <= MaxSafeInteger && value == BigDecimal(expected) then
-                Right(())
-              else
-                Left(McpError.headerMismatch(s"Header mismatch: $name does not match request body"))
-            }
+          if decoded == expected || decoded == s"$expected.0" then Right(())
+          else Left(McpError.headerMismatch(s"Header mismatch: $name does not match request body"))
         }
 
   private def decodeHeaderValue(value: String): Either[McpError, String] =

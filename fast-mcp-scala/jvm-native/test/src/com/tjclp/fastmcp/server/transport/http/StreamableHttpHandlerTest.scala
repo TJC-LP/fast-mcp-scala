@@ -216,8 +216,8 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
         status shouldBe 400
         body should include(""""code":-32020""")
       case other => fail(s"expected a JSON error reply, got $other")
-    // The other routing headers mean nothing to a legacy request and are left alone there.
-    post(initFrame, legacy, "mcp-name" :: "mcp-name" :: legacy.keys.toList).status shouldBe 200
+    // So are the other routing headers: an intermediary may have acted on either occurrence.
+    post(initFrame, legacy, "mcp-name" :: "mcp-name" :: legacy.keys.toList).status shouldBe 400
   }
 
   test("a request that never forces its body is answered without the body being read") {

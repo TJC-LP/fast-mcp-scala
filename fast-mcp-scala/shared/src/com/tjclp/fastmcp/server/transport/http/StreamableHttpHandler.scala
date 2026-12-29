@@ -20,7 +20,8 @@ import com.tjclp.fastmcp.server.transport.{
   HttpHeaderValidation,
   HttpRequestGuards,
   MessageLoop,
-  ModernHttpValidation
+  ModernHttpValidation,
+  SessionCaller
 }
 
 /** The streamable-HTTP MCP semantics, written once against the platform-neutral [[HttpRequest]] /
@@ -199,19 +200,22 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
                 RequestHeaders.scoped(contextHeaders, req.gateHeader) {
                   val modern = ModernHttpValidation.isModern(req.header, message)
                   // `req.header` returns one occurrence of a header. A routing header sent twice
-                  // is refused before any of them is read: always for the version header (its
-                  // first value must not pick this request's path while another says otherwise),
-                  // and for the 2026-07-28 header/body checks' other inputs on that path.
+                  // is refused before any of them is read: the first version must not pick this
+                  // request's path while another says otherwise, nor the first of another header
+                  // be compared with the body while an intermediary acted on the second.
                   HttpHeaderValidation.repeatedHeader(req.headerNames()) match
-                    case Some(name)
-                        if modern || name == HttpHeaderValidation.ProtocolVersionHeader =>
-                      ZIO.succeed(repeatedHeaderReply(message, name))
-                    case _ =>
-                      if modern then modernPost(req, message, body.length)
-                      else
-                        store match
-                          case None => legacyStatelessDispatch(req, message)
-                          case Some(sessions) => legacySessionDispatch(sessions, req, message)
+                    case Some(name) =>
+                      ZIO.succeed(
+                        headerMismatchReply(message, HttpHeaderValidation.repeatedHeaderError(name))
+                      )
+                    case None if modern => modernPost(req, message, body.length)
+                    case None =>
+                      router.validateLegacyHttpHeaders(message, req.header) match
+                        case Left(error) => ZIO.succeed(headerMismatchReply(message, error))
+                        case Right(()) =>
+                          store match
+                            case None => legacyStatelessDispatch(req, message)
+                            case Some(sessions) => legacySessionDispatch(sessions, req, message)
                 }
         }
 
@@ -253,13 +257,18 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
           case Some(id) =>
             // One uninterruptible step: a session that left the store can no longer be reached
             // by id, so a DELETE whose client goes away mid-way must still terminate it.
-            sessions
-              .modify(all => (all.get(id), all - id))
-              .flatMap {
-                case Some(session) => session.terminate.as(HttpReply.Empty(200))
-                case None => ZIO.succeed(transportError(404, s"Session not found: $id"))
-              }
-              .uninterruptible
+            SessionCaller.identify(settings, req.gateHeader).flatMap { caller =>
+              sessions
+                .modify { all =>
+                  val owned = all.get(id).filter(caller.owns)
+                  (owned, owned.fold(all)(_ => all - id))
+                }
+                .flatMap {
+                  case Some(session) => session.terminate.as(HttpReply.Empty(200))
+                  case None => ZIO.succeed(transportError(404, s"Session not found: $id"))
+                }
+                .uninterruptible
+            }
 
   /** The idle-session sweeper for this handler's store — a no-op on the stateless adapter. Fork it
     * scoped to the listener's lifetime (never per request).
@@ -312,14 +321,17 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     // An empty header names no session: it is treated as absent, not looked up.
     HttpRequestGuards.sessionId(req.gateHeader) match
       case Some(id) =>
-        sessions.get.map(_.get(id)).flatMap {
+        ownedSession(sessions, req, id).flatMap {
           case None => ZIO.succeed(transportError(404, s"Session not found: $id"))
           case Some(session) => session.touch *> respondStreamable(session, message, isNew = false)
         }
       case None =>
         message match
           case rpc: JsonRpcMessage.Request if MessageLoop.isInitialize(rpc) =>
-            mintSession(sessions, req, rpc)
+            SessionCaller.identify(settings, req.gateHeader).flatMap {
+              case SessionCaller.Unknown => ZIO.succeed(reject(SessionCaller.Refused))
+              case caller => mintSession(sessions, req, rpc, caller)
+            }
           case _ =>
             ZIO.succeed(
               transportError(
@@ -327,6 +339,18 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
                 s"$SessionIdHeader header is required (only initialize may open a session)"
               )
             )
+
+  /** The stored session with this id, unless it was opened by another caller
+    * (`McpServerSettings.sessionPrincipal`), who is told what the bearer of an unknown id is told.
+    */
+  private def ownedSession(
+      sessions: Ref[Map[String, Session]],
+      req: HttpRequest,
+      id: String
+  ): UIO[Option[Session]] =
+    SessionCaller
+      .identify(settings, req.gateHeader)
+      .flatMap(caller => sessions.get.map(_.get(id).filter(caller.owns)))
 
   /** Answer a header-less legacy `initialize`, and store a durable session for it only once it has
     * succeeded.
@@ -359,7 +383,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
   private def mintSession(
       sessions: Ref.Synchronized[Map[String, Session]],
       req: HttpRequest,
-      message: JsonRpcMessage.Request
+      message: JsonRpcMessage.Request,
+      caller: SessionCaller
   ): URIO[R, HttpReply] =
     for
       id <- randomId
@@ -369,7 +394,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
         id,
         req.clientKey,
         settings.limits.maxOutboundMessages,
-        router.clock
+        router.clock,
+        caller.principal
       )
       // A client that goes away before the reply is built never learns the id: drop the session.
       reply <- ZIO.uninterruptibleMask { restore =>
@@ -669,12 +695,11 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
 
   /** `400` with the header-mismatch error (`-32020`), addressed to the request when it has an id.
     */
-  private def repeatedHeaderReply(message: JsonRpcMessage, header: String): HttpReply =
+  private def headerMismatchReply(message: JsonRpcMessage, error: McpError): HttpReply =
     val id = message match
       case rpc: JsonRpcMessage.Request => Some(rpc.id)
       case _ => None
-    val failure: JsonRpcMessage =
-      JsonRpcMessage.Failure(id, HttpHeaderValidation.repeatedHeaderError(header).toErrorObject)
+    val failure: JsonRpcMessage = JsonRpcMessage.Failure(id, error.toErrorObject)
     HttpReply.Json(400, failure.toJson)
 
   /** Dispatch a 2026-07-28 request without consulting or mutating the legacy session store. */
@@ -748,7 +773,7 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     HttpRequestGuards.sessionId(req.gateHeader) match
       case None => ZIO.succeed(reject(HttpRequestGuards.SessionRequired))
       case Some(id) =>
-        sessions.get.map(_.get(id)).flatMap {
+        ownedSession(sessions, req, id).flatMap {
           case None => ZIO.succeed(transportError(404, s"Session not found: $id"))
           case Some(session) =>
             // Taking the slot and handing it to the reply are one uninterruptible step, so the

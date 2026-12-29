@@ -520,25 +520,26 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                 if isModernRequest(req, message) then
                   modernPost(router, req, message, body.length, settings, clientKey, server)
                 else
-                  for
-                    session <- Session.makeRequestScoped(
-                      "stateless",
-                      supportsTasks = false,
-                      clock = router.clock
-                    )
-                    // Legacy stateless compatibility mode starts ready without a handshake, so
-                    // the revision the reply is written for comes from the request's header
-                    // (JVM twin: `StreamableHttpHandler.legacyStatelessDispatch`).
-                    _ <- session.markInitialized
-                    _ <- session.setProtocolVersion(
-                      ModernHttpValidation.legacyRequestVersion(headerOf(req))
-                    )
-                    reply <- router.dispatch(session, message)
-                  yield (message, reply) match
-                    case (_: JsonRpcMessage.Invalid, Some(r)) =>
-                      jsonResponse(r.toJson, Map.empty, status = 400)
-                    case (_, Some(r)) => jsonResponse(r.toJson, Map.empty)
-                    case (_, None) => webResponse(202, "")
+                  ifHeadersAgree(router, req, message):
+                    for
+                      session <- Session.makeRequestScoped(
+                        "stateless",
+                        supportsTasks = false,
+                        clock = router.clock
+                      )
+                      // Legacy stateless compatibility mode starts ready without a handshake, so
+                      // the revision the reply is written for comes from the request's header
+                      // (JVM twin: `StreamableHttpHandler.legacyStatelessDispatch`).
+                      _ <- session.markInitialized
+                      _ <- session.setProtocolVersion(
+                        ModernHttpValidation.legacyRequestVersion(headerOf(req))
+                      )
+                      reply <- router.dispatch(session, message)
+                    yield (message, reply) match
+                      case (_: JsonRpcMessage.Invalid, Some(r)) =>
+                        jsonResponse(r.toJson, Map.empty, status = 400)
+                      case (_, Some(r)) => jsonResponse(r.toJson, Map.empty)
+                      case (_, None) => webResponse(202, "")
         }
       case other =>
         // Unreachable: `handleFetch` admits only POST on the stateless adapter.
@@ -567,33 +568,41 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                 if isModernRequest(req, message) then
                   modernPost(router, req, message, body.length, settings, clientKey, server)
                 else
-                  sessionIdHeader(req) match
-                    case Some(sid) =>
-                      store.get(sid) match
-                        case None =>
-                          ZIO.succeed(jsonRpcErrorResponse(404, s"Session not found: $sid"))
-                        case Some(session) =>
-                          session.touch *>
-                            respondStreamable(
-                              router,
-                              session,
-                              message,
-                              isNew = false,
-                              settings,
-                              req,
-                              server
+                  ifHeadersAgree(router, req, message):
+                    sessionIdHeader(req) match
+                      case Some(sid) =>
+                        SessionCaller.identify(settings, headerOf(req)).flatMap { caller =>
+                          store.get(sid).filter(caller.owns) match
+                            case None =>
+                              ZIO.succeed(jsonRpcErrorResponse(404, s"Session not found: $sid"))
+                            case Some(session) =>
+                              session.touch *>
+                                respondStreamable(
+                                  router,
+                                  session,
+                                  message,
+                                  isNew = false,
+                                  settings,
+                                  req,
+                                  server
+                                )
+                        }
+                      case None =>
+                        message match
+                          case rpc: JsonRpcMessage.Request if MessageLoop.isInitialize(rpc) =>
+                            SessionCaller.identify(settings, headerOf(req)).flatMap {
+                              case SessionCaller.Unknown =>
+                                ZIO.succeed(reject(SessionCaller.Refused))
+                              case caller =>
+                                mintSession(router, store, rpc, settings, clientKey, caller, req)
+                            }
+                          case _ =>
+                            ZIO.succeed(
+                              jsonRpcErrorResponse(
+                                400,
+                                s"$SessionIdHeader header is required (only initialize may open a session)"
+                              )
                             )
-                    case None =>
-                      message match
-                        case rpc: JsonRpcMessage.Request if MessageLoop.isInitialize(rpc) =>
-                          mintSession(router, store, rpc, settings, clientKey, req)
-                        case _ =>
-                          ZIO.succeed(
-                            jsonRpcErrorResponse(
-                              400,
-                              s"$SessionIdHeader header is required (only initialize may open a session)"
-                            )
-                          )
         }
 
       case "DELETE" =>
@@ -602,11 +611,13 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
         sessionIdHeader(req) match
           case None => ZIO.succeed(reject(HttpRequestGuards.SessionRequired))
           case Some(sid) =>
-            store.get(sid) match
-              case Some(session) =>
-                ZIO.succeed { store -= sid } *> session.terminate.as(webResponse(200, ""))
-              case None =>
-                ZIO.succeed(jsonRpcErrorResponse(404, s"Session not found: $sid"))
+            SessionCaller.identify(settings, headerOf(req)).flatMap { caller =>
+              store.get(sid).filter(caller.owns) match
+                case Some(session) =>
+                  ZIO.succeed { store -= sid } *> session.terminate.as(webResponse(200, ""))
+                case None =>
+                  ZIO.succeed(jsonRpcErrorResponse(404, s"Session not found: $sid"))
+            }
 
       case other =>
         // Unreachable: `handleFetch` admits only POST and DELETE. GET in particular is 405 there —
@@ -650,13 +661,20 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       message: JsonRpcMessage.Request,
       settings: McpServerSettings,
       peer: Option[String],
+      caller: SessionCaller,
       http: js.Dynamic
   ): ZIO[R, Throwable, js.Dynamic] =
     for
       sid <- randomId()
       // Bun has no standalone GET stream (405), so nothing would ever read this session's
       // out-of-request channel: it buffers nothing (see `Session.outboundCapacity`).
-      session <- Session.makeProtocolSession(sid, peer, outboundCapacity = 0, router.clock)
+      session <- Session.makeProtocolSession(
+        sid,
+        peer,
+        outboundCapacity = 0,
+        router.clock,
+        caller.principal
+      )
       // Anything the handler chain sends while it runs rides this reply, ahead of the result.
       sink <- ReplyChannel.make(settings.limits.maxOutboundMessages)
       dispatch <- session.runWithSink(sink)(router.dispatch(session, message)).fork
@@ -1138,6 +1156,23 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
   ): Option[HttpRequestGuards.Rejection] =
     HttpRequestGuards
       .postGate(headerOf(req), settings, requireSse = !settings.stateless, onLoopback)
+
+  /** Dispatch a legacy POST unless it carries a routing header that disagrees with its body (JVM
+    * twin: `StreamableHttpHandler.post`).
+    */
+  private def ifHeadersAgree[R](
+      router: McpRouter[R],
+      req: js.Dynamic,
+      message: JsonRpcMessage
+  )(dispatch: => ZIO[R, Throwable, js.Dynamic]): ZIO[R, Throwable, js.Dynamic] =
+    router.validateLegacyHttpHeaders(message, headerOf(req)) match
+      case Right(()) => dispatch
+      case Left(error) =>
+        val id = message match
+          case rpc: JsonRpcMessage.Request => Some(rpc.id)
+          case _ => None
+        val failure: JsonRpcMessage = JsonRpcMessage.Failure(id, error.toErrorObject)
+        ZIO.succeed(jsonResponse(failure.toJson, Map.empty, status = 400))
 
   /** The path of `req.url`, which is `http://<Host><target>` with the target already normalised by
     * Bun: dot segments are resolved (also written `%2e`), a backslash has become `/`, and the

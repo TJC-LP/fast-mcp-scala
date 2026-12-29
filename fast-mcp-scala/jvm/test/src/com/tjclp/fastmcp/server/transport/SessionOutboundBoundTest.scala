@@ -388,7 +388,7 @@ class SessionOutboundBoundTest extends AnyFunSuite with Matchers:
     // The JVM's standalone GET stream drains a legacy session's channel: bounded by the setting.
     // (The middle argument is the peer address the session store counts sessions by.)
     handler should include(
-      "Session.makeProtocolSession(id,req.clientKey,settings.limits.maxOutboundMessages,router.clock)"
+      "Session.makeProtocolSession(id,req.clientKey,settings.limits.maxOutboundMessages,router.clock,caller.principal)"
     )
 
     // Bun answers the standalone GET with 405, so no HTTP session there has a reader.
@@ -399,7 +399,7 @@ class SessionOutboundBoundTest extends AnyFunSuite with Matchers:
       """Session.makeRequestScoped("stateless",supportsTasks=false,clock=router.clock)"""
     )
     bun should include(
-      "Session.makeProtocolSession(sid,peer,outboundCapacity=0,router.clock)"
+      "Session.makeProtocolSession(sid,peer,outboundCapacity=0,router.clock,caller.principal)"
     )
 
     // stdio always has a reader (the drainer), on every platform.
