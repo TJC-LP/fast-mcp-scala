@@ -3,6 +3,7 @@ package server.transport
 
 import zio.*
 import zio.http.*
+import zio.http.netty.server.ServerEventLoopGroups
 import zio.http.netty.{ChannelType, NettyConfig}
 import zio.stream.*
 
@@ -12,6 +13,7 @@ import com.tjclp.fastmcp.server.transport.http.{
   HttpReply,
   HttpRequest,
   SseFrame,
+  StreamSlots,
   StreamableHttpHandler
 }
 
@@ -46,7 +48,7 @@ object JvmHttpBackend extends HttpTransportBackend:
             // The idle-session sweeper is forked here (scoped to the server's lifetime), NOT in
             // httpRoutes — tests drive httpRoutes directly and must not leak a sweeper fiber each.
             ZIO.scoped {
-              mcp.evictIdleSessions.forkScoped *> serve(routes(mcp, env), settings)
+              mcp.evictIdleSessions.forkScoped *> serve(routes(mcp, env, settings), settings)
             }
         }
       }
@@ -60,7 +62,9 @@ object JvmHttpBackend extends HttpTransportBackend:
       settings: McpServerSettings,
       env: ZEnvironment[R]
   ): UIO[Routes[Any, Response]] =
-    StreamableHttpHandler.make(router, settings, JvmTransportBackend.randomId()).map(routes(_, env))
+    StreamableHttpHandler
+      .make(router, settings, JvmTransportBackend.randomId())
+      .map(routes(_, env, settings))
 
   /** Netty channel type: `AUTO` (epoll/kqueue when available) on a normal JVM — today's zio-http
     * default — but `NIO` inside a GraalVM native image, where `AUTO`'s runtime transport probing
@@ -100,21 +104,75 @@ object JvmHttpBackend extends HttpTransportBackend:
       routes: Routes[Any, Response],
       settings: McpServerSettings
   ): ZIO[Any, Throwable, Unit] =
-    // Server.customized with NettyConfig.default is behavior-identical to Server.defaultWith
-    // (Server.live supplies NettyConfig.default internally); going through it is what lets the
-    // channel type be pinned.
     // `disableRequestStreaming(n)` installs netty's HttpObjectAggregator with `n` as its cap: bodies
     // above `maxRequestBodyBytes` (declared or chunked) are answered 413 on the wire before the
-    // handler runs. The first-party checks in `postGate` / `bodyTooLarge` give the same verdict on
+    // handler runs, and any other body is in memory before a gate judges the request.
+    // The first-party checks in `postGate` / `bodyTooLarge` give the same verdict on
     // paths with no aggregator in front (in-memory route tests).
     val config = Server.Config.default
       .binding(settings.host, settings.port)
       .disableRequestStreaming(settings.maxRequestBodyBytes)
     val netty = nettyConfigFor(resolveChannelType())
-    Server
-      .serve(routes)
-      .provideLayer((ZLayer.succeed(config) ++ ZLayer.succeed(netty)) >>> Server.customized)
-      .unit
+    val listener = ZLayer(ZIO.runtime[Any].map { runtime =>
+      NettyConnections.channelFactory(
+        netty.channelType,
+        settings.connections,
+        settings.maxRequestBodyBytes,
+        full = () =>
+          Unsafe.unsafe { implicit u =>
+            val _ = runtime.unsafe.fork(
+              ZIO.logWarning(
+                s"HTTP listener: ${NettyConnections.maxConnections(settings.connections)} connections " +
+                  "are open (connections.maxConnections); further clients wait. Not logged again."
+              )
+            )
+          }
+      )
+    })
+    ZIO
+      .scoped(run(routes, config))
+      .provideLayer(
+        ZLayer.make[Driver](
+          ZLayer.succeed(config),
+          ZLayer.succeed(netty),
+          ServerEventLoopGroups.live,
+          listener,
+          zio.http.netty.server.manual
+        )
+      )
+
+  /** `Server.serve`, whose layers cannot be given a listening channel, on the driver itself: the
+    * same log lines, and at the end of the scope the listener closes, then requests in flight get
+    * `gracefulShutdownTimeout`, then the event loops stop.
+    */
+  private def run(
+      routes: Routes[Any, Response],
+      config: Server.Config
+  ): ZIO[Driver & Scope, Throwable, Nothing] =
+    for
+      driver <- ZIO.service[Driver]
+      _ <- ZIO.logInfo("Starting the server...")
+      inFlight <- Ref.make(Option.empty[java.util.concurrent.atomic.LongAdder])
+      _ <- ZIO.addFinalizer(
+        inFlight.get
+          .map(_.fold(0L)(_.longValue))
+          .repeat(
+            Schedule
+              .identity[Long]
+              .zip(Schedule.elapsed)
+              .untilOutput((running, waited) =>
+                running == 0L || waited > config.gracefulShutdownTimeout
+              ) && Schedule.fixed(10.millis)
+          )
+      )
+      _ <- driver.addApp(routes, ZEnvironment.empty)
+      started <- driver.start
+        .tapErrorCause(cause => ZIO.logErrorCause("Failed to start server", cause))
+        .orDie
+      _ <- inFlight.set(Some(started.inFlightRequests))
+      _ <- ZIO.logInfo("Server started")
+      never <- ZIO.never
+    yield never
 
   // ---------------------------------------------------------------------------
   // zio-http adapter: ONE catch-all route that funnels every request into the shared handler
@@ -126,13 +184,33 @@ object JvmHttpBackend extends HttpTransportBackend:
 
   private def routes[R](
       mcp: StreamableHttpHandler[R],
-      env: ZEnvironment[R]
+      env: ZEnvironment[R],
+      settings: McpServerSettings
   ): Routes[Any, Response] =
+    val streams = new StreamSlots(settings, NettyConnections.maxConnections(settings.connections))
     Routes(
       Method.ANY / trailing -> Handler.scoped[Any](handler { (_: Path, request: Request) =>
-        guarded(mcp.handle(toRequest(request)).provideEnvironment(env).flatMap(respond))
+        guarded {
+          val req = toRequest(request)
+          holdingSlot(streams, req)(mcp.handle(req).provideEnvironment(env)).flatMap(respond)
+        }
       })
     )
+
+  /** `reply`, with one of its client's stream slots held until the request is over if it opens an
+    * event stream.
+    */
+  private def holdingSlot(streams: StreamSlots, req: HttpRequest)(
+      reply: UIO[HttpReply]
+  ): URIO[Scope, HttpReply] =
+    req.clientKey.filter(_ => streams.counts(req)) match
+      case None => reply
+      case Some(peer) =>
+        ZIO
+          .acquireRelease(ZIO.succeed(streams.acquire(peer)))(taken =>
+            ZIO.succeed(if taken then streams.release(peer))
+          )
+          .flatMap(taken => if taken then reply else ZIO.succeed(StreamSlots.Refused))
 
   /** Render a reply, tying a streamed one to the request it answers. zio-http gives every request a
     * `Scope` that it closes when the request is over — after the response body has been written, or
