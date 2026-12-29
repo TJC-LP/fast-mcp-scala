@@ -38,7 +38,12 @@ import com.tjclp.fastmcp.server.transport.http.SocketHttpServer
 @experimental(
   "HTTP on Scala Native is experimental: it is plaintext only, SIGTERM ends the process without draining requests, and it has not had long-running or fault-injection testing (see docs/transports.md, \"The socket backend\"). Compile with -experimental to use it."
 )
-object NativeHttpBackend extends SocketHttpBackend(NativeTransportBackend, trackFiberRoots = false):
+object NativeHttpBackend
+    extends SocketHttpBackend(
+      NativeTransportBackend,
+      trackFiberRoots = false,
+      keepAlive = NativeKeepAlive
+    ):
 
   /** A Scala Native HTTP backend with non-default limits — experimental like this object, and with
     * the fiber-roots registration off like it. This is the only way to configure the socket backend
@@ -53,9 +58,7 @@ object NativeHttpBackend extends SocketHttpBackend(NativeTransportBackend, track
   ): SocketHttpBackend =
     new SocketHttpBackend(
       NativeTransportBackend,
-      maxConnections = maxConnections,
+      SocketHttpBackend.limits(maxConnections, idleTimeout, requestReadTimeout, writeStallTimeout),
       trackFiberRoots = false,
-      idleTimeout = idleTimeout,
-      requestReadTimeout = requestReadTimeout,
-      writeStallTimeout = writeStallTimeout
+      keepAlive = NativeKeepAlive
     )

@@ -394,11 +394,66 @@ case class EventSettings(
   require(maxStreams >= 1, "events.maxStreams must be >= 1")
   require(maxStreamsPerClient >= 1, "events.maxStreamsPerClient must be >= 1")
 
+/** How long an HTTP connection may stay open without making progress, and how many there may be.
+  * They apply to every HTTP backend; a stream the server keeps quiet, or a handler that takes its
+  * time, is never cut by them. What each backend can enforce is listed in docs/transports.md,
+  * "Connection limits".
+  *
+  * A socket backend built with `JvmSocketHttpBackend.withSettings(...)` or
+  * `NativeHttpBackend.withSettings(...)` uses the four values given there instead.
+  *
+  * @param idleTimeout
+  *   a connection with no request on it is closed after this long. On Bun also the time a request
+  *   head may take, and at most 255 seconds.
+  * @param requestReadTimeout
+  *   the time a whole request may take to arrive, from its first byte, extended by one second for
+  *   every 4 KiB received: it bounds slowness, not size
+  * @param writeStallTimeout
+  *   a connection whose client takes nothing of a reply for this long is closed
+  * @param maxConnections
+  *   concurrent connections; more wait in the kernel's backlog. `None` is 256 on the socket
+  *   backend, which parks a thread per connection, and 4096 on zio-http, where a connection costs a
+  *   descriptor and buffers: room for the 1000 sessions, 1024 listeners and 1024 event streams the
+  *   other defaults admit. Bun offers no such limit: startup warns when it is set there.
+  * @param maxStreamsPerClient
+  *   event streams (a legacy GET stream, `subscriptions/listen`, `events/stream`) one peer address
+  *   may hold; one more is answered 503. `None` is three quarters of the connection ceiling, so
+  *   that one client cannot take all of it with streams that say nothing. Raise it when every
+  *   client arrives through one proxy. Not applied on Bun, which has no ceiling to protect.
+  */
+case class ConnectionSettings(
+    idleTimeout: java.time.Duration = java.time.Duration.ofSeconds(60),
+    requestReadTimeout: java.time.Duration = java.time.Duration.ofSeconds(60),
+    writeStallTimeout: java.time.Duration = java.time.Duration.ofSeconds(30),
+    maxConnections: Option[Int] = None,
+    maxStreamsPerClient: Option[Int] = None
+):
+  ConnectionSettings.requireTimeout("idleTimeout", idleTimeout)
+  ConnectionSettings.requireTimeout("requestReadTimeout", requestReadTimeout)
+  ConnectionSettings.requireTimeout("writeStallTimeout", writeStallTimeout)
+  require(maxConnections.forall(_ >= 1), "connections.maxConnections must be >= 1")
+  require(maxStreamsPerClient.forall(_ >= 1), "connections.maxStreamsPerClient must be >= 1")
+
+  /** [[maxStreamsPerClient]] under a ceiling of `connections`. */
+  private[fastmcp] def streamsPerClient(connections: Int): Int =
+    maxStreamsPerClient.getOrElse(math.max(1, connections - math.max(1, connections / 4)))
+
+object ConnectionSettings:
+
+  // Compared in seconds, which cannot overflow; the backends count in `Int` milliseconds.
+  private def requireTimeout(name: String, timeout: java.time.Duration): Unit =
+    require(
+      timeout.compareTo(java.time.Duration.ofMillis(1)) >= 0 &&
+        timeout.getSeconds < Int.MaxValue / 1000L,
+      s"connections.$name must be between 1 millisecond and 2147482 seconds"
+    )
+
 /** Settings for an MCP server. HTTP-specific fields (`host`, `port`, `httpEndpoint`, `stateless`,
   * `keepAliveInterval`, `sessionIdleTimeout`, `disallowDelete`, `allowedHosts`, `allowedOrigins`,
   * `maxRequestBodyBytes`, `maxSessions`, `contextHeaders`, `dnsRebindingProtection`,
-  * `sseRetryInterval`, `httpRoutes`) are ignored under stdio transports; `stdioDrainTimeout`
-  * applies to stdio only. `limits`, `tasks` and `validateToolInput` apply on every transport.
+  * `sseRetryInterval`, `httpRoutes`, `connections`) are ignored under stdio transports;
+  * `stdioDrainTimeout` applies to stdio only. `limits`, `tasks` and `validateToolInput` apply on
+  * every transport.
   */
 case class McpServerSettings(
     // Spec: HTTP servers SHOULD bind to localhost by default (DNS-rebinding surface). Deployments
@@ -421,10 +476,8 @@ case class McpServerSettings(
     // request-scoped SSE response regardless of this flag. For older versions, true disables the
     // protocol session store; false preserves the initialize/session/GET/DELETE adapter.
     stateless: Boolean = false,
-    // SSE heartbeat period. Also the only thing that makes the OS probe a GET peer that vanished
-    // without closing its connection (a socket is probed only when written to; the OS then gives
-    // up after its own retransmission budget) — zio-http 3.11.4 exposes no accepted-socket option
-    // (only TCP_NODELAY is set on accepted channels), so the server sets no TCP keepalive itself.
+    // SSE heartbeat period, for proxies that close quiet connections. A client that vanished without
+    // closing its connection is found without it (docs/transports.md, "Connection limits").
     keepAliveInterval: Option[java.time.Duration] = None,
     // Streamable HTTP only: evict sessions idle longer than this (no POST/GET/DELETE activity).
     // Sessions with a live GET stream are exempt from the periodic sweep, but at the `maxSessions`
@@ -570,7 +623,10 @@ case class McpServerSettings(
     changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings(),
     // Optional io.modelcontextprotocol/events extension: heartbeats and caps of push streams, and
     // `listChanged`. Event types are registered with `McpServer.event`. See [[EventSettings]].
-    events: EventSettings = EventSettings()
+    events: EventSettings = EventSettings(),
+    // HTTP only: idle, request-read and stalled-write timeouts, and the connection ceiling. See
+    // [[ConnectionSettings]].
+    connections: ConnectionSettings = ConnectionSettings()
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger
@@ -595,8 +651,8 @@ case class McpServerSettings(
   private[fastmcp] lazy val hostGuardPolicy: transport.HostGuard.Policy =
     transport.HostGuard.policy(this)
 
-  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events`, which takes
-  // its default.
+  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events` and
+  // `connections`, which take their defaults.
   private[fastmcp] def this(
       host: String,
       port: Int,
@@ -650,10 +706,12 @@ case class McpServerSettings(
       sseRetryInterval,
       httpRoutes,
       changeNotifications,
-      events = EventSettings()
+      events = EventSettings(),
+      connections = ConnectionSettings()
     )
 
-  // Binary compatibility with 1.3.0: the 25-field `copy`. `events` keeps its value.
+  // Binary compatibility with 1.3.0: the 25-field `copy`. Later fields keep their
+  // values.
   private[fastmcp] def copy(
       host: String,
       port: Int,
@@ -707,7 +765,8 @@ case class McpServerSettings(
       sseRetryInterval,
       httpRoutes,
       changeNotifications,
-      events = events
+      events = events,
+      connections = connections
     )
 
   // Binary compatibility with 1.1.0 to 1.2.0: the 24-field constructor, from before

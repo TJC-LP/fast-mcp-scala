@@ -23,8 +23,13 @@ import com.tjclp.fastmcp.server.router.McpRouter
   *     `Left`, then log each `HttpRequestGuards.startupWarnings(settings)` entry at WARN (a
   *     non-loopback bind address with no Host/Origin allow-list);
   *   - bound the request body at `settings.maxRequestBodyBytes` in the platform server AND apply
-  *     `postGate` (403 → 415 → 413 → 406) before reading the body or touching session state, then
-  *     `bodyTooLarge` before `MessageLoop.parseFrame`;
+  *     `postGate` (403 → 415 → 413 → 406) before touching session state, then `bodyTooLarge` before
+  *     `MessageLoop.parseFrame`. A backend judges the request head before it reads the body when
+  *     its platform lets it (the socket server and Bun do; zio-http has collected the body by
+  *     then);
+  *   - bound a connection that makes no progress by `settings.connections`, never one that waits
+  *     for the server, and stop a request's handler when its client leaves, whatever path it runs
+  *     on;
   *   - match the endpoint with `pathMatches` (exact; anything else is an empty 404), and put every
   *     request that is not a POST through `nonPostGate`: the Host/Origin guard first — it is on by
   *     default for a loopback bind address (see [[HostGuard]]), so a backend must never skip it

@@ -114,6 +114,7 @@ export macros.RegistrationMacro.*
 export server.{
   ChangeNotificationSettings,
   CompletionHandler,
+  ConnectionSettings,
   EventSettings,
   Http,
   HttpRoute,

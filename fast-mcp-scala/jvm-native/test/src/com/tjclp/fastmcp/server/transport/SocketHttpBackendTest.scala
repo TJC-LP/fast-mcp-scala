@@ -94,6 +94,10 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
   private def runUnsafe[A](effect: ZIO[Any, Throwable, A]): A =
     Unsafe.unsafe(implicit u => Runtime.default.unsafe.run(effect).getOrThrowFiberFailure())
 
+  /** A backend with limits of its own, as `withSettings` builds one. */
+  private def backendWith(limits: ConnectionSettings): SocketHttpBackend =
+    new SocketHttpBackend(summon[TransportBackend], Some(limits))
+
   /** Start the socket backend on a free port for the duration of `body`, then tear it down. */
   private def withServer[A](
       settings: McpServerSettings = baseSettings,
@@ -1323,10 +1327,8 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
 
   test("a client that stops reading a reply is disconnected, which frees its connection slot") {
     // One slot only: while the stalled client holds it, nobody else can be served.
-    val backend = new SocketHttpBackend(
-      summon[TransportBackend],
-      maxConnections = 1,
-      writeStallTimeout = 500.millis
+    val backend = backendWith(
+      ConnectionSettings(maxConnections = Some(1), writeStallTimeout = 500.millis)
     )
     withServer(baseSettings.copy(stateless = true), backend) { port =>
       val stalled = new RawClient(port, readTimeoutMs = 30_000)
@@ -1353,7 +1355,7 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
     // download takes about three times the stall timeout, but bytes keep flowing. (The timeout
     // is 2 s rather than something tighter because progress on the wire is lumpy: a receiver
     // only reopens its TCP window after it has drained a good part of its buffer.)
-    val backend = new SocketHttpBackend(summon[TransportBackend], writeStallTimeout = 2.seconds)
+    val backend = backendWith(ConnectionSettings(writeStallTimeout = 2.seconds))
     withServer(baseSettings.copy(stateless = true), backend) { port =>
       val client = new RawClient(port, readTimeoutMs = 60_000)
       val bigFrame =
@@ -1399,7 +1401,7 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
 
   test("a client that sends only blank lines cannot outlast the request-read deadline") {
     val backend =
-      new SocketHttpBackend(summon[TransportBackend], requestReadTimeout = 400.millis)
+      backendWith(ConnectionSettings(requestReadTimeout = 400.millis))
     withServer(backend = backend) { port =>
       val client = new RawClient(port)
       // Each CRLF is ignorable and arrives well inside the per-read timeout; without a clock on
@@ -1460,7 +1462,7 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
     // Blank lines at ~80 KiB/s earn time like any other bytes, but the credit is capped at what a
     // full head plus a full body could earn: here 0.4 s + (8 KiB + 4 KiB) / 4 KiB/s = 3.4 s.
     val backend =
-      new SocketHttpBackend(summon[TransportBackend], requestReadTimeout = 400.millis)
+      backendWith(ConnectionSettings(requestReadTimeout = 400.millis))
     withServer(baseSettings.copy(maxRequestBodyBytes = 4 * 1024), backend) { port =>
       val client = new RawClient(port, readTimeoutMs = 40_000)
       val filler = "\r\n" * (4 * 1024)
@@ -1483,7 +1485,7 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
     // 48 KiB in 8 KiB pieces 150 ms apart: about 0.9 s in all, more than twice the 400 ms
     // allowance, but at ~53 KiB/s — far above the 4 KiB/s floor — every piece extends the deadline.
     val backend =
-      new SocketHttpBackend(summon[TransportBackend], requestReadTimeout = 400.millis)
+      backendWith(ConnectionSettings(requestReadTimeout = 400.millis))
     withServer(baseSettings.copy(stateless = true), backend) { port =>
       val client = new RawClient(port)
       val pad = "x" * (48 * 1024 - 100)
@@ -1509,7 +1511,7 @@ class SocketHttpBackendTest extends AnyFunSuite with Matchers:
 
   test("a request dribbled in past the request-read deadline is answered 408") {
     val backend =
-      new SocketHttpBackend(summon[TransportBackend], requestReadTimeout = 400.millis)
+      backendWith(ConnectionSettings(requestReadTimeout = 400.millis))
     withServer(backend = backend) { port =>
       val client = new RawClient(port)
       // Each fragment arrives well inside the 60 s per-read timeout; only the whole-request

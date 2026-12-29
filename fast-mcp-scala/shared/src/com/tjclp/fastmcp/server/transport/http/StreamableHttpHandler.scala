@@ -158,9 +158,9 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     * and dispatch in its context. A *request* gets an SSE response streaming the notifications and
     * sub-requests it emits followed by its final reply; notifications / client responses get `202`.
     *
-    * The header gates run first, on headers only — before the body is read or any session state is
-    * touched: 403 Host/Origin → 415 unless `Content-Type` is `application/json` → 413 when the
-    * declared `Content-Length` exceeds `maxRequestBodyBytes` → 406 unless `Accept` allows
+    * The header gates run first, on headers only — before the body is asked for or any session
+    * state is touched: 403 Host/Origin → 415 unless `Content-Type` is `application/json` → 413 when
+    * the declared `Content-Length` exceeds `maxRequestBodyBytes` → 406 unless `Accept` allows
     * `application/json` (and `text/event-stream` too on the streamable transport).
     *
     * Note the gate does NOT check `mcp-protocol-version`: on POST the version travels in the
