@@ -6,7 +6,9 @@ import scala.quoted.*
 import zio.json.*
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.core.{EmbeddedSchema, McpDecodeContext}
 import com.tjclp.fastmcp.runtime.RefResolver
+import com.tjclp.fastmcp.server.McpServerCore
 
 /** Metadata extracted from @Param annotations */
 case class ParamMetadata(
@@ -294,7 +296,13 @@ private[macros] object MacroUtils:
           s"@Param(schema) is not valid JSON: $error. The literal replaces the parameter's " +
             s"derived JSON Schema, so it must be a JSON object such as $example."
         )
-      case Right(_: Json.Obj) | Right(_: Json.Bool) => None
+      case Right(schema: Json.Obj) =>
+        EmbeddedSchema.dangling(schema).headOption.map { reference =>
+          s"@Param(schema) has a $$ref to '$reference', which is not in the fragment. A local " +
+            "reference points into the fragment it is written in, not into the tool's schema: " +
+            "write the definition into the fragment."
+        }
+      case Right(_: Json.Bool) => None
       case Right(other) =>
         val kind = other match
           case _: Json.Str => "a JSON string"
@@ -396,6 +404,18 @@ private[macros] object MacroUtils:
       case Right(Json.Obj(fields)) => fields.toMap
       case other =>
         throw new IllegalStateException(s"A meta literal is not a JSON object: $literal ($other)")
+
+  // Called by expanded code: the schema and server internals below are package-private, which code
+  // outside this package reaches through here.
+
+  /** See [[EmbeddedSchema.mark]]. */
+  def embeddedSchema(document: Json): Json = EmbeddedSchema.mark(document)
+
+  /** See [[EmbeddedSchema.resolve]]. */
+  def completeSchema(schema: Json): Json = EmbeddedSchema.resolve(schema)
+
+  /** What an annotated handler decodes its arguments with: the server's own limits. */
+  def decodeContextOf(server: McpServerCore[?]): McpDecodeContext = server.annotatedDecodeContext
 
   /** The description a Scaladoc comment contributes when `description` is not written on the
     * annotation: its first paragraph as one line of text. `raw` is the comment as the compiler
@@ -840,6 +860,8 @@ private[macros] object MacroUtils:
     *   - required: Updates top-level "required" array
     *   - schema: Replaces the derived property with the custom schema, keeping the description and
     *     examples above unless the custom schema states its own
+    *
+    * The result is a complete schema: the local references of embedded fragments are resolved.
     */
   def injectParamMetadata(schemaJson: Json, metadataMap: Map[String, ParamMetadata]): Json =
     if metadataMap.isEmpty then schemaJson
@@ -860,13 +882,18 @@ private[macros] object MacroUtils:
                 fieldName -> updatedField
               })
             }
-          withPropertiesAndRequired(schemaObject, updatedProperties, updatedRequired)
+          EmbeddedSchema.resolve(
+            withPropertiesAndRequired(schemaObject, updatedProperties, updatedRequired)
+          )
         case None => schemaJson
 
   /** Recursively injects `@Param` metadata collected from typed request fields into an already
-    * generated JSON schema.
+    * generated JSON schema. Called by code that 1.0.0 to 1.3.0 expanded.
     */
   def injectSchemaMetadata(schemaJson: Json, metadataNode: SchemaMetadataNode): Json =
+    EmbeddedSchema.resolve(injectMetadataNode(schemaJson, metadataNode))
+
+  private def injectMetadataNode(schemaJson: Json, metadataNode: SchemaMetadataNode): Json =
     val withOwnMetadata = metadataNode.metadata.fold(schemaJson)(applyMetadata(schemaJson, _))
 
     if metadataNode.metadata.exists(_.schema.isDefined) then withOwnMetadata
@@ -883,7 +910,7 @@ private[macros] object MacroUtils:
       anyOfBranches match
         case Some(branches) if metadataNode.properties.nonEmpty || metadataNode.items.isDefined =>
           val structuralNode = metadataNode.copy(metadata = None)
-          val updated = branches.map(branch => injectSchemaMetadata(branch, structuralNode))
+          val updated = branches.map(branch => injectMetadataNode(branch, structuralNode))
           replaceField(
             withOwnMetadata.asObject.getOrElse(Json.Obj()),
             "anyOf",
@@ -899,7 +926,7 @@ private[macros] object MacroUtils:
       case (Some(itemNode), Some(schemaObject)) =>
         schemaObject.get("items") match
           case Some(items) =>
-            replaceField(schemaObject, "items", injectSchemaMetadata(items, itemNode))
+            replaceField(schemaObject, "items", injectMetadataNode(items, itemNode))
           case None => withOwnMetadata
       case _ => withOwnMetadata
 
@@ -917,7 +944,7 @@ private[macros] object MacroUtils:
             }
             val updatedProperties = Json.Obj(properties.fields.map { case (fieldName, fieldJson) =>
               val updatedField = metadataNode.properties.get(fieldName) match
-                case Some(childNode) => injectSchemaMetadata(fieldJson, childNode)
+                case Some(childNode) => injectMetadataNode(fieldJson, childNode)
                 case None => fieldJson
               fieldName -> updatedField
             })
@@ -937,14 +964,21 @@ private[macros] object MacroUtils:
     * `description` / `examples` (C2.19): what the fragment says wins, and a fragment that is not an
     * object (`true` / `false`) is left as it is. An empty description adds nothing.
     *
+    * A fragment on a number that does not say which JSON types it admits keeps the derived `type`
+    * ([[keepNumericTypes]]). Its local references are left for `EmbeddedSchema.resolve`, which the
+    * caller applies to the complete schema.
+    *
     * A fragment that is not JSON cannot come out of a 1.1.0 expansion (`parseSchemaLiteral` aborts
     * on it). A jar expanded by 1.0.x may still carry one; it keeps the 1.0.x outcome, the derived
     * property, so that such a jar starts as it did.
     */
-  private def applyMetadata(schemaJson: Json, metadata: ParamMetadata): Json =
+  def applyMetadata(schemaJson: Json, metadata: ParamMetadata): Json =
     def examplesJson: Json = Json.Arr(metadata.examples.map(Json.Str(_))*)
     metadata.schema.flatMap(_.fromJson[Json].toOption) match
-      case Some(fragment: Json.Obj) =>
+      case Some(literal: Json.Obj) =>
+        val fragment = EmbeddedSchema.mark(keepNumericTypes(literal, schemaJson, literal)) match
+          case marked: Json.Obj => marked
+          case _ => literal
         val withDescription = metadata.description.filter(_.trim.nonEmpty) match
           case Some(description) if !fragment.contains("description") =>
             Json.Obj(fragment.fields :+ ("description" -> Json.Str(description)))
@@ -960,6 +994,101 @@ private[macros] object MacroUtils:
         }
         if metadata.examples.nonEmpty then replaceField(withDescription, "examples", examplesJson)
         else withDescription
+
+  /** `fragment` with the derived JSON type wherever it describes a number and names no type.
+    *
+    * A fragment replaces the derived property, and `{"minimum": 1}` alone admits every string. The
+    * decoders of numbers read a number from a string, so the bound could be passed by. Other types
+    * need nothing: their decoders do not convert.
+    *
+    * `derived` is what the fragment replaces. It is followed into `items`, `additionalProperties`
+    * and `properties`, where a fragment on a collection, a map or a case class bounds the numbers
+    * inside. `document` is the whole fragment, for its references.
+    */
+  private def keepNumericTypes(fragment: Json, derived: Json, document: Json): Json =
+    (fragment, derived) match
+      case (own: Json.Obj, replaced: Json.Obj) =>
+        val typed = numericType(replaced).fold(own)(addType(own, _, document))
+        val inside = present(replaced)
+        Json.Obj(typed.fields.map { (key, value) =>
+          val kept = (key, value) match
+            case ("items" | "additionalProperties", member) =>
+              inside.get(key).fold(member)(keepNumericTypes(member, _, document))
+            case ("prefixItems", Json.Arr(members)) =>
+              inside
+                .get("items")
+                .fold(value)(d => Json.Arr(members.map(keepNumericTypes(_, d, document))))
+            case ("properties", Json.Obj(members)) =>
+              val properties = inside.get("properties").flatMap(_.asObject).getOrElse(Json.Obj())
+              Json.Obj(members.map { (name, member) =>
+                name -> properties.get(name).fold(member)(keepNumericTypes(member, _, document))
+              })
+            case _ => value
+          key -> kept
+        })
+      case _ => fragment
+
+  /** The schema of the value in `anyOf [X, {"type": "null"}]`, the derived form of an `Option`. */
+  private def present(derived: Json.Obj): Json.Obj =
+    optionalOf(derived).getOrElse(derived)
+
+  private def optionalOf(derived: Json.Obj): Option[Json.Obj] =
+    derived.get("anyOf").flatMap(_.asArray).map(_.toList).collect {
+      case List(value: Json.Obj, Json.Obj(nullType))
+          if nullType.toList == List("type" -> Json.Str("null")) =>
+        value
+    }
+
+  /** The `type` of a derived number: `"integer"`, `"number"`, or either with `"null"`. */
+  private def numericType(derived: Json.Obj): Option[Json] =
+    optionalOf(derived) match
+      case Some(value) =>
+        numericType(value).map {
+          case Json.Arr(types) => Json.Arr((types :+ Json.Str("null")).distinct)
+          case one => Json.Arr(one, Json.Str("null"))
+        }
+      case None => derived.get("type").filter(isNumeric)
+
+  private def isNumeric(kind: Json): Boolean =
+    kind match
+      case Json.Str(name) => name == "integer" || name == "number"
+      case Json.Arr(kinds) =>
+        kinds.exists(isNumeric) && kinds.forall(k => isNumeric(k) || k == Json.Str("null"))
+      case _ => false
+
+  /** `schema` restricted to `kind`, unless it says itself which types it admits: through `type`,
+    * the values of `enum` / `const`, or a subschema that does. In an `anyOf` where one alternative
+    * does (a string on purpose, say), the others get the type.
+    */
+  private def addType(schema: Json.Obj, kind: Json, document: Json): Json.Obj =
+    if !statesType(schema, document, Set.empty) then Json.Obj(("type" -> kind) +: schema.fields)
+    else
+      schema.get("anyOf").flatMap(_.asArray) match
+        case Some(alternatives) if !schema.contains("type") =>
+          replaceField(
+            schema,
+            "anyOf",
+            Json.Arr(alternatives.map {
+              case alternative: Json.Obj => addType(alternative, kind, document)
+              case other => other
+            })
+          )
+        case _ => schema
+
+  private def statesType(schema: Json, document: Json, followed: Set[String]): Boolean =
+    schema match
+      case obj: Json.Obj =>
+        obj.fields.exists {
+          case ("type" | "enum" | "const", _) => true
+          case ("allOf" | "anyOf" | "oneOf", Json.Arr(schemas)) =>
+            schemas.exists(statesType(_, document, followed))
+          case ("$ref", Json.Str(reference)) if !followed(reference) =>
+            EmbeddedSchema
+              .locate(document, reference)
+              .exists(statesType(_, document, followed + reference))
+          case _ => false
+        }
+      case _ => false
 
   private def stringArrayField(json: Json, name: String): List[String] =
     json.asObject
