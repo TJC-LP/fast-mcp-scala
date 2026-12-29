@@ -160,7 +160,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
             '{ (params: Map[String, String]) =>
               ZIO.attempt {
                 val anyResult = MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any](params.asInstanceOf[Map[String, Any]])
                 $coerceBody(anyResult)
               }
@@ -170,7 +170,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any](params.asInstanceOf[Map[String, Any]])
                     .asInstanceOf[ZIO[rMethod, Any, Any]]
                     .mapError {
@@ -185,7 +185,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   val result = MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any](params.asInstanceOf[Map[String, Any]])
                     .asInstanceOf[scala.util.Try[Any]]
                   ZIO.fromTry(result)
@@ -197,7 +197,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   val result = MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any](params.asInstanceOf[Map[String, Any]])
                     .asInstanceOf[Either[Throwable, Any]]
                   ZIO.fromEither(result)
@@ -210,7 +210,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
             '{ () =>
               ZIO.attempt {
                 val anyResult = MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any](Map.empty)
                 $coerceBody(anyResult)
               }
@@ -220,7 +220,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any](Map.empty)
                     .asInstanceOf[ZIO[rMethod, Any, Any]]
                     .mapError {
@@ -235,7 +235,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   val result = MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any](Map.empty)
                     .asInstanceOf[scala.util.Try[Any]]
                   ZIO.fromTry(result)
@@ -247,7 +247,7 @@ private[macros] object ResourceProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   val result = MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any](Map.empty)
                     .asInstanceOf[Either[Throwable, Any]]
                   ZIO.fromEither(result)

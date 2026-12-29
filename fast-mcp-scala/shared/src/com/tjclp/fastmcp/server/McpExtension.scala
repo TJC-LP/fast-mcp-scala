@@ -82,8 +82,8 @@ final class McpExtension[-R] private (
 
   /** Add a request method. `params` is decoded into `P` (an absent `params` decodes as `{}`; a
     * failure is `-32602`), the handler's result is encoded with `JsonEncoder[A]` and completed like
-    * every result of the protocol revision in use. A failure is mapped like a tool handler's: an
-    * [[com.tjclp.fastmcp.jsonrpc.McpError]] is sent as it is.
+    * every result of the protocol revision in use. An [[com.tjclp.fastmcp.jsonrpc.McpError]] it
+    * fails with is sent as it is; any other failure is logged, and the client gets a fixed text.
     *
     * Throws `IllegalArgumentException` for a name that is empty, contains anything but visible
     * ASCII, is in a reserved namespace (`notifications/`, `rpc.`) or is already a method of this

@@ -51,7 +51,9 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
     sseRetryInterval = Some(java.time.Duration.ofSeconds(3)),
     httpRoutes = List(HttpRoute.get("/health")(_ => ZIO.succeed(HttpRouteResponse.text("ok")))),
     changeNotifications = ChangeNotificationSettings.all,
-    events = EventSettings(listChanged = true)
+    events = EventSettings(listChanged = true),
+    acknowledgedUnenforcedSchemas = Set("kept"),
+    maskToolErrors = true
   )
 
   private val tasksWithNewFields = TaskSettings(
@@ -414,7 +416,8 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
   )
 
   private val shapes = List(
-    // 1.3.0 added `changeNotifications`, before `events`.
+    // 1.3.0 added `changeNotifications`, before `events` and
+    // `maskToolErrors`.
     Shape(
       "1.3.0",
       classOf[McpServerSettings],
@@ -814,6 +817,31 @@ class BinaryCompatibilityTest extends AnyFunSuite with Matchers:
       LimitSettings(),
       None,
       SkillSettings()
+    )
+    built shouldBe a[Builtins[?]]
+  }
+
+  test("Builtins: the 16-parameter constructor of 1.3.0") {
+    val built = publicConstructor(
+      classOf[Builtins[?]],
+      builtins12 ++ List(option, classOf[SkillSettings], option, option)
+    ).newInstance(
+      Implementation(name = "n", version = "v"),
+      None,
+      ServerCapabilities(),
+      ServerCapabilities(),
+      new ToolManager[Any](),
+      new PromptManager[Any](),
+      new ResourceManager[Any](),
+      Boolean.box(false),
+      Boolean.box(false),
+      None,
+      ServerHooks.noop[Any],
+      LimitSettings(),
+      None,
+      SkillSettings(),
+      None,
+      None
     )
     built shouldBe a[Builtins[?]]
   }

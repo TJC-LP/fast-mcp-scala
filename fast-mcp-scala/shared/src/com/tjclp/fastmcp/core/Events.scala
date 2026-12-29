@@ -284,7 +284,7 @@ final class McpEvent[Args, Payload, -R] private (
     *
     * When the caller is authenticated, both must check that it may subscribe with these arguments
     * and fail with `McpError.forbidden` otherwise; on a later poll the same error ends the
-    * subscription. Any other failure is mapped like a tool handler's.
+    * subscription. Any other failure is logged, and the client gets a fixed text.
     */
   def poll[R1, R2](
       start: (Args, McpContext) => ZIO[R1, Throwable, String]
@@ -384,9 +384,15 @@ final class McpEvent[Args, Payload, -R] private (
         pollSource.map(_ => new McpEvent.PushSource.Polling(every))
     }
 
+  private lazy val validator = JsonSchemaValidator.compile(inputSchema)
+
   private def decode(arguments: Json.Obj, context: McpDecodeContext): Task[Args] =
     ZIO
-      .attempt(McpServerCore.decodeArguments(decoder, name, arguments.fields.toMap, context))
+      .attempt {
+        // The request was validated (`EventRegistry.resolve`); see `judgeRounding`.
+        val checked = validator.judgeRounding(arguments, identity)
+        McpServerCore.decodeArguments(decoder, name, checked, context)
+      }
       .mapError(McpEvent.argumentError(name, _))
 
   private def encoded(event: EventOccurrence[Payload]): Task[EventOccurrence[Json.Obj]] =
@@ -548,6 +554,6 @@ object McpEvent:
       case e: McpError => e
       case other =>
         McpError.invalidParams(
-          s"Invalid arguments for event '$event': " +
-            Option(other.getMessage).getOrElse(other.getClass.getSimpleName)
+          s"Invalid arguments for event '$event'" +
+            (if McpError.isForClient(other) then s": ${other.getMessage}" else "")
         )

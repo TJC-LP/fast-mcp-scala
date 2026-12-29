@@ -129,7 +129,11 @@ contract can instead start as a request and hand off later: see
 
 A tool asks its client for input the same way inside a task as outside one: `McpContext.elicit`,
 `createMessage`, `listRoots` or `sendRequest`. Outside a task the call ends the request with an
-`input_required` result and the client retries the request with `inputResponses` (MRTR). Inside a
+`input_required` result and the client retries the request with `inputResponses` (MRTR). Either way
+the answer to `elicit` is checked before the tool gets it: `action` must be `accept`, `decline` or
+`cancel`, and accepted content must conform to `requestedSchema`, within the keywords the server
+[enforces](./custom-types.md#what-the-server-enforces). Otherwise the call fails, and with it the
+task. Inside a
 2026-07-28 task there is no reply left to give, so the task waits instead:
 
 1. The task's status becomes `input_required`. `tasks/get` returns `inputRequests`: every request

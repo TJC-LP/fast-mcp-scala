@@ -9,7 +9,13 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError}
-import com.tjclp.fastmcp.server.{EventSettings, McpContext, McpServerSettings, ServerClock}
+import com.tjclp.fastmcp.server.{
+  EventSettings,
+  HandlerFailure,
+  McpContext,
+  McpServerSettings,
+  ServerClock
+}
 
 /** `events/stream`: push delivery of the Events extension. One request is one subscription; its
   * handler lives as long as the stream does and is the only fiber that writes to it.
@@ -57,11 +63,12 @@ private[fastmcp] final class EventStreams[R](
         case Right(_) =>
           ZIO.scoped[R] {
             // Out of the request's reply stream: that carries this subscription's messages only.
-            session
-              .runWithoutSink(
-                feeds.open(event, source, request.arguments, request.cursor, floor, context)
+            HandlerFailure
+              .forReply(s"The source of event '${event.name}'")(
+                session.runWithoutSink(
+                  feeds.open(event, source, request.arguments, request.cursor, floor, context)
+                )
               )
-              .mapError(McpError.fromThrowable)
               .flatMap(feed =>
                 new Delivery(
                   session,
@@ -152,7 +159,7 @@ private[fastmcp] final class EventStreams[R](
               val method =
                 if endsSubscription(error) then McpEvents.NotificationTerminated
                 else McpEvents.NotificationError
-              send(failure(method, error)) *> closed
+              report(method, error) *> closed
         // Nothing more can be read, and no reply is owed.
         case Wake.InputClosed => ZIO.interrupt
       }
@@ -163,7 +170,7 @@ private[fastmcp] final class EventStreams[R](
         case EventUpdate.Position(cursor) => ZIO.some(state.at(Some(cursor)))
         case EventUpdate.Gap(cursor) => gap(state.at(Some(cursor)))
         case EventUpdate.Problem(error) =>
-          send(failure(McpEvents.NotificationError, error)).map(Option.when(_)(state))
+          report(McpEvents.NotificationError, error).map(Option.when(_)(state))
         case EventUpdate.Event(event) =>
           val next = state.at(event.cursor)
           if floor.exists(event.timestamp.isBefore(_)) then gap(next)
@@ -231,6 +238,10 @@ private[fastmcp] final class EventStreams[R](
           "_meta" -> Json.Obj(Chunk.fromIterable(own))
         ))*
       )
+
+    /** Tell the client that the source failed, and the log why. */
+    private def report(method: String, error: Throwable): UIO[Boolean] =
+      HandlerFailure.log(s"The source of event '$name'", error) *> send(failure(method, error))
 
     private def failure(method: String, error: Throwable): JsonRpcMessage =
       val reported = wireError(error).toErrorObject

@@ -124,16 +124,21 @@ class PromptManager[R] extends Manager[PromptDefinition]:
         ) match
           case Some(error) => error
           case None =>
-            handler(arguments, context).mapError {
-              // McpErrors pass through untouched — the MRTR input_required sentinel in
-              // particular must reach the router intact to become an InputRequiredResult.
-              case m: McpError => m
-              // Keep the cause's message: a `-32603` that only says "Error rendering prompt"
-              // leaves the client (and the operator) with nothing to act on (D1.29).
-              case e =>
-                val cause = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-                new PromptExecutionError(s"Error rendering prompt '$name': $cause", Some(e))
-            }
+            HandlerFailure
+              .guarded(handler(arguments, context))
+              .tapError(HandlerFailure.log(s"Prompt '$name'", _))
+              .mapError {
+                // McpErrors pass through untouched — the MRTR input_required sentinel in
+                // particular must reach the router intact to become an InputRequiredResult.
+                case m: McpError => m
+                // An argument that could not be decoded: the client can act on the reason.
+                case e if McpError.isForClient(e) =>
+                  new PromptExecutionError(
+                    s"Error rendering prompt '$name': ${e.getMessage}",
+                    Some(e)
+                  )
+                case e => new PromptExecutionError(s"Error rendering prompt '$name'", Some(e))
+              }
 
       case None =>
         ZIO.fail(new PromptNotFoundError(s"Prompt '$name' not found"))
@@ -173,6 +178,8 @@ class PromptRegistrationError(message: String, cause: Option[Throwable] = None)
 
 class PromptExecutionError(message: String, cause: Option[Throwable] = None)
     extends PromptError(message, cause)
+    with McpErrorCarrier:
+  def toMcpError: McpError = McpError.internalError(message)
 
 class PromptArgumentError(message: String) extends PromptError(message) with McpErrorCarrier:
   // Missing/invalid prompt arguments are a request problem (-32602).

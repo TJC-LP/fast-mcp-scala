@@ -7,7 +7,13 @@ import zio.json.ast.Json
 import com.tjclp.fastmcp.core.{Protocol, SetLevelRequestParams, Tasks}
 import com.tjclp.fastmcp.core.wire.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError}
-import com.tjclp.fastmcp.server.{CompletionHandler, LimitSettings, McpContext, SkillSettings}
+import com.tjclp.fastmcp.server.{
+  CompletionHandler,
+  HandlerFailure,
+  LimitSettings,
+  McpContext,
+  SkillSettings
+}
 import com.tjclp.fastmcp.server.manager.{
   PromptManager,
   ResourceManager,
@@ -49,8 +55,49 @@ final class Builtins[R](
     /** The `tasks/get` view of a 2026-07-28 task, for `notifications/tasks` on a
       * `subscriptions/listen` stream; `None` when tasks are off.
       */
-    taskSnapshot: Option[String => UIO[Option[Json]]] = None
+    taskSnapshot: Option[String => UIO[Option[Json]]] = None,
+    /** `McpServerSettings.maskToolErrors`. */
+    maskToolErrors: Boolean = false
 ):
+
+  // Binary compatibility with 1.3.0: the 16-parameter constructor, from before `maskToolErrors`.
+  private[fastmcp] def this(
+      serverInfo: Implementation,
+      instructions: Option[String],
+      capabilities: ServerCapabilities,
+      modernCapabilities: ServerCapabilities,
+      toolManager: ToolManager[R],
+      promptManager: PromptManager[R],
+      resourceManager: ResourceManager[R],
+      tasksEnabled: Boolean,
+      exposeTemplates: Boolean,
+      completionHandler: Option[CompletionHandler[R]],
+      hooks: ServerHooks[R],
+      limits: LimitSettings,
+      skills: Option[SkillRegistry[R]],
+      skillSettings: SkillSettings,
+      changeHub: Option[ChangeHub],
+      taskSnapshot: Option[String => UIO[Option[Json]]]
+  ) =
+    this(
+      serverInfo,
+      instructions,
+      capabilities,
+      modernCapabilities,
+      toolManager,
+      promptManager,
+      resourceManager,
+      tasksEnabled,
+      exposeTemplates,
+      completionHandler,
+      hooks,
+      limits,
+      skills,
+      skillSettings,
+      changeHub,
+      taskSnapshot,
+      maskToolErrors = false
+    )
 
   // Binary compatibility with 1.1.0 to 1.2.0: the 14-parameter constructor, from before the change
   // publishers. `changeHub` and `taskSnapshot` take their defaults.
@@ -248,10 +295,25 @@ final class Builtins[R](
       ctx <- contextFor(session, req._meta)
       modern <- session.currentRequestContext.map(_.isDefined)
       _ <- hooks.beforeToolCall(req.name, params, session)
-      outcome <- toolManager.callTool(req.name, args, Some(ctx)).either
-      outputSchema = toolManager.getToolDefinition(req.name).flatMap(_.outputSchema)
+      // The map above kept one member per name; `callTool` looks for repeated names further down.
+      repeated = req.arguments
+        .collect { case Json.Obj(fields) if fields.length > args.size => req.name }
+        .flatMap(toolManager.repeatedMemberError)
+      // Rendering the result runs code of the author too (its `toString`).
+      outcome <- HandlerFailure
+        .guarded(
+          repeated
+            .fold(toolManager.callTool(req.name, args, Some(ctx)))(ZIO.fail(_))
+            .map(result =>
+              WireMapping.toolResultToWire(
+                result,
+                toolManager.getToolDefinition(req.name).flatMap(_.outputSchema)
+              )
+            )
+        )
+        .either
       json <- outcome match
-        case Right(result) => ok(WireMapping.toolResultToWire(result, outputSchema))
+        case Right(result) => ok(result)
         case Left(err) if McpError.inputRequiredResult(err).isDefined =>
           ZIO.succeed(McpError.inputRequiredResult(err).get)
         // Unknown tool is bad input (protocol error) in both eras. Modern (2026-07-28): a
@@ -261,7 +323,9 @@ final class Builtins[R](
         case Left(_: ToolNotFoundError) =>
           ZIO.fail(McpError.invalidParams(s"Unknown tool: ${req.name}"))
         case Left(err: McpError) if modern => ZIO.fail(err)
-        case Left(err) => ok(WireMapping.toolErrorToWire(err))
+        case Left(err) =>
+          HandlerFailure.log(s"Tool '${req.name}'", err) *>
+            ok(WireMapping.toolErrorToWire(req.name, err, maskToolErrors))
       _ <- hooks.afterToolCall(req.name, json, session)
     yield json
 
@@ -692,7 +756,9 @@ final class Builtins[R](
         for
           req <- decodeParams[CompleteRequestParams](params, "completion/complete")
           ctx <- contextFor(session)
-          completion <- handler(req, Some(ctx)).mapError(McpError.fromThrowable)
+          completion <- HandlerFailure.forReply("The completion provider")(
+            handler(req, Some(ctx))
+          )
           json <- ok(CompleteResult(completion = completion))
         yield json
 

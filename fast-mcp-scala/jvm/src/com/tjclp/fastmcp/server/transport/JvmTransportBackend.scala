@@ -1,6 +1,8 @@
 package com.tjclp.fastmcp
 package server.transport
 
+import java.nio.charset.CodingErrorAction
+import java.nio.{ByteBuffer, CharBuffer}
 import java.util.UUID
 
 import zio.*
@@ -31,6 +33,14 @@ object JvmTransportBackend extends TransportBackend:
   override def sha256(bytes: Array[Byte]): Array[Byte] =
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
 
+  override private[fastmcp] def containingStackOverflow[R, E, A](
+      serve: ZIO[R, E, A]
+  ): ZIO[R, E, A] =
+    // It uses members internal to ZIO. With a later ZIO that lacks them the server must still start,
+    // and a stack overflow is fatal again.
+    try zio.internal.fastmcp.StackOverflowContainment.contained(serve)
+    catch case _: LinkageError => serve
+
   override def serveStdio[R](
       router: McpRouter[R],
       settings: McpServerSettings
@@ -38,11 +48,52 @@ object JvmTransportBackend extends TransportBackend:
     StdioLoop.serve(
       router,
       interruptibleBytes(java.lang.System.in)
-        .via(ZPipeline.utf8Decode)
+        .via(lenientUtf8)
         .via(BoundedLines.pipeline(router.limits.maxFrameChars))
         .filter(MessageLoop.shouldDispatchStdioFrame(_, router.limits)),
       settings.stdioDrainTimeout
     )
+
+  /** `ZPipeline.utf8Decode` with U+FFFD in place of malformed input, which that pipeline fails on:
+    * a stray byte is then one bad frame and not the end of the transport. Scala Native and Bun
+    * decode the same way.
+    */
+  private[fastmcp] val lenientUtf8: ZPipeline[Any, Nothing, Byte, String] =
+    ZPipeline.suspend {
+      val decoder = java.nio.charset.StandardCharsets.UTF_8
+        .newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+      // What a chunk ended in the middle of: at most 3 bytes.
+      val rest = new java.util.concurrent.atomic.AtomicReference(Array.emptyByteArray)
+      val started = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+      def decode(bytes: Chunk[Byte], last: Boolean): Chunk[String] =
+        val in = ByteBuffer.wrap(rest.get() ++ bytes)
+        // UTF-8 has no fewer bytes than UTF-16 has units, and a replaced byte becomes one unit.
+        val out = CharBuffer.allocate(in.remaining + 1)
+        val _ = decoder.decode(in, out, last)
+        if last then
+          val _ = decoder.flush(out)
+        val left = new Array[Byte](in.remaining)
+        in.get(left)
+        rest.set(left)
+        val text = out.flip().toString
+        if text.isEmpty then Chunk.empty
+        // A byte order mark at the start is not part of the text.
+        else if !started.getAndSet(true) && text.charAt(0) == '\uFEFF' then
+          Chunk.single(text.substring(1))
+        else Chunk.single(text)
+
+      lazy val loop: ZChannel[Any, ZNothing, Chunk[Byte], Any, Nothing, Chunk[String], Any] =
+        ZChannel.readWithCause(
+          in => ZChannel.write(decode(in, last = false)) *> loop,
+          err => ZChannel.write(decode(Chunk.empty, last = true)) *> ZChannel.refailCause(err),
+          done => ZChannel.write(decode(Chunk.empty, last = true)) *> ZChannel.succeed(done)
+        )
+
+      ZPipeline.fromChannel(loop)
+    }
 
   /** Bytes read per `InputStream.read` call. */
   private val ReadBufferBytes = 8192

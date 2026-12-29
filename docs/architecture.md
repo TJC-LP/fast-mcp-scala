@@ -159,7 +159,7 @@ Modern Tasks use globally visible bearer handles and therefore work across reque
 
 ## Error handling
 
-Tool handlers return `ZIO[Any, Throwable, Out]`. Handler failures surface in-band as `CallToolResult(isError = true, ...)` so the model can self-correct; unknown tool names, bad arguments, and envelope violations are JSON-RPC protocol errors (`-32602` / `-32600`). Resource and prompt handlers follow the same pattern through their managers, with not-found conditions mapped to their spec codes via `McpErrorCarrier`.
+Tool handlers return `ZIO[Any, Throwable, Out]`. Handler failures surface in-band as `CallToolResult(isError = true, ...)` so the model can self-correct; unknown tool names, bad arguments, and envelope violations are JSON-RPC protocol errors (`-32602` / `-32600`). Not-found conditions of resources and prompts are mapped to their spec codes via `McpErrorCarrier`. Any other exception outside a tool gives the client a fixed text and goes to the log (`server/HandlerFailure.scala`); what each kind of handler answers is in [transports.md](./transports.md#when-a-handler-fails).
 
 ## Dependency summary
 

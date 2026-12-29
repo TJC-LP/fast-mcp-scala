@@ -8,9 +8,10 @@ import scala.annotation.tailrec
 import zio.*
 import zio.json.ast.Json
 
+import com.tjclp.fastmcp.codec.JsonLimits
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
-import com.tjclp.fastmcp.server.{EventSettings, McpContext}
+import com.tjclp.fastmcp.server.{EventSettings, HandlerFailure, McpContext}
 import com.tjclp.fastmcp.server.skills.SkillCursor
 import com.tjclp.fastmcp.server.transport.HttpHeaderValidation
 import com.tjclp.fastmcp.server.webhook.{WebhookSignature, WebhookSubscriptions, WebhookUrl}
@@ -43,6 +44,10 @@ private[fastmcp] final class EventRegistry[R](
   def nonEmpty: Boolean = entries.get().nonEmpty
 
   def get(name: String): Option[Entry[R]] = entries.get().get(name)
+
+  /** Per event type, what its `inputSchema` declares and the server does not enforce. */
+  def unenforced: Map[String, List[String]] =
+    entries.get().transform((_, entry) => entry.validator.unenforced)
 
   def inputSchemaOf(name: String): Option[Json] = get(name).map(_.inputSchema)
 
@@ -106,7 +111,10 @@ private[fastmcp] final class EventRegistry[R](
           )
         )
         .unless(entry.event.delivery.contains(mode))
-      _ <- ZIO.foreachDiscard(entry.validator.validate(arguments))(reason =>
+      problem = Option
+        .when(JsonLimits.repeatsMember(arguments))("an object has two members of the same name")
+        .orElse(entry.validator.validate(arguments))
+      _ <- ZIO.foreachDiscard(problem)(reason =>
         ZIO.fail(McpError.invalidParams(s"Invalid arguments for event '$name': $reason"))
       )
     yield entry.event
@@ -124,8 +132,11 @@ private[fastmcp] final class EventRegistry[R](
           )
           EventRegistry
             .floor(request.maxAgeMs)
-            .flatMap(fetch(event, request.arguments, cursor, maxEvents, _, context))
-            .mapError(McpError.fromThrowable)
+            .flatMap(floor =>
+              HandlerFailure.forReply(s"The source of event '${event.name}'")(
+                fetch(event, request.arguments, cursor, maxEvents, floor, context)
+              )
+            )
     yield EventRegistry.pollResult(event, batch)
 
   private def pollSource(event: McpEvent[?, ?, R]): IO[McpError, McpEvent.PollSource[R]] =
@@ -139,8 +150,10 @@ private[fastmcp] final class EventRegistry[R](
       arguments: Json.Obj,
       context: McpContext
   ): ZIO[R, McpError, String] =
-    pollSource(event).flatMap(
-      _.start(arguments, decodeContext, context).mapError(McpError.fromThrowable)
+    pollSource(event).flatMap(source =>
+      HandlerFailure.forReply(s"The source of event '${event.name}'")(
+        source.start(arguments, decodeContext, context)
+      )
     )
 
   /** What the event type's poll source has after `cursor`, without the events before `notBefore`.
@@ -156,11 +169,13 @@ private[fastmcp] final class EventRegistry[R](
   ): ZIO[R, Throwable, EventBatch[Json.Obj]] =
     for
       source <- pollSource(event)
-      batch <- source.fetch(
-        arguments,
-        decodeContext,
-        new McpEvent.Window(cursor, maxEvents, notBefore),
-        context
+      batch <- HandlerFailure.guarded(
+        source.fetch(
+          arguments,
+          decodeContext,
+          new McpEvent.Window(cursor, maxEvents, notBefore),
+          context
+        )
       )
       // The batch cannot be cut here: its cursor is the position after ALL of it, and the client
       // would never see the rest.
