@@ -117,7 +117,7 @@ loopback bind gets it without any setting.
 keeps other machines out; a web page open in a browser on the same machine can still reach the
 port. What tells such a page apart is the `Host` (and `Origin`) it sends, so the HTTP transport
 checks both on every request to the endpoint — whatever its method, before the method is judged,
-the body is read or any session state is touched — and answers **403** (`-32000`,
+the body is looked at or any session state is touched — and answers **403** (`-32000`,
 `Host/Origin not allowed (DNS-rebinding protection)`) when the check fails.
 
 "Loopback" in this table is `localhost`, a `127.x.y.z` literal of four decimal numbers, or an IPv6
@@ -270,7 +270,9 @@ stateless adapter. Before 1.1.0 zio-http answered these methods 404 without runn
 
 Every POST — legacy and modern — must carry `Content-Type: application/json` (media-type
 parameters are allowed, but a `charset` other than utf-8 is refused); anything else is refused with
-415 before the body is read or a session is minted. Modern POST requests must
+415 before the body is decoded or a session is minted. (The socket backend and Bun do not read the
+body of such a request; zio-http has it in memory by then, see
+[Connection limits](#connection-limits).) Modern POST requests must
 additionally include:
 
 - an `Accept` header that allows both `application/json` and `text/event-stream`
@@ -533,11 +535,8 @@ later, is an empty stream).
 Removing a session and terminating it are one step, so a `DELETE` or an at-cap `initialize` whose
 client goes away mid-way cannot leave a session that is gone from the store but still running.
 
-A GET peer that disappears without closing its connection (NAT expiry, a suspended machine) leaves
-the stream "live" from the server's point of view: the OS only notices such a peer once the server
-writes to the socket — that is, with `keepAliveInterval` set — and only after its own TCP
-retransmission budget (zio-http 3.11.4 exposes no accepted-socket option, so the server does not
-set TCP keepalive itself). The cap-time rules below bound the session store regardless.
+A GET peer that disappears without closing its connection (NAT expiry, a suspended machine) is found
+by TCP keepalive after two minutes: see [Connection limits](#connection-limits).
 
 #### SSE `retry` (`sseRetryInterval`)
 
@@ -722,7 +721,7 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `stateless` | `false` | Disable the legacy HTTP session store; modern requests are always stateless. |
 | `disallowDelete` | `false` | Legacy adapter: answer 405 to HTTP DELETE instead of terminating the session. |
 | `sessionIdleTimeout` | `30 minutes` | Evict legacy sessions with no client activity. Live legacy GET streams are exempt from the periodic sweep but become evictable at the `maxSessions` cap once idle this long; `None` disables both. |
-| `keepAliveInterval` | `None` | When set, emit SSE heartbeats on quiet streams so proxies do not kill long calls. The legacy GET stream heartbeats from the first byte. The reply to a POST waits for the handler's first frame for at most one interval: a call that is still silent then gets its SSE response opened with a heartbeat (since 1.1.0; see "The modern path"). With `None`, a 2026-07-28 reply waits for the first frame however long that takes, and a legacy reply opens its stream after one second. Neither listener closes a quiet stream on its own: the JVM has no idle timeout and Bun runs with `idleTimeout: 0` (its 10 s default used to cut a slow tool's reply). Heartbeats are also what lets the OS detect a GET peer that vanished without closing its connection (the socket is only probed when the server writes to it, and the OS gives up after its retransmission budget); without them such a stream stays live until the cap-time eviction described under `maxSessions`. |
+| `keepAliveInterval` | `None` | When set, emit SSE heartbeats on quiet streams so proxies do not kill long calls. The legacy GET stream heartbeats from the first byte. The reply to a POST waits for the handler's first frame for at most one interval: a call that is still silent then gets its SSE response opened with a heartbeat (since 1.1.0; see "The modern path"). With `None`, a 2026-07-28 reply waits for the first frame however long that takes, and a legacy reply opens its stream after one second. No backend closes a quiet stream on its own, and a client that vanished is found without heartbeats: see [Connection limits](#connection-limits). |
 | `sseRetryInterval` | `None` | Legacy adapter only (since 1.1.0): when set, every SSE body the adapter writes begins with `retry: <ms>`, the delay a client should wait before reconnecting (the standalone GET stream and streamed POST replies open with it as an event of its own; a fixed-length POST reply carries it in its one event). Never sent on 2026-07-28 replies. No event ids and no `Last-Event-ID` resumption. See [SSE `retry`](#sse-retry-sseretryinterval). |
 | `allowedHosts` | `None` (automatic) | The `Host` names of the DNS-rebinding/CSRF guard ([Host / Origin validation](#host--origin-validation)). `None` is **automatic**: on a loopback bind the guard is on for `localhost`, `127.0.0.1`, `[::1]` and the bound address; on any other bind it is off and startup warns. `Some(names)` uses exactly those names on any bind address (`Some(Set.empty)` reads as `None`). With the guard on: the `Host` value must parse as one `host[:port]` authority and its hostname (or the verbatim `host:port`) must be listed — the port itself is not compared; a present `Origin` must be the same origin as the request `Host` (`scheme://host:port`; scheme not compared; a port-less `Host` admits `http://h` and `https://h`) or appear in `allowedOrigins`; cross-port loopback origins, `null`, a `Host` or `Origin` sent more than once (seen as its `", "`-joined value), and malformed `Host`/`Origin` ports are refused (403), with or without the other header. IPv6 entries are written bracketed, exactly as they appear in the `Host` header: `Set("[::1]")`, not `Set("::1")`. |
 | `allowedOrigins` | `None` | Extra browser origins (`https://app.example.com`, `http://localhost:5173`) admitted in addition to the request's own authority **when `allowedHosts` is also set**; with `allowedOrigins` alone only the listed origins pass (the request's own authority is then refused 403 too), and the `Host` is held to the automatic loopback names on a loopback bind and not checked on any other bind. Malformed entries fail `runHttp()` at startup. |
@@ -735,6 +734,7 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `changeNotifications` | `ChangeNotificationSettings()` | Change notifications (since 1.3.0), all off by default: the `tools` / `prompts` / `resources` list-changed flags, `resourceSubscriptions`, and the listener bounds. See [Change notifications](#change-notifications). |
 | `events` | `EventSettings()` | Events extension (since 1.4.0): heartbeat bounds and caps of `events/stream`, `listChanged`, and webhook delivery (`webhooks`, off by default). See [events.md](./events.md#push) |
 | `maskToolErrors` | `false` | Answer a tool's exception with `Tool '<name>' failed` instead of its message (since 1.4.0). See [When a handler fails](#when-a-handler-fails). |
+| `connections` | `ConnectionSettings()` | How long a connection may go on without progress, and how many there may be (since 1.4.0). See [Connection limits](#connection-limits). |
 | `exposeTemplatesEndpoint` | `false` | List registered resource templates through `resources/templates/list`. `resources/list` never lists templates; with the default the templates endpoint answers an empty page (clients derive templates from `{}` URIs) and `resources/read` on a matching URI works either way. Applies on every transport. |
 | `contextHeaders` | `Set.empty` | HTTP request headers a handler may read through `McpContext.header` / `McpContext.headers`; nothing is exposed unless listed. See "Request headers in handlers". |
 | `sessionPrincipal` | `None` | Names the caller of a legacy request from its `contextHeaders`; a session then belongs to the caller that opened it. See "Who may use a session". |
@@ -863,6 +863,72 @@ McpServerSettings(
 )
 ```
 
+### Connection limits
+
+`McpServerSettings.connections` (since 1.4.0) closes a connection whose client makes no progress. A
+handler that takes its time and an event stream with nothing to say are never cut: while the server
+has the next move, no timeout runs.
+
+| `ConnectionSettings` | Default | zio-http | Socket backend | Bun |
+|---|---|---|---|---|
+| `idleTimeout`: no request on the connection, or a request that stopped arriving | 60 s | yes | yes | yes, at most 255 s; also the time for a whole request head |
+| `requestReadTimeout`: a whole request from its first byte, extended by one second per 4 KiB received, up to what the largest request earns; then 408 | 60 s | yes | yes | the body; one of up to 64 KiB has its extension from the start |
+| `writeStallTimeout`: the client takes nothing of a reply | 30 s | yes | yes | yes; a complete reply of up to 32 KiB counts as sent and falls under `idleTimeout` |
+| `maxConnections`: more wait in the kernel's backlog | `None` | 4096 | 256 | not available; startup warns when it is set |
+| `maxStreamsPerClient`: event streams of one peer address; one more is 503 | `None` | three quarters of the ceiling | three quarters of the ceiling | not applied |
+
+Timeouts are between 1 ms and 2147482 s and counts at least 1; anything else is refused when the
+settings are built. The JVM and Scala Native backends check about once a second, Bun fires within
+about four seconds of the time. After an event stream or a large reply, Bun closes the idle connection
+after the shorter of `idleTimeout` and `writeStallTimeout`.
+
+A socket backend built with `withSettings(...)` uses the timeouts and `maxConnections` given there and
+not those of the settings; `maxStreamsPerClient` always comes from the settings.
+
+**Clients that vanish.** A client can go without closing its connection: its network drops, its
+machine is suspended. On zio-http and the socket backend every accepted connection has TCP keepalive
+on: after 60 seconds of quiet the kernel asks six times, 10 seconds apart, and closes the connection
+when nothing answers. The request on it is then stopped and its stream slot freed as for any
+disconnect: **two minutes** at most, with no heartbeat configured and no byte added to any reply.
+Limits of that:
+
+- While data the server sent is unacknowledged, the kernel retransmits instead of asking. On Linux
+  zio-http and Scala Native bound that too, at a little over two minutes (or `writeStallTimeout`, if
+  longer). The
+  JVM socket backend cannot: there a client that vanishes while an event or a heartbeat is under way
+  is given up when the system's retransmissions end, about 15 minutes on Linux. An `events/stream`,
+  which has heartbeats, is in that case.
+- The times need a system where they can be set (Linux and macOS; on the JVM any other where the JDK
+  offers `TCP_KEEPIDLE`). Elsewhere keepalive runs on
+  the system's own, commonly two hours.
+- Bun offers no TCP keepalive on accepted connections. An open stream there gets a comment (`: ping`)
+  every 60 seconds even when `keepAliveInterval` is unset, and the connection ends when the system's
+  retransmissions do. A 2026-07-28 reply that has not begun waits without a heartbeat: a client that
+  vanishes during such a call is noticed when the reply is written.
+
+(Checked on Linux with one connection allowed: a client whose network was cut during a quiet
+`subscriptions/listen` or a pending tool call lost its connection after 120 seconds on both JVM
+backends, and the next client was served.)
+
+**One client and the ceiling.** A legacy GET stream, a `subscriptions/listen` and an `events/stream`
+may be quiet for as long as their client likes, so one peer address may hold three quarters of the
+connections with them; the rest stays for other clients. Such a request is answered 503 before
+anything runs for it. Behind a reverse proxy every client has the proxy's address: raise
+`maxStreamsPerClient` there. The share does not cover ordinary calls: a client that calls tools
+which never finish, or one with many addresses, can still take every connection. Give slow tools a
+timeout of their own, and limit connections per client in a proxy.
+
+**What zio-http reads before it judges.** The socket backend and Bun judge a request on its head and
+do not read the body of one they refuse. zio-http collects the whole body first, up to
+`maxRequestBodyBytes`, whatever the path, `Host` or method; only then do the gates run. (A declared or
+actual length beyond the cap is refused with 413 without collecting it.) So each connection can hold
+that much memory for as long as `requestReadTimeout` allows. Lower `maxConnections` or
+`maxRequestBodyBytes` when that product is too much for the heap.
+
+**When a proxy is required.** Put a reverse proxy with limits of its own in front of a server that
+untrusted clients can reach: always on Bun, which has no connection ceiling, and on every backend for
+limits per client beyond the ones above.
+
 ### Lower-level construction
 
 Skip the sugar trait and construct directly when you need control over the lifecycle:
@@ -926,7 +992,8 @@ object the root import still wins and the server silently binds netty. For a sin
 `server.runHttp()(using JvmSocketHttpBackend)` passes the backend explicitly. Excluding
 `dev.zio::zio-http` from the dependency then removes netty from the classpath.
 
-To change the connection cap or the timeouts, declare a configured backend in your file under the
+The connection cap and the timeouts come from `McpServerSettings.connections`
+([Connection limits](#connection-limits)). To give the backend its own, declare a configured one in your file under the
 default's exact name (the name is what replaces the imported default everywhere in the file; under
 any other name the given loses to the import inside an object):
 
@@ -948,14 +1015,14 @@ ready is written as a single packet (head, SSE frames and the chunked terminator
 | Request head | at most 8 KiB (431) |
 | Strict parsing | the server refuses what a proxy in front of it could read differently, with a `400` and a closed connection: a line of the request head not ending in CRLF (a bare LF or a bare CR, also before the request line), NUL / another control character / DEL anywhere in the head (HTAB is allowed inside a field value), a request line that is not `method SP target SP version` exactly, a method or field name with a character outside ASCII `tchar`, obsolete line folding. Only SP and HTAB are trimmed around a field value, and `Content-Length` is ASCII digits |
 | Chunked request bodies | read exactly as RFC 9112 §7.1 writes them: the chunk size is 1–7 hex digits from the first byte of its line, optionally followed by chunk extensions (ignored; control characters in them are refused); the size line, the chunk data and every trailer line end in CRLF; trailer lines must be field lines (their content is not used). Any other framing is a `400` and the connection is closed |
-| Connections | 256 concurrent by default; more wait in the kernel backlog. The cap is a hard limit, so three timeouts keep a client from holding a slot without making progress. All four are set with `JvmSocketHttpBackend.withSettings(maxConnections = n, ...)` on the JVM or `NativeHttpBackend.withSettings(...)` on Scala Native (experimental, like the backend itself); the backend class has no public constructor, so on Scala Native there is no way to build one outside the `-experimental` opt-in |
-| `idleTimeout` (60 s) | a keep-alive connection with no request activity is closed |
+| Connections | 256 concurrent by default; more wait in the kernel backlog. The cap is a hard limit, so three timeouts keep a client from holding a slot without making progress, TCP keepalive finds one that vanished, and one address may hold three quarters of the slots with event streams ([Connection limits](#connection-limits)). The cap and the timeouts are read from `McpServerSettings.connections`, or set with `JvmSocketHttpBackend.withSettings(maxConnections = n, ...)` on the JVM or `NativeHttpBackend.withSettings(...)` on Scala Native (experimental, like the backend itself); the backend class has no public constructor, so on Scala Native there is no way to build one outside the `-experimental` opt-in |
+| `idleTimeout` (60 s) | a keep-alive connection with no request activity is closed; a request that stopped arriving is answered 408 |
 | `requestReadTimeout` (60 s) | the allowance for a whole request, head and body, from its first byte (408 when it runs out). Every 4 KiB received extends it by one second, so a slow client that is still sending a large body gets the time it needs, while one sending a byte or a line at a time cannot keep the connection |
 | `writeStallTimeout` (30 s) | a write that makes no progress for this long — the client stopped reading a large reply or an event stream — closes the connection. Replies go out in 16 KiB slices and the clock restarts with each, so a slow client that is still reading is never cut off. Blocking sockets have no write timeout, so the accept thread sweeps for stalled writes once a second |
 | Refused requests | a reply that leaves request bytes unread (a body over the cap, a refused `Host`, a malformed head) is followed by a lingering close: the write side is shut down and the rest of the request discarded for up to 5 s, so the client reads the error reply instead of a connection reset |
 | Accept failures | a failed `accept` (out of file descriptors or threads, a connection reset before it was accepted) never stops the listener: it is retried with a pause that grows to 1 s for as long as it lasts, with a warning in the log on the first failure of a run and about once a minute after |
 | SSE | chunked transfer-encoding; `keepAliveInterval` pings are written by the connection thread when the stream has been quiet that long; with `sseRetryInterval` the opening `retry` event leaves with the response head |
-| Vanished clients | while a reply or a GET stream is quiet, the read side is probed once a second; a closed peer interrupts the request and releases the session's GET slot. A request that finishes within a second is never probed. A reply that cannot be delivered is released without being streamed; the shared handler's 5-second bound on an unstarted reply covers whatever is left |
+| Vanished clients | while a reply or a GET stream is quiet, the read side is probed once a second; a closed peer, or one that TCP keepalive has given up, interrupts the request and releases the session's GET slot. A request that finishes within a second is never probed. A reply that cannot be delivered is released without being streamed; the shared handler's 5-second bound on an unstarted reply covers whatever is left |
 | Shutdown | closing the server's scope closes the listener and every connection. ZIO signal handlers are no-ops on Scala Native, so SIGTERM there ends the process by the OS default |
 | Diagnostics | `FASTMCP_HTTP_DEBUG=1` prints per-connection failures to stderr |
 
@@ -1112,7 +1179,7 @@ What a receiver that does not read costs, per transport:
   `maxOutboundMessages` messages, the client is not reading: the server **cuts the subscription
   off** and logs a warning. The unread messages are released together with the listener's slot, and
   the connection is closed without waiting for the client: at once on zio-http, within a few
-  seconds on Bun (`server.timeout`), and by the 30 s write timeout on the socket backend. The
+  seconds on Bun (`server.timeout`), and by `writeStallTimeout` (30 s) on the socket backend. The
   client gets no result; it learns of later changes when it listens again. The most such a stream
   ever holds is `maxOutboundMessages - 1` messages plus one notification per topic of its filter,
   encoded one at a time as they are written. A `notifications/tasks` can carry a result of

@@ -1,0 +1,34 @@
+package com.tjclp.fastmcp
+package server.transport
+
+import java.net.{Socket, SocketOption}
+
+import com.tjclp.fastmcp.server.transport.http.TcpKeepAlive
+
+/** [[TcpKeepAlive]] on the JVM. The options are looked up by name among those the platform's
+  * sockets support (JDK: Linux, macOS and recent Windows), so that nothing here needs the `jdk.net`
+  * module.
+  */
+private[transport] object JvmKeepAlive extends TcpKeepAlive:
+
+  /** The keepalive times this platform lets a socket have. */
+  lazy val times: List[(SocketOption[Integer], Integer)] =
+    val probe = new Socket()
+    val supported =
+      try probe.supportedOptions()
+      finally probe.close()
+    List(
+      "TCP_KEEPIDLE" -> TcpKeepAlive.IdleSeconds,
+      "TCP_KEEPINTERVAL" -> TcpKeepAlive.IntervalSeconds,
+      "TCP_KEEPCOUNT" -> TcpKeepAlive.Probes
+    ).flatMap { (name, value) =>
+      supported.stream
+        .filter(option => option.name == name && option.`type` == classOf[Integer])
+        .findFirst
+        .map(option => List((option.asInstanceOf[SocketOption[Integer]], Integer.valueOf(value))))
+        .orElse(Nil)
+    }
+
+  override def accepted(socket: Socket): Unit =
+    socket.setKeepAlive(true)
+    times.foreach((option, value) => socket.setOption(option, value))

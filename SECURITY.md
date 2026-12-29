@@ -72,12 +72,22 @@ Hardening knobs worth knowing when you deploy over HTTP
   TLS and authentication at a reverse proxy in front of the MCP endpoint.
 - The socket HTTP backend (the default on Scala Native, opt-in on the JVM) serves each connection
   on its own thread and admits at most `maxConnections` (256) at once; unlike the event-loop
-  backends, that is a hard ceiling on concurrent clients, including idle keep-alive connections
-  and open event streams. Idle connections (60 s), requests that arrive too slowly
-  (a 60 s allowance extended by one second per 4 KiB received, then 408) and writes blocked on a client that stopped reading (30 s) are closed so a stalled
-  client cannot hold a slot indefinitely, but a client that keeps making progress within those
-  limits can hold one, and 256 such clients exhaust the listener. Put it behind a reverse proxy
-  that limits connections per client when it is reachable by untrusted peers.
+  backends, a slot costs a thread, and the ceiling includes idle keep-alive connections and open
+  event streams. zio-http admits 4096 connections; Bun has no such limit.
+- `McpServerSettings.connections` closes a connection whose client makes no progress, on every HTTP
+  backend: idle (60 s), a request that arrives too slowly (a 60 s allowance extended by one second
+  per 4 KiB received, then 408), and a reply the client does not read (30 s). A slow handler and a
+  quiet event stream are not cut. A client that vanished without closing its connection is found by
+  TCP keepalive after two minutes on zio-http and the socket backend; on Bun, and on the JVM socket
+  backend while sent data is unacknowledged, only when the system's retransmissions end (about 15
+  minutes on Linux), and on Bun during a call that has not begun to answer, when it answers.
+- One peer address may hold at most three quarters of the connection ceiling with event streams
+  (legacy GET, `subscriptions/listen`, `events/stream`; 503 beyond it), so quiet streams of one
+  client leave connections for others. Calls to tools that never finish, a client that keeps making
+  progress, and a client with many addresses are not held by that. Put a reverse proxy that limits
+  connections per client in front of a server untrusted peers can reach; on Bun, which cannot limit
+  connections, it is required
+  ([docs/transports.md](docs/transports.md#connection-limits)).
 - The socket HTTP backend reads HTTP/1.1 strictly, because a proxy in front of it and the server
   must agree on where each request ends: lines end in CRLF only, control characters are refused
   (HTAB is allowed inside a field value), only SP and HTAB count as whitespace, and chunked
@@ -119,7 +129,10 @@ Hardening knobs worth knowing when you deploy over HTTP
   seen as its joined value, and the library never logs the values — a forwarded access token is
   a credential, so keep it out of your own logs and tool results too.
 - Every POST must carry `Content-Type: application/json` (415 otherwise), evaluated before the
-  body is read or a session is minted.
+  body is decoded or a session is minted. The socket backend and Bun judge the request head (path,
+  Host/Origin, method, content type, declared length, `Accept`) without reading the body. zio-http
+  collects the body, up to `maxRequestBodyBytes`, before any of these checks runs; the request-read
+  timeout and the connection ceiling bound what that costs.
 - `maxRequestBodyBytes` (1 MiB) caps request bodies on every backend (413 before decoding), and
   `limits: LimitSettings` bounds every inbound frame on every transport — frame size 4 MiB, JSON
   depth 64, object width 1024, array length 4096, 65 536 values per frame, and numbers of at most

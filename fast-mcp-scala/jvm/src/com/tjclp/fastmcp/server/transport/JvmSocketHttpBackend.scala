@@ -53,7 +53,8 @@ import com.tjclp.fastmcp.server.transport.http.SocketHttpServer
   * classpath entirely (and from GraalVM native images, where the seam split already keeps it
   * unreachable for stdio-only programs).
   */
-object JvmSocketHttpBackend extends SocketHttpBackend(JvmTransportBackend):
+object JvmSocketHttpBackend
+    extends SocketHttpBackend(JvmTransportBackend, keepAlive = JvmKeepAlive):
 
   /** The opt-in seam — see the recipe above. Not exported from the package root. */
   given httpInstance: HttpTransportBackend = this
@@ -71,8 +72,6 @@ object JvmSocketHttpBackend extends SocketHttpBackend(JvmTransportBackend):
   ): SocketHttpBackend =
     new SocketHttpBackend(
       JvmTransportBackend,
-      maxConnections = maxConnections,
-      idleTimeout = idleTimeout,
-      requestReadTimeout = requestReadTimeout,
-      writeStallTimeout = writeStallTimeout
+      SocketHttpBackend.limits(maxConnections, idleTimeout, requestReadTimeout, writeStallTimeout),
+      keepAlive = JvmKeepAlive
     )

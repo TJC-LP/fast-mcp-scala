@@ -48,6 +48,14 @@ MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.StructuredToolResult.copy  #
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.Tool.this                  # the 15-parameter annotation constructor of 1.0.0 to 1.2.0; meta takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.core.Resource.this              # the 4-parameter annotation constructor of 1.0.0 to 1.2.0; meta and contentsMeta take their defaults
 
+# --- Internals that MiMa cannot tell are internal ---
+#
+# The getter of a default argument is public in bytecode also when its constructor is not.
+IncompatibleResultTypeProblem com.tjclp.fastmcp.server.transport.SocketHttpBackend.<init>$default$2 # default of a parameter of the constructor, which is private[fastmcp] in every release: only a call of the constructor uses it
+IncompatibleResultTypeProblem com.tjclp.fastmcp.server.transport.SocketHttpBackend.<init>$default$4 # default of a parameter of the constructor, which is private[fastmcp] in every release: only a call of the constructor uses it
+DirectMissingMethodProblem com.tjclp.fastmcp.server.transport.SocketHttpBackend.<init>$default$5 # default of a parameter of the constructor, which is private[fastmcp] in every release: only a call of the constructor uses it
+DirectMissingMethodProblem com.tjclp.fastmcp.server.transport.SocketHttpBackend.<init>$default$6 # default of a parameter of the constructor, which is private[fastmcp] in every release: only a call of the constructor uses it
+
 # --- Accepted breaks ---
 #
 # None: 1.1.0 keeps every signature 1.0.0 and 1.0.1 published.

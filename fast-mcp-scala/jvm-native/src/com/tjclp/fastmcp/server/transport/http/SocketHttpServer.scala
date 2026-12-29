@@ -49,10 +49,13 @@ import com.tjclp.fastmcp.server.transport.http.Http1.{Framing, Head, Rejection, 
   * Peer liveness: while the thread waits on the handler or on a quiet SSE stream nobody reads the
   * socket, so a peer that vanishes would go unnoticed until the next write — never, for a quiet GET
   * channel. Every [[WatchPollMs]] of quiet the thread therefore probes the read side with a 1 ms
-  * read: EOF or an error means the peer is gone, and the pending fiber is interrupted so the MCP
-  * layer's finalizers (`session.releaseGet`, the request queue shutdown) run. Bytes the probe reads
-  * stay buffered as a pipelined request. A request that completes within one poll interval never
-  * pays for a probe. SSE keepalive pings are written from the same wait loop.
+  * read. A peer that closed shows as EOF; one that vanished without closing (a dropped network, a
+  * suspended machine) shows as an error once TCP keepalive, which every accepted socket has on
+  * ([[TcpKeepAlive]]), has given it up. Either way the peer is gone, and the pending fiber is
+  * interrupted so the MCP layer's finalizers (`session.releaseGet`, the request queue shutdown)
+  * run. Bytes the probe reads stay buffered as a pipelined request. A request that completes within
+  * one poll interval never pays for a probe. SSE keepalive pings are written from the same wait
+  * loop.
   *
   * Slot exhaustion: every connection holds one of `maxConnections` slots, so no client may hold one
   * indefinitely without making progress. Three clocks enforce that — `idleTimeoutMs` between
@@ -61,7 +64,8 @@ import com.tjclp.fastmcp.server.transport.http.Http1.{Framing, Head, Rejection, 
   * (a client that stops reading a large reply or an event stream). Blocking sockets have no write
   * timeout, so the last is enforced from outside: the accept thread sweeps the live connections
   * once a second and closes any socket whose write has been blocked that long, which fails the
-  * write and frees the slot.
+  * write and frees the slot. A quiet event stream makes no progress by nature and none of the three
+  * ends it, so how many of them one peer address may hold is bounded ([[StreamSlots]]).
   */
 private[fastmcp] object SocketHttpServer:
 
@@ -90,6 +94,8 @@ private[fastmcp] object SocketHttpServer:
     *   one second per 4 KiB received, so it bounds slowness, not size (408)
     * @param writeStallTimeoutMs
     *   a single write blocked this long (the peer stopped reading) closes the connection
+    * @param keepAlive
+    *   how accepted sockets get TCP keepalive on this platform
     */
   final case class Config(
       maxBodyBytes: Int,
@@ -97,7 +103,8 @@ private[fastmcp] object SocketHttpServer:
       trackFiberRoots: Boolean = true,
       idleTimeoutMs: Int = 60_000,
       requestReadTimeoutMs: Int = 60_000,
-      writeStallTimeoutMs: Int = 30_000
+      writeStallTimeoutMs: Int = 30_000,
+      keepAlive: TcpKeepAlive = TcpKeepAlive.System
   )
 
   /** `accept` wakes this often so a shutdown request is honoured promptly even on platforms where
@@ -142,7 +149,9 @@ private[fastmcp] object SocketHttpServer:
     * time earns next to nothing and still times out.
     */
   private val MinRequestBytesPerSecond = 4 * 1024L
-  private val RequestNanosPerByte = 1_000_000_000L / MinRequestBytesPerSecond
+
+  /** What a received byte adds to its request's deadline (the zio-http backend's rule too). */
+  private[transport] val RequestNanosPerByte = 1_000_000_000L / MinRequestBytesPerSecond
 
   /** Socket writes go out in slices this size so the write-stall clock measures progress. */
   private val WriteSliceBytes = 16 * 1024
@@ -163,6 +172,9 @@ private[fastmcp] object SocketHttpServer:
 
     /** Headers-only verdict, taken before the body is read. `Some` is the final reply. Pure. */
     def admit(req: HttpRequest): Option[HttpReply]
+
+    /** The event streams each peer holds. */
+    def streams: StreamSlots
 
     /** The full handler, behind its own error boundary; `req.body` is already in memory. */
     def handle(req: HttpRequest): URIO[R, HttpReply]
@@ -218,6 +230,7 @@ private[fastmcp] object SocketHttpServer:
           server.setReuseAddress(true)
           server.bind(bindAddress(host, port), Backlog)
           server.setSoTimeout(AcceptPollMs)
+          config.keepAlive.listening(server.getLocalPort, config.writeStallTimeoutMs)
           new Listener[R](server, runtime, executor, app, config)
         }
       )(l => ZIO.attemptBlocking(l.shutdown()).ignore)
@@ -450,7 +463,8 @@ private[fastmcp] object SocketHttpServer:
   private final class Connection[R](socket: Socket, owner: Listener[R]) extends Runnable:
 
     private val input = new ConnectionInput(
-      socket.getInputStream,
+      socket,
+      owner.config.idleTimeoutMs,
       owner.config.requestReadTimeoutMs,
       // The most a well-formed request can be: what its bytes may earn in extra time is capped
       // at this, so filler that counts toward neither cap cannot extend the deadline forever.
@@ -509,6 +523,9 @@ private[fastmcp] object SocketHttpServer:
     override def run(): Unit =
       try
         socket.setTcpNoDelay(true)
+        // Best effort: a platform that refuses the option still serves.
+        try owner.config.keepAlive.accepted(socket)
+        catch case NonFatal(e) => debugLog(s"no TCP keepalive: $e")
         socket.setSoTimeout(idleTimeoutMs)
         var keepAlive = true
         while keepAlive do keepAlive = serveOne()
@@ -579,15 +596,26 @@ private[fastmcp] object SocketHttpServer:
               // bytes on the socket: close after the reply so they are never parsed as a request.
               if framing != Framing.Empty then unreadRequestBytes = true
               writeReply(reply, head.version, head.wantsClose || framing != Framing.Empty)
-            case None if head.method != "POST" =>
-              // GET / DELETE carry no body the handler reads; a declared one is left unread.
-              if framing != Framing.Empty then unreadRequestBytes = true
-              handle(request, head, head.wantsClose || framing != Framing.Empty)
             case None =>
-              readBody(head, framing) match
-                case Left(rejection) => reject(rejection)
-                case Right(body) =>
-                  handle(request.copy(body = ZIO.succeed(body)), head, head.wantsClose)
+              val streamOf = peer.filter(_ => owner.app.streams.counts(request))
+              if streamOf.exists(!owner.app.streams.acquire(_)) then
+                if framing != Framing.Empty then unreadRequestBytes = true
+                val close = head.wantsClose || framing != Framing.Empty
+                writeReply(StreamSlots.Refused, head.version, close)
+              else
+                try serveAdmitted(request, head, framing)
+                finally streamOf.foreach(owner.app.streams.release)
+
+    private def serveAdmitted(request: HttpRequest, head: Head, framing: Framing): Boolean =
+      if head.method != "POST" then
+        // GET / DELETE carry no body the handler reads; a declared one is left unread.
+        if framing != Framing.Empty then unreadRequestBytes = true
+        handle(request, head, head.wantsClose || framing != Framing.Empty)
+      else
+        readBody(head, framing) match
+          case Left(rejection) => reject(rejection)
+          case Right(body) =>
+            handle(request.copy(body = ZIO.succeed(body)), head, head.wantsClose)
 
     private def admit(request: HttpRequest): Option[HttpReply] =
       try owner.app.admit(request)
@@ -864,10 +892,13 @@ private[fastmcp] object SocketHttpServer:
     */
   @SuppressWarnings(Array("org.wartremover.warts.Var"))
   private final class ConnectionInput(
-      in: InputStream,
+      socket: Socket,
+      idleTimeoutMs: Int,
       requestReadTimeoutMs: Int,
       maxCreditedBytes: Long
   ):
+    private val in: InputStream = socket.getInputStream
+
     // Deliberately below 8 KiB: Scala Native allocates objects of 8 KiB and up through its
     // large-object allocator, whose slow path could hand a racing thread a null pointer up to
     // 0.5.12 (scala-native#4916, fixed in 0.5.13). Kept small regardless: a burst of new
@@ -900,9 +931,9 @@ private[fastmcp] object SocketHttpServer:
       in.read(buf, 0, buf.length)
 
     /** `true` once the request being read has overrun its deadline: the initial allowance plus what
-      * its bytes have earned (see `MinRequestBytesPerSecond`). The socket's own read timeout only
-      * bounds one read, so a peer sending a byte at a time would otherwise never time out; a fixed
-      * deadline alone would instead cut off a slow client that is still sending.
+      * its bytes have earned (see `MinRequestBytesPerSecond`). A read timeout only bounds one read,
+      * so a peer sending a byte at a time would otherwise never time out; a fixed deadline alone
+      * would instead cut off a slow client that is still sending.
       */
     def timedOut: Boolean = java.lang.System.nanoTime() > deadline
 
@@ -933,6 +964,22 @@ private[fastmcp] object SocketHttpServer:
       if deadline == Long.MaxValue then
         startClock()
         armedByBlankLines = true
+
+    /** [[fill]] for the rest of a request: a read that waits in vain for `idleTimeoutMs`, or for
+      * what is left of the request's time, ends that time instead of the connection, so the request
+      * is answered 408. Bytes read are at least one, or none when the time is up.
+      */
+    private def fillRequest(): Int =
+      if deadline == Long.MaxValue then fill()
+      else
+        val leftMs = (deadline - java.lang.System.nanoTime()) / 1_000_000L + 1L
+        socket.setSoTimeout(math.max(1L, math.min(leftMs, idleTimeoutMs.toLong)).toInt)
+        try fill()
+        catch
+          case _: SocketTimeoutException =>
+            deadline = java.lang.System.nanoTime() - 1L
+            0
+        finally socket.setSoTimeout(idleTimeoutMs)
 
     /** One blocking read appended to the buffer; the count read, or -1 at EOF. Compacts or grows
       * the buffer first, so byte offsets *relative to `start`* stay valid across calls.
@@ -1006,7 +1053,7 @@ private[fastmcp] object SocketHttpServer:
         else
           // Everything buffered is scanned, except a trailing CR whose LF may come next.
           if !pendingBlank then scanned = Http1.resumeFrom(buf, start, end) - start
-          if fill() < 0 then
+          if fillRequest() < 0 then
             result = Some(
               if available == 0 then Right(None)
               else Left(Rejection(400, "Truncated request head"))
@@ -1016,7 +1063,7 @@ private[fastmcp] object SocketHttpServer:
     /** Wait until `n` bytes are buffered; `false` if the peer closed first. */
     private def require(n: Int): Boolean =
       var eof = false
-      while available < n && !eof do if timedOut || fill() < 0 then eof = true
+      while available < n && !eof do if timedOut || fillRequest() < 0 then eof = true
       available >= n
 
     /** Exactly `n` bytes, or `None` if the peer closed first. */
@@ -1071,7 +1118,7 @@ private[fastmcp] object SocketHttpServer:
         else
           // Everything buffered is scanned, except a trailing CR whose LF may come next.
           scanned = Http1.resumeFrom(buf, start, end) - start
-          if fill() < 0 then result = Some(Right(None))
+          if fillRequest() < 0 then result = Some(Right(None))
       result.getOrElse(Right(None))
 
     private def malformedChunkedFraming: Rejection =

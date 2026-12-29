@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verifies the endpoint, signs per Standard Webhooks, retries, and connects to globally routable
   addresses only. A `WebhookStore` keeps subscriptions across restarts. On Scala Native a program that
   uses `WebhookSettings` links against libcurl (7.85 or newer).
+- `McpServerSettings.connections` (`ConnectionSettings`): idle, request-read and stalled-write
+  timeouts, the connection ceiling and the share of it one client may hold with event streams, on
+  every HTTP backend (TJC-9389). See `docs/transports.md`, "Connection limits".
 - `McpContext.principal`: the caller as `WebhookSettings` identified it, in event sources.
 - `McpError.notFound` (`-32023`), `forbidden` (`-32024`), `resourceExhausted` (`-32025`) and
   `unsupported` (`-32026`), and their `ErrorCodes`.
@@ -151,6 +154,23 @@ All of these concern what reaches a handler (TJC-9386).
   disagrees with its body is refused before dispatch. These headers were ignored there (TJC-9390).
 - `McpServerSettings.sessionPrincipal` ties a legacy session to the caller that opened it. A session
   id is documented as the credential it is (TJC-9390).
+- A client that vanishes without closing its connection loses it after two minutes on the socket
+  backend and on zio-http, by TCP keepalive, and one peer address can no longer hold every connection
+  with quiet event streams. A few hundred requests could occupy the socket backend until it was
+  restarted (TJC-9389).
+- zio-http closes a connection that is idle, whose request does not arrive or whose client does not
+  read its reply, and admits a bounded number of them. No timeout or limit applied before. The
+  documentation now says that it collects a request's body before the header checks run (TJC-9389).
+- zio-http on the NIO transport (GraalVM native images, Windows) notices that the client of a quiet
+  event stream has left. It kept the stream until its next message (TJC-9389).
+- Bun closes a connection that is idle, whose request does not arrive or whose client does not read
+  its reply. The runtime's own timeout was switched off for all of them (TJC-9389).
+- Bun: a client that disconnects stops its legacy call on a server with `stateless = true` and its
+  `httpRoutes` handler. Both ran on (TJC-9389).
+- Bun: `events/stream` and `subscriptions/listen` count open streams per client address whatever other
+  features are on. All clients shared one count, so one could use it up for everybody (TJC-9389).
+- Socket backend: a request that stops arriving is answered 408 when its time is up. The wait lasted
+  until `idleTimeout`, also when `requestReadTimeout` was shorter (TJC-9389).
 
 ### Compatibility
 
@@ -191,6 +211,20 @@ All of these concern what reaches a handler (TJC-9386).
 - Bun: a `Host` with an empty port (`example.com:`) is refused also when the guard is off.
 - A legacy POST that repeats `Mcp-Method`, `Mcp-Name` or an `Mcp-Param-*` header, or whose header
   contradicts its body, is 400 with `-32020`.
+- **HTTP connections are now closed when their client makes no progress**, on zio-http and Bun as
+  already on the socket backend: after 60 seconds without a request, 60 seconds plus one per 4 KiB for
+  a request to arrive, and 30 seconds of not reading a reply. Slow handlers and quiet streams are not
+  affected. Clients that keep connections open longer reconnect; raise
+  `McpServerSettings.connections` where they cannot.
+- zio-http accepts at most 4096 connections at a time; more wait. On zio-http and the socket backend
+  one peer address holds at most three quarters of the ceiling with event streams, and a further one is
+  answered 503. Behind a reverse proxy all clients share one address: raise
+  `connections.maxStreamsPerClient` there, and `connections.maxConnections` on zio-http.
+- Bun sends a comment (`: ping`) every 60 seconds on an open event stream also when `keepAliveInterval`
+  is unset.
+- `JvmSocketHttpBackend` and `NativeHttpBackend` read their limits from
+  `McpServerSettings.connections`; the defaults are the same. A backend built with `withSettings` keeps
+  the ones given there.
 - A request with a string id over 512 characters is answered `-32600` with a null id, and one with a
   `_meta.progressToken` over 512 characters `-32602`. A client response or cancellation with such an
   id is not matched to anything.
@@ -219,10 +253,10 @@ All of these concern what reaches a handler (TJC-9386).
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
-- `McpServerSettings` gained four fields: `events`, `acknowledgedUnenforcedSchemas`, `maskToolErrors`
-  and `sessionPrincipal`. The 25-field constructor, `apply` and `copy` of 1.3.0 stay as hidden
-  forwarders. Source code that uses `McpServerSettings.apply` as a function value, or matches all 25
-  fields in a pattern, needs the new fields.
+- `McpServerSettings` gained five fields: `events`, `acknowledgedUnenforcedSchemas`,
+  `maskToolErrors`, `sessionPrincipal` and `connections`. The 25-field constructor, `apply` and
+  `copy` of 1.3.0 stay as hidden forwarders. Source code that uses `McpServerSettings.apply` as a
+  function value, or matches all 25 fields in a pattern, needs the new fields.
 - `McpServerApp` has a new member `events`. An application object that already defines a member of
   that name must rename it.
 

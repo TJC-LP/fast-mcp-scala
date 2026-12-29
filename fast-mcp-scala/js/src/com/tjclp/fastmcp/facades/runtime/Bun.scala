@@ -29,15 +29,11 @@ object Bun extends js.Object:
   *   - `development = false` — Bun otherwise defaults to `NODE_ENV !== "production"` and renders a
   *     ~100 KB HTML debug page (stack traces, on-disk paths) for a rejected `fetch` promise.
   *   - `error` — last-resort callback for anything Bun still sees; returns a plain JSON 500.
-  *   - `idleTimeout` — seconds a connection may sit with no bytes in either direction before Bun
-  *     closes it. Bun's own default is 10 s (its timer is coarse: Bun 1.4.1 fires between ~9 and
-  *     ~12 s) and it applies to a per-request SSE response awaiting a slow tool, so with
-  *     `keepAliveInterval = None` any tool slower than that lost its reply — the socket was cut
-  *     mid-stream and the client saw only its own request timeout (dogfood finding D6 8.15). The
-  *     transport passes `0`, which disables the runtime's idle close: parity with the JVM listener
-  *     (zio-http's `Server.Config.default.idleTimeout` is `None`). A non-zero value is capped by
-  *     Bun at 255 s. Legacy session lifetime stays governed by `sessionIdleTimeout`, and
-  *     `keepAliveInterval` remains the knob for intermediaries with idle timers of their own.
+  *   - `idleTimeout` — seconds (at most 255, 0 for never) after which Bun closes a connection on
+  *     which nothing moves. Bun's own default is 10 s and applies while a handler runs as well,
+  *     which cut the reply of any slower tool. The transport passes
+  *     `McpServerSettings.connections.idleTimeout` and suspends it for each request it serves
+  *     (`BunConnection`).
   */
 trait BunServeOptions extends js.Object:
   val port: js.UndefOr[Int]
