@@ -73,12 +73,16 @@ private[fastmcp] final class ChangeHub(serverSettings: McpServerSettings):
     else
       val detach = registry.detach(session)
       // The two hooks are registered by the call that attached, once: a client may repeat
-      // `notifications/initialized` as often as it likes.
-      registry.attach(session, legacyAccepts(session), deliverLegacy(session)).flatMap { attached =>
-        if attached then
-          session.addFinalizer(ChangeHub.FinalizerKey)(detach) *> session.onOutboundClosed(detach)
-        else ZIO.unit
-      }
+      // `notifications/initialized` as often as it likes. One uninterruptible step: a client that
+      // disconnects interrupts this fiber, and an entry without its hooks would never be removed.
+      registry
+        .attach(session, legacyAccepts(session), deliverLegacy(session))
+        .flatMap { attached =>
+          if attached then
+            session.addFinalizer(ChangeHub.FinalizerKey)(detach) *> session.onOutboundClosed(detach)
+          else ZIO.unit
+        }
+        .uninterruptible
 
   private def legacyAccepts(session: Session)(topic: Topic): UIO[Boolean] =
     topic match
