@@ -192,7 +192,8 @@ class TaskTransportGuardTest extends AnyFunSuite with Matchers:
       response shouldBe None
       stats.total shouldBe 0
       stats.running shouldBe 0
-      stats.perOwner shouldBe empty
+      // The charge for the request ends with the task's fiber, which was only told to stop.
+      runUnsafe(Eventually("nothing is charged")(tm.stats)(_.perOwner.isEmpty))
       frame(
         router,
         session,
@@ -308,7 +309,8 @@ class TaskTransportGuardTest extends AnyFunSuite with Matchers:
       response shouldBe None
       stats.total shouldBe 0
       stats.running shouldBe 0
-      stats.perOwner shouldBe empty
+      // The charge for the request ends with the task's fiber, which was only told to stop.
+      runUnsafe(Eventually("nothing is charged")(tm.stats)(_.perOwner.isEmpty))
       runUnsafe(session.inflightIds) shouldBe empty
       runUnsafe(session.isTerminated) shouldBe true
     finally
