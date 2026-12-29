@@ -10,8 +10,8 @@ import zio.*
 import com.tjclp.fastmcp.core.{Cursor, ResourceDefinition}
 import com.tjclp.fastmcp.core.skills.*
 import com.tjclp.fastmcp.core.wire.{Resource, Skill, Skills}
-import com.tjclp.fastmcp.jsonrpc.McpError
-import com.tjclp.fastmcp.server.{McpContext, SkillSettings}
+import com.tjclp.fastmcp.jsonrpc.{McpError, McpErrorCarrier}
+import com.tjclp.fastmcp.server.{HandlerFailure, McpContext, SkillSettings}
 import com.tjclp.fastmcp.server.manager.ResourceSource
 
 /** The server-side skill catalog: an atomically swapped generation of immutable [[SkillSnapshot]]s
@@ -123,8 +123,7 @@ final class SkillRegistry[R] private (
     val static = g.snapshots.values.filter(_.listed).map(_.entry).toList
     ZIO
       .foreach(g.providers.toList)(p =>
-        p.list(context)
-          .mapError(providerFailure(p, "list", _))
+        ask(p, "list")(p.list(context))
           .flatMap(validateProviderEntries(p, _))
       )
       .map(dynamic => (static ++ dynamic.flatten).sortBy(_.uri))
@@ -162,8 +161,7 @@ final class SkillRegistry[R] private (
             g.providers.find(_.covers(uri)) match
               case None => ZIO.none
               case Some(p) =>
-                p.get(uri, context)
-                  .mapError(providerFailure(p, "get", _))
+                ask(p, "get")(p.get(uri, context))
                   .flatMap {
                     case None => ZIO.none
                     case Some(entry) =>
@@ -185,7 +183,7 @@ final class SkillRegistry[R] private (
       case None =>
         g.providers.find(_.covers(uri)) match
           case None => ZIO.none
-          case Some(p) => p.read(uri, context).mapError(providerFailure(p, "read", _))
+          case Some(p) => ask(p, "read")(p.read(uri, context))
 
   /** Direct children of a directory; `None` when `uri` is not a served directory. */
   def readDirectoryAll(uri: String, context: McpContext): ZIO[R, McpError, Option[List[Resource]]] =
@@ -196,8 +194,7 @@ final class SkillRegistry[R] private (
         g.providers.find(_.covers(uri)) match
           case None => ZIO.none
           case Some(p) =>
-            p.readDirectory(uri, context)
-              .mapError(providerFailure(p, "readDirectory", _))
+            ask(p, "readDirectory")(p.readDirectory(uri, context))
               .map(_.map(_.sortBy(_.name)))
 
   /** One page of `resources/directory/read`; `None` when `uri` is not a directory. */
@@ -242,13 +239,25 @@ final class SkillRegistry[R] private (
       (page, next)
     }
 
-  private def providerFailure(p: SkillProvider[R], op: String, e: Throwable): McpError =
-    e match
-      case m: McpError => m
-      case other =>
-        McpError.internalError(
-          s"skill provider for ${p.namespaces.map(_.render).mkString(", ")} failed in $op: ${Option(other.getMessage).getOrElse(other.getClass.getSimpleName)}"
+  /** Ask a provider. The client learns that it failed, the log why; an error the provider chose for
+    * the client is sent as it is.
+    */
+  private def ask[A](p: SkillProvider[R], op: String)(
+      answer: => ZIO[R, Throwable, A]
+  ): ZIO[R, McpError, A] =
+    HandlerFailure
+      .guarded(answer)
+      .tapError(
+        HandlerFailure.log(
+          s"The skill provider for ${p.namespaces.map(_.render).mkString(", ")} ($op)",
+          _
         )
+      )
+      .mapError {
+        case m: McpError => m
+        case c: McpErrorCarrier => c.toMcpError
+        case _ => McpError.internalError("The skill provider failed")
+      }
 
   /** A provider's entries must be valid and inside its namespaces — the server never republishes a
     * malformed entry as if it were its own.

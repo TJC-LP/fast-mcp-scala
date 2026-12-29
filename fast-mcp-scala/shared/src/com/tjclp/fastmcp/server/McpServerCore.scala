@@ -8,6 +8,7 @@ import zio.*
 import com.tjclp.fastmcp.codec.ArgumentDecodeFailure
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.core.skills.McpSkill
+import com.tjclp.fastmcp.jsonrpc.ArgumentError
 import com.tjclp.fastmcp.server.skills.SkillProvider
 import com.tjclp.fastmcp.server.manager.ContextualPromptHandler
 import com.tjclp.fastmcp.server.manager.ContextualToolHandler
@@ -496,21 +497,24 @@ object McpServerCore:
           case Some(name) => new NoSuchElementException(s"Missing required argument '$name'")
           case None =>
             failure.forField.getOrElse(
-              new RuntimeException(
+              new ArgumentError.Undecodable(
                 s"Failed to decode the arguments of tool '$tool': ${message.stripPrefix(decodePrefix)}"
               )
             )
       case _: IllegalArgumentException if message.startsWith(rejectPrefix) =>
-        new IllegalArgumentException(
+        new ArgumentError.Rejected(
           s"Arguments of tool '$tool' rejected: ${message.drop(rejectPrefix.length)}"
         )
       case e: RuntimeException
-          if e.getClass == classOf[RuntimeException] && message.startsWith(decodePrefix) =>
+          if (e.getClass == classOf[RuntimeException] || e.isInstanceOf[ArgumentError]) && message
+            .startsWith(decodePrefix) =>
         val detail = message.drop(decodePrefix.length)
         missingTopLevelMember(detail) match
           case Some(name) => new NoSuchElementException(s"Missing required argument '$name'")
           case None =>
-            new RuntimeException(s"Failed to decode the arguments of tool '$tool': $detail")
+            new ArgumentError.Undecodable(
+              s"Failed to decode the arguments of tool '$tool': $detail"
+            )
       case other => other
 
   /** `Some(name)` when a zio-json decode error says that the top-level member `name` is absent: the

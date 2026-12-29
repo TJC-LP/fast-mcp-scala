@@ -570,7 +570,15 @@ case class McpServerSettings(
     changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings(),
     // Optional io.modelcontextprotocol/events extension: heartbeats and caps of push streams, and
     // `listChanged`. Event types are registered with `McpServer.event`. See [[EventSettings]].
-    events: EventSettings = EventSettings()
+    events: EventSettings = EventSettings(),
+    // What a client reads when a tool fails with an exception. `false` (default): the exception's
+    // message, from which a model can often correct its call. `true`: the fixed text "Tool '<name>'
+    // failed", for tools whose exceptions may name paths, hosts or statements. Either way an
+    // `McpError`, an error with an `McpErrorCarrier` form and a refusal of the call's arguments keep
+    // their message, an exception without a message gives the fixed text, and the exception is in the
+    // server's log. Prompts, resources, completions, skill providers, extensions and event sources
+    // always answer with a fixed text.
+    maskToolErrors: Boolean = false
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger
@@ -595,8 +603,8 @@ case class McpServerSettings(
   private[fastmcp] lazy val hostGuardPolicy: transport.HostGuard.Policy =
     transport.HostGuard.policy(this)
 
-  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events`, which takes
-  // its default.
+  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events` and
+  // `maskToolErrors`, which take their defaults.
   private[fastmcp] def this(
       host: String,
       port: Int,
@@ -653,7 +661,7 @@ case class McpServerSettings(
       events = EventSettings()
     )
 
-  // Binary compatibility with 1.3.0: the 25-field `copy`. `events` keeps its value.
+  // Binary compatibility with 1.3.0: the 25-field `copy`. The later fields keep their values.
   private[fastmcp] def copy(
       host: String,
       port: Int,

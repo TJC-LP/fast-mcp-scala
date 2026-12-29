@@ -9,7 +9,7 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.ResourceDefinition
 import com.tjclp.fastmcp.jsonrpc.{McpError, McpErrorCarrier}
-import com.tjclp.fastmcp.server.McpContext
+import com.tjclp.fastmcp.server.{HandlerFailure, McpContext}
 
 /** Function type for resource handlers.
   *
@@ -229,7 +229,9 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
   ): ZIO[R, Throwable, (Option[String], String | Array[Byte])] =
     Option(staticResources.get(uri)) match
       case Some((definition, handler)) =>
-        handler()
+        HandlerFailure
+          .guarded(handler())
+          .tapError(HandlerFailure.logHidden(s"Resource '${definition.uri}'", _))
           .mapBoth(
             e => new ResourceAccessError(s"Error accessing static resource '$uri'", Some(e)),
             body => (definition.mimeType, body)
@@ -240,8 +242,10 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
             .foldLeft(sources.get())(Option.empty[(Option[String], String | Array[Byte])]) {
               case (found @ Some(_), _) => ZIO.succeed(found)
               case (None, source) if source.owns(uri) =>
-                source
-                  .read(uri, context)
+                HandlerFailure
+                  .guarded(source.read(uri, context))
+                  // A source that failed with an `McpError` has logged what there was to log.
+                  .tapError(HandlerFailure.log("A resource source", _))
                   .mapError(e =>
                     new ResourceAccessError(s"Error accessing resource '$uri'", Some(e))
                   )
@@ -252,7 +256,9 @@ class ResourceManager[R] extends Manager[ResourceDefinition]:
           case None =>
             findMatchingTemplate(uri) match
               case Some((_, definition, handler, params)) =>
-                handler(params)
+                HandlerFailure
+                  .guarded(handler(params))
+                  .tapError(HandlerFailure.logHidden(s"Resource template '${definition.uri}'", _))
                   .mapBoth(
                     e =>
                       new ResourceAccessError(
@@ -325,3 +331,5 @@ class ResourceRegistrationError(message: String, cause: Option[Throwable] = None
 
 class ResourceAccessError(message: String, cause: Option[Throwable] = None)
     extends ResourceError(message, cause)
+    with McpErrorCarrier:
+  def toMcpError: McpError = McpError.internalError(message)

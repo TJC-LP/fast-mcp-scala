@@ -11,6 +11,7 @@ import zio.json.ast.Json
 
 import codec.DefaultDecodeContext
 import core.*
+import jsonrpc.ArgumentError
 import server.*
 
 /** Context-aware tool handler.
@@ -293,4 +294,4 @@ class ToolExecutionError(message: String, cause: Option[Throwable] = None)
   * `ToolManager.callTool` before the handler runs; on the wire it becomes an `isError` tool result
   * carrying the message, like any other failed call.
   */
-class ToolArgumentError(message: String) extends ToolError(message)
+class ToolArgumentError(message: String) extends ToolError(message) with ArgumentError
