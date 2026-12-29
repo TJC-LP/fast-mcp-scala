@@ -366,15 +366,19 @@ final class McpServer[R](
     */
   override def runStdio(): ZIO[R, Throwable, Unit] =
     StdioLogging.redirectDefaultLoggers {
-      buildRouterWithTasks.flatMap { (router, tm) =>
-        servingWebhooks(backend.serveStdio(router, settings))
-          .ensuring(tm.fold(ZIO.unit)(_.shutdown))
+      backend.containingStackOverflow {
+        buildRouterWithTasks.flatMap { (router, tm) =>
+          servingWebhooks(backend.serveStdio(router, settings))
+            .ensuring(tm.fold(ZIO.unit)(_.shutdown))
+        }
       }
     }
 
   override def runHttp()(using http: HttpTransportBackend): ZIO[R, Throwable, Unit] =
-    buildRouterWithTasks.flatMap { (router, tm) =>
-      servingWebhooks(http.serveHttp(router, settings)).ensuring(tm.fold(ZIO.unit)(_.shutdown))
+    backend.containingStackOverflow {
+      buildRouterWithTasks.flatMap { (router, tm) =>
+        servingWebhooks(http.serveHttp(router, settings)).ensuring(tm.fold(ZIO.unit)(_.shutdown))
+      }
     }
 
 /** The public `McpServer` factory — one definition for both platforms (replaces the per-platform

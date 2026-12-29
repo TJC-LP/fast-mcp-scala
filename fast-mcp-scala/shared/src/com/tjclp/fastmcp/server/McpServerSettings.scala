@@ -576,7 +576,15 @@ case class McpServerSettings(
     // starts it logs one WARN for every other such tool, because clients are told of the constraint
     // and the handler receives values that break it. List a tool here once its handler or decoder
     // checks what the schema only advertises. See `McpServer.toolInputValidation`.
-    acknowledgedUnenforcedSchemas: Set[String] = Set.empty
+    acknowledgedUnenforcedSchemas: Set[String] = Set.empty,
+    // What a client reads when a tool fails with an exception. `false` (default): the exception's
+    // message, from which a model can often correct its call. `true`: the fixed text "Tool '<name>'
+    // failed", for tools whose exceptions may name paths, hosts or statements. Either way an
+    // `McpError`, an error with an `McpErrorCarrier` form and a refusal of the call's arguments keep
+    // their message, an exception without a message gives the fixed text, and the exception is in the
+    // server's log. Prompts, resources, completions, skill providers, extensions and event sources
+    // always answer with a fixed text.
+    maskToolErrors: Boolean = false
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger

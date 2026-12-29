@@ -218,7 +218,12 @@ anything else is checked: the validator and the decoder could otherwise each loo
 
 - `pattern` and `patternProperties`. Matching a client-supplied string with a backtracking regular
   expression engine is not linear-time, so the server does not evaluate patterns. Check the string
-  in the handler, or in an `McpInputCodec` decoder as in the example below.
+  in the handler, or in an `McpInputCodec` decoder as in the example below. Do it without handing the
+  client the same problem: bound the length first (`maxLength` is enforced), and do not match a
+  client's string against an expression with a repeated group or alternation (`(a|b)*`, `(\w+,)+`).
+  In `java.util.regex` those recurse once per repetition. The `StackOverflowError` that follows fails
+  the call on the JVM and can end the process on Scala Native
+  ([When a handler fails](./transports.md#when-a-handler-fails)).
 - `format`, `multipleOf`, `uniqueItems`, `minProperties`, `maxProperties`, `propertyNames`,
   `contains` / `minContains` / `maxContains`, `dependentRequired` / `dependentSchemas` /
   `dependencies`, `if` / `then` / `else`, `unevaluatedProperties` / `unevaluatedItems`, the

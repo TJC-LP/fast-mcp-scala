@@ -56,6 +56,28 @@ All of these concern what reaches a handler (TJC-9386).
 - `McpContext.elicit` returns an accepted answer only if it conforms to `requestedSchema`, and `elicit`
   and `elicitUrl` accept no action but `accept`, `decline` and `cancel`.
 
+- **A `StackOverflowError` in a handler no longer ends the JVM server** (TJC-9387). A client that
+  could make a tool, prompt, resource, completion, event source or extension recurse with the length
+  of its input ended the process for everybody. The call now fails, on zio-http, the socket backend
+  and stdio. An `OutOfMemoryError` stays fatal.
+- **Malformed UTF-8 on stdin no longer ends the JVM stdio server** (TJC-9387). It is read as U+FFFD,
+  as on Scala Native and Bun, and the frames around it are answered.
+- **A defect in a handler is answered with a fixed text and logged** (TJC-9387). The `-32603` reply
+  carried the exception's message, and nothing was logged. A handler that throws before it returns
+  its effect, and a result encoder that throws, now fail like the effect itself, on both registration
+  paths.
+- **Failing prompts, completions, extension methods, event sources and settings callbacks no longer
+  send the exception's message to the client** (TJC-9387). They answer with a fixed text, and the
+  exception is logged.
+- **A failing skill provider no longer sends its exception's message to the client** (TJC-9387), in
+  `skills/list`, `skills/get` and `resources/directory/read`.
+- **`McpServerSettings.maskToolErrors`** (TJC-9387) keeps the messages of tool exceptions from the
+  client; it is off by default. In either case the exception is now logged, and its class name is no
+  longer sent when it has no message.
+- **Overlapping resource templates are resolved the same way every time, most specific first**
+  (TJC-9387). Which of `repos://private/{name}` and `repos://{owner}/{name}` answered depended on hash
+  order. A template that differs from a registered one only in placeholder names now replaces it.
+
 ### Compatibility
 
 - **Calls that were accepted and are now refused** (`isError`, or an error reply for prompts and
@@ -74,13 +96,21 @@ All of these concern what reaches a handler (TJC-9386).
   expands, not to a jar compiled against 1.0.0 to 1.3.0.
 - New WARN lines at startup. Tools with `java.time`, `UUID`, `URI` or `Set` parameters are among those
   reported, although their decoders do the check.
+- Replies change where a handler fails with an exception that is not an `McpError`; the codes are the
+  same. Prompts say `Error rendering prompt '<name>'` without the cause; completions, extension methods
+  and event sources `Internal error`, `Invalid argument`, `Invalid params` or `Operation timed out`;
+  skill providers `The skill provider failed`. `McpError.fromThrowable` returns these texts too. Fail
+  with an `McpError` to tell the client something. A tool's defect (`ZIO.die`, a throw outside the
+  effect) is now an `isError` result like any other tool failure, not a `-32603` error.
+- Exceptions from handlers now appear in the server's log, as warnings with a stack trace.
+- When several resource templates match a URI, another one than before may answer. See the README.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
   named `events/list`, `events/poll`, `events/stream`, `events/subscribe` or `events/unsubscribe`:
   the library owns them now.
-- `McpServerSettings` gained two fields, `events` and `acknowledgedUnenforcedSchemas`. The 25-field
-  constructor, `apply` and `copy` of 1.3.0 stay as hidden forwarders. Source code that uses
-  `McpServerSettings.apply` as a function value, or matches all 25 fields in a pattern, needs the new
-  fields.
+- `McpServerSettings` gained three fields: `events`, `acknowledgedUnenforcedSchemas` and
+  `maskToolErrors`. The 25-field constructor, `apply` and `copy` of 1.3.0 stay as hidden forwarders.
+  Source code that uses `McpServerSettings.apply` as a function value, or matches all 25 fields in a
+  pattern, needs the new fields.
 - `McpServerApp` has a new member `events`. An application object that already defines a member of
   that name must rename it.
 

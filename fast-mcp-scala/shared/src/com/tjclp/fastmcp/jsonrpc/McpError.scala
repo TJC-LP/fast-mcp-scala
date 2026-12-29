@@ -27,6 +27,13 @@ final case class McpError(
 trait McpErrorCarrier:
   def toMcpError: McpError
 
+/** A failure the library raises about the arguments of a call. Its message is for the caller. */
+private[fastmcp] trait ArgumentError extends Throwable
+
+private[fastmcp] object ArgumentError:
+  final class Undecodable(message: String) extends RuntimeException(message) with ArgumentError
+  final class Rejected(message: String) extends IllegalArgumentException(message) with ArgumentError
+
 object McpError:
 
   // Never crosses the wire. It tunnels an MRTR interim result through user handler error channels
@@ -168,24 +175,39 @@ object McpError:
       case e: McpError => e.code == TaskHandoffSentinel
       case _ => false
 
-  /** Map an arbitrary throwable to an `McpError`. Ports the classification the old
-    * `ErrorMapper.errorMessage` did, but produces a structured protocol error rather than a string.
-    * Used at the dispatch boundary when a handler fails with a non-`McpError` throwable.
+  /** Map a handler's failure to the error the client is sent. An `McpError`, a [[McpErrorCarrier]]
+    * and the library's own argument errors say what they say. Of any other exception only the code
+    * is derived; the text is fixed, because an exception's message was not written for the client
+    * (paths, host names, statements). `server.HandlerFailure` logs what is left out here.
     */
   def fromThrowable(err: Throwable): McpError =
+    val message = Option.when(isForClient(err))(err.getMessage)
     err match
       case e: McpError => e
       case c: McpErrorCarrier => c.toMcpError
       case _: java.util.concurrent.TimeoutException =>
-        McpError.internalError(s"Operation timed out: ${msg(err)}")
+        McpError.internalError("Operation timed out")
       case _: IllegalArgumentException =>
-        McpError.invalidParams(s"Invalid argument: ${msg(err)}")
+        McpError.invalidParams(message.fold("Invalid argument")(m => s"Invalid argument: $m"))
       // Missing request data (e.g. a required argument key absent on the annotation path) is a
       // request problem (-32602), not a server fault.
       case _: NoSuchElementException =>
-        McpError.invalidParams(msg(err))
+        McpError.invalidParams(message.getOrElse("Invalid params"))
       case _ =>
-        McpError.internalError(msg(err))
+        McpError.internalError(message.getOrElse("Internal error"))
 
-  private def msg(err: Throwable): String =
-    Option(err.getMessage).getOrElse(s"Internal error: ${err.getClass.getSimpleName}")
+  /** Whether `err` was raised for the client to read: by an author who chose an error with a wire
+    * form, or by the library about the arguments of the call.
+    */
+  private[fastmcp] def isForClient(err: Throwable): Boolean =
+    err match
+      case _: McpError | _: McpErrorCarrier => true
+      case _ => isArgumentError(err)
+
+  private[fastmcp] def isArgumentError(err: Throwable): Boolean =
+    err match
+      case _: ArgumentError => true
+      // Thrown by the code the annotation macros expand, in jars of any 1.x release too.
+      case e: NoSuchElementException =>
+        Option(e.getMessage).exists(_.startsWith("Missing required argument '"))
+      case _ => false

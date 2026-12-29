@@ -113,7 +113,7 @@ def pushed(created: Hub[Created]): McpEvent[IncidentFilter, Incident, Any] =
 ```
 
 The function runs once per stream, in a `Scope` that is closed when the stream ends. If it fails, the
-client gets the error and no stream is opened. `EventFeed.live` is a feed without replay: its cursors
+client gets an error and no stream is opened. `EventFeed.live` is a feed without replay: its cursors
 are `null`, and what happens while a client is disconnected is lost to it. A source with a history
 returns `EventFeed(cursor, updates, truncated)` and starts after `subscription.cursor`:
 
@@ -284,6 +284,9 @@ different header is a 400 with `-32020`, as for `tools/call`. An invalid annotat
 registration.
 
 ## Errors
+
+An `McpError` from an event source is sent as it is. Of any other exception the client learns only that
+the source failed (`Internal error`); the exception is in the server's log.
 
 | Code | Constructor | When |
 | --- | --- | --- |
