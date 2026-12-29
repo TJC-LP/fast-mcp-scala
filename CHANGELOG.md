@@ -69,6 +69,9 @@ All of these concern what reaches a handler (TJC-9386).
   parts of the tool's schema.
 - **Advertised schemas that change**: members renamed by `@jsonField` / `@jsonMemberNames`, the added
   `type`, and rewritten `$ref`s, all described above.
+- **What is derived at compile time needs a recompile**: the names from `@jsonField` and
+  `@jsonMemberNames`, the refused annotations and the kept `$ref`s apply to schemas that this release
+  expands, not to a jar compiled against 1.0.0 to 1.3.0.
 - New WARN lines at startup. Tools with `java.time`, `UUID`, `URI` or `Set` parameters are among those
   reported, although their decoders do the check.
 - `McpExtension` can no longer register the identifier `io.modelcontextprotocol/events` or a method
