@@ -1071,9 +1071,9 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       // `start` ran when the stream was built, so the controller is known.
       reqQueue
         .onCutOff(
-          ZIO.succeed(connection.endStalled()) *> ZIO.suspendSucceed(
-            ZIO.foreachDiscard(streamController)(finish)
-          )
+          // In this order: `finish` sets the time an ended stream has.
+          ZIO.suspendSucceed(ZIO.foreachDiscard(streamController)(finish)) *>
+            ZIO.succeed(connection.endStalled())
         )
         .as(response)
     }
