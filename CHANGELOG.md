@@ -34,24 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **A cancelled or expired task stays charged for its request while its body runs** (TJC-9391). The
-  byte budgets of `TaskSettings` released the charge when the task ended, although a synchronous
-  body still held the request, so a client could make the server keep several times the configured
-  bytes. The charge now ends with the body, on `tasks/cancel`, TTL expiry, session release and
-  shutdown.
-- **Legacy task limits apply per client, not per session** (TJC-9391). One client could open many
-  legacy sessions and fill the pool that all legacy clients share. The running, stored and byte
-  limits now hold across all sessions of one peer address (or `TaskSettings.ownerKey`).
-- **Task limits per user behind a proxy** (TJC-9391). `TaskOwnerKey.Custom` never saw the identity an
-  authenticating proxy forwards, so users behind one could not be told apart.
-  `TaskOwnerKey.CustomWithHeaders` can read the headers listed in `contextHeaders`. See
-  `docs/tasks.md`, "Per-client limits behind a proxy".
-- **Input request keys use SHA-256** (TJC-9391). The key that ties an answer to its question was a
-  64-bit FNV-1a hash, for which two questions with the same key can be constructed; asked in
-  parallel, one could receive the other's answer.
-
-### Security
-
 All of these concern what reaches a handler (TJC-9386).
 
 - Annotated `@Tool`, `@Prompt` and `@Resource` methods decode under the server's `limits`. They used
@@ -133,6 +115,21 @@ All of these concern what reaches a handler (TJC-9386).
 - Every open `subscriptions/listen` counts towards `changeNotifications.maxListeners` and
   `maxListenersPerClient`, and `subscriptions/listen` and `events/stream` refuse a request with
   oversized metadata, which was kept for as long as the stream was open (TJC-9388).
+- **A cancelled or expired task stays charged for its request while its body runs** (TJC-9391). The
+  byte budgets of `TaskSettings` released the charge when the task ended, although a synchronous
+  body still held the request, so a client could make the server keep several times the configured
+  bytes. The charge now ends with the body, on `tasks/cancel`, TTL expiry, session release and
+  shutdown.
+- **Legacy task limits apply per client, not per session** (TJC-9391). One client could open many
+  legacy sessions and fill the pool that all legacy clients share. The running, stored and byte
+  limits now hold across all sessions of one peer address (or `TaskSettings.ownerKey`).
+- **Task limits per user behind a proxy** (TJC-9391). `TaskOwnerKey.Custom` never saw the identity an
+  authenticating proxy forwards, so users behind one could not be told apart.
+  `TaskOwnerKey.CustomWithHeaders` can read the headers listed in `contextHeaders`. See
+  `docs/tasks.md`, "Per-client limits behind a proxy".
+- **Input request keys use SHA-256** (TJC-9391). The key that ties an answer to its question was a
+  64-bit FNV-1a hash, for which two questions with the same key can be constructed; asked in
+  parallel, one could receive the other's answer.
 
 ### Compatibility
 
