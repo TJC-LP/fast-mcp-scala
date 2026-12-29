@@ -1109,7 +1109,10 @@ class TaskManager[R] private[manager] (
     val settled = settle(taskId, exit)
     val nowMs = System.currentTimeMillis()
     val nowMono = clock.monotonicMs()
+    // A failure of the body was logged where it was mapped to its error; a defect was not.
+    val defect = exit.causeOption.filter(cause => fromBody && cause.defects.nonEmpty)
     for
+      _ <- ZIO.foreachDiscard(defect)(ZIO.logWarningCause("A task ended with a defect", _))
       recorded <- storeRef.modify { s0 =>
         val s = if fromBody then s0.bodyEnded(taskId) else s0
         s.entries.get(taskId) match

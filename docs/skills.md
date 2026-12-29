@@ -331,6 +331,9 @@ Rules the registry enforces:
   routed to it, and namespaces may not overlap published skills or other providers;
 - entries it returns are validated (`SkillVerifier.validateEntry`) and must lie within its
   namespaces — an invalid or out-of-namespace entry is a server-side `-32603`, never republished;
+- a call that fails is answered with `-32603` `The skill provider failed`, and the exception is
+  logged; fail with an `McpError` to choose what `skills/list`, `skills/get` and
+  `resources/directory/read` answer;
 - `list` may return a subset or nothing; `get` must answer for everything the provider serves;
 - a provider whose content is generated returns `SkillResources.Dynamic` and must not advertise
   digests it cannot honour on read; the `frontmatter` of an entry must equal the frontmatter of the

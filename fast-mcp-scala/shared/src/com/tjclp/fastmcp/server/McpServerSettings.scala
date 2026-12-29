@@ -570,7 +570,21 @@ case class McpServerSettings(
     changeNotifications: ChangeNotificationSettings = ChangeNotificationSettings(),
     // Optional io.modelcontextprotocol/events extension: heartbeats and caps of push streams, and
     // `listChanged`. Event types are registered with `McpServer.event`. See [[EventSettings]].
-    events: EventSettings = EventSettings()
+    events: EventSettings = EventSettings(),
+    // Names of tools (and event types) whose `inputSchema` may declare constraints the server does not enforce
+    // (`pattern`, `format`, `uniqueItems`, a `$ref` that leads nowhere, ...). When the server
+    // starts it logs one WARN for every other such tool, because clients are told of the constraint
+    // and the handler receives values that break it. List a tool here once its handler or decoder
+    // checks what the schema only advertises. See `McpServer.toolInputValidation`.
+    acknowledgedUnenforcedSchemas: Set[String] = Set.empty,
+    // What a client reads when a tool fails with an exception. `false` (default): the exception's
+    // message, from which a model can often correct its call. `true`: the fixed text "Tool '<name>'
+    // failed", for tools whose exceptions may name paths, hosts or statements. Either way an
+    // `McpError`, an error with an `McpErrorCarrier` form and a refusal of the call's arguments keep
+    // their message, an exception without a message gives the fixed text, and the exception is in the
+    // server's log. Prompts, resources, completions, skill providers, extensions and event sources
+    // always answer with a fixed text.
+    maskToolErrors: Boolean = false
 ):
   require(!stdioDrainTimeout.isNegative, "McpServerSettings.stdioDrainTimeout must be >= 0")
   // The upper bound is what the field can carry: it is written as whole milliseconds, a larger
@@ -595,8 +609,8 @@ case class McpServerSettings(
   private[fastmcp] lazy val hostGuardPolicy: transport.HostGuard.Policy =
     transport.HostGuard.policy(this)
 
-  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events`, which takes
-  // its default.
+  // Binary compatibility with 1.3.0: the 25-field constructor, from before `events`. It and the
+  // later fields take their defaults.
   private[fastmcp] def this(
       host: String,
       port: Int,
@@ -653,7 +667,7 @@ case class McpServerSettings(
       events = EventSettings()
     )
 
-  // Binary compatibility with 1.3.0: the 25-field `copy`. `events` keeps its value.
+  // Binary compatibility with 1.3.0: the 25-field `copy`. The later fields keep their values.
   private[fastmcp] def copy(
       host: String,
       port: Int,
@@ -1187,8 +1201,10 @@ object McpServerSettings:
   * `maxValues`, `maxNumberDigits`, `maxNumberExponent`) answer JSON-RPC `-32700` (HTTP 400) before
   * any dispatch work and never mint a session; the URI and subscription bounds answer `-32602`. The
   * same JSON bounds apply to JSON embedded in string arguments and, for numbers, in front of every
-  * argument decoder (`-32602` there). Limits cannot be disabled, only moved inside the documented
-  * bounds — the constructor `require`s make a misconfiguration fail fast at construction.
+  * argument decoder (`-32602` there), for typed contracts and annotated methods; only handlers in a
+  * jar whose annotations were expanded by 1.0.0 to 1.3.0 decode under the default limits. Limits
+  * cannot be disabled, only moved inside the documented bounds — the constructor `require`s make a
+  * misconfiguration fail fast at construction.
   *
   * The frame check is one linear pass over the raw text before the parser allocates anything (about
   * a nanosecond per character on the JVM, less for long strings, with two small scratch arrays per

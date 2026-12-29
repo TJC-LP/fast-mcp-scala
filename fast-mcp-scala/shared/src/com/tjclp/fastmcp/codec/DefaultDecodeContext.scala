@@ -6,7 +6,9 @@ import scala.reflect.ClassTag
 import zio.json.*
 import zio.json.ast.Json
 
-import com.tjclp.fastmcp.core.McpDecodeContext
+import com.tjclp.fastmcp.core.{FloatNarrowing, McpDecodeContext}
+import com.tjclp.fastmcp.jsonrpc.ArgumentError
+import com.tjclp.fastmcp.server.manager.ToolArgumentError
 
 /** The single, platform-neutral [[McpDecodeContext]] for the native core.
   *
@@ -75,7 +77,7 @@ final class DefaultDecodeContext(
     rawValue match
       case t: T => t
       case other =>
-        throw new RuntimeException(
+        throw new ArgumentError.Undecodable(
           s"Failed to convert value for parameter '$name': $other"
         )
 
@@ -83,7 +85,7 @@ final class DefaultDecodeContext(
     parseBounded(name, rawJson, "array") match
       case Json.Arr(elems) => elems.toList.map(DefaultDecodeContext.fromJsonAst)
       case other =>
-        throw new RuntimeException(
+        throw new ArgumentError.Undecodable(
           s"Expected JSON array for '$name', got: ${JsonLimits.typeName(other)}"
         )
 
@@ -92,7 +94,7 @@ final class DefaultDecodeContext(
       case Json.Obj(fields) =>
         fields.iterator.map((k, v) => k -> DefaultDecodeContext.fromJsonAst(v)).toMap
       case other =>
-        throw new RuntimeException(
+        throw new ArgumentError.Undecodable(
           s"Expected JSON object for '$name', got: ${JsonLimits.typeName(other)}"
         )
 
@@ -106,14 +108,14 @@ final class DefaultDecodeContext(
     */
   private def parseBounded(name: String, rawJson: String, kind: String): Json =
     def reject(violation: JsonLimits.Violation): Nothing =
-      throw new IllegalArgumentException(s"JSON $kind for '$name' rejected: ${violation.message}")
+      throw new ArgumentError.Rejected(s"JSON $kind for '$name' rejected: ${violation.message}")
     JsonLimits.preScan(rawJson, Int.MaxValue, bounds).foreach(reject)
     rawJson.fromJson[Json] match
       case Right(json) =>
         JsonLimits.validate(json, bounds).foreach(reject)
         json
       case Left(err) =>
-        throw new RuntimeException(s"Failed to parse JSON $kind for '$name': $err")
+        throw new ArgumentError.Undecodable(s"Failed to parse JSON $kind for '$name': $err")
 
   override def writeValueAsString(value: Any): String =
     DefaultDecodeContext.guardDepth(DefaultDecodeContext.toJsonAst(value).toJson)
@@ -133,7 +135,7 @@ object DefaultDecodeContext:
     try body
     catch
       case _: StackOverflowError =>
-        throw new IllegalArgumentException("argument value is nested too deeply to encode")
+        throw new ArgumentError.Rejected("argument value is nested too deeply to encode")
 
   /** Decode a raw argument through zio-json's guarded `fromJsonAST`. Decoders that override
     * `unsafeFromJsonAST` (derived case classes, primitives, `Option`, `Json`, collections) decode
@@ -153,8 +155,12 @@ object DefaultDecodeContext:
     * not refused on sight (it may be bound for a `String`); the decoded value is checked instead,
     * and refused if a `BigDecimal` outside the window came out of it — inside case classes, tuples,
     * `Option`, `Either`, arrays and standard collections; a class of its own that a custom decoder
-    * builds around a `BigDecimal` is not opened. The legacy path of a custom context is not checked
-    * here: the server itself always decodes with a [[DefaultDecodeContext]].
+    * builds around a `BigDecimal` is not opened.
+    *
+    * A number that became a `Double` or `Float` is refused, too, when it is not a finite value of
+    * that type, or became zero without being zero; so are the strings `"NaN"` and `"Infinity"` when
+    * they were read as numbers. See [[core.FloatNarrowing]]. The legacy path of a custom context is
+    * not checked here: the server itself always decodes with a [[DefaultDecodeContext]].
     *
     * PUBLIC and stable: it is the target of the inline `derivedZioJsonDecoder` given and of the
     * macro-generated per-parameter decoders, so it is spliced into user compilation units.
@@ -180,6 +186,16 @@ object DefaultDecodeContext:
               JsonLimits
                 .decodedNumberViolation(value, default.bounds)
                 .foreach(rejectNumber(name, _))
+            // The same for a number that a `Double` or a `Float` cannot hold, and for one that
+            // satisfies the tool's schema only as long as it is not rounded.
+            scan.judged
+              .flatMap(FloatNarrowing.broken(ast, value, _))
+              .foreach(reason => throw new ToolArgumentError(reason))
+            if scan.extreme && FloatNarrowing.outOfRange(ast, value) then
+              throw new ArgumentError.Rejected(
+                s"Parameter '$name' rejected: a number is outside the range of the parameter's " +
+                  "type, or not finite"
+              )
             value
           case Left(err) => throw new ArgumentDecodeFailure(name, err, ast)
       case other =>
@@ -189,7 +205,7 @@ object DefaultDecodeContext:
         decoder.decodeJson(json) match
           case Right(value) => value
           case Left(err) =>
-            throw new RuntimeException(
+            throw new ArgumentError.Undecodable(
               s"Failed to decode parameter '$name' from JSON: $err. Value: $json"
             )
 
@@ -199,7 +215,7 @@ object DefaultDecodeContext:
       value.fold("")(v => s". Value: ${preview(v)}")
 
   private def rejectNumber(name: String, violation: JsonLimits.Violation): Nothing =
-    throw new IllegalArgumentException(s"Parameter '$name' rejected: ${violation.message}")
+    throw new ArgumentError.Rejected(s"Parameter '$name' rejected: ${violation.message}")
 
   /** Render a failing value for the error message — guarded and truncated, so an error body never
     * amplifies the offending input.
@@ -276,7 +292,8 @@ private[fastmcp] final class ArgumentDecodeFailure(
     val value: Json
 ) extends RuntimeException(
       DefaultDecodeContext.decodeFailureMessage(parameter, reason, Some(value))
-    ):
+    )
+    with ArgumentError:
 
   /** The same failure, named after the member of `value` that zio-json's error path starts with.
     *
@@ -299,5 +316,7 @@ private[fastmcp] final class ArgumentDecodeFailure(
         case Json.Obj(fields) => fields.collectFirst { case (key, v) if key == field => v }
         case _ => None
       Option.when(field.nonEmpty)(
-        new RuntimeException(DefaultDecodeContext.decodeFailureMessage(field, rest, member))
+        new ArgumentError.Undecodable(
+          DefaultDecodeContext.decodeFailureMessage(field, rest, member)
+        )
       )

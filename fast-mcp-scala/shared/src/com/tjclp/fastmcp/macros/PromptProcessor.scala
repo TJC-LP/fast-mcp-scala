@@ -104,7 +104,7 @@ private[macros] object PromptProcessor extends AnnotationProcessorBase:
             '{ (wireArgs: Map[String, Any], ctxOpt: Option[McpContext]) =>
               ZIO.attempt {
                 val result = MapToFunctionMacro
-                  .callByMap($methodRefExpr)
+                  .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                   .asInstanceOf[Map[String, Any] => Any]($withContext(wireArgs, ctxOpt))
                 $coerceMessages(result)
               }
@@ -114,7 +114,7 @@ private[macros] object PromptProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any]($withContext(wireArgs, ctxOpt))
                     .asInstanceOf[ZIO[rMethod, Any, Any]]
                     .mapError {
@@ -129,7 +129,7 @@ private[macros] object PromptProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   val result = MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any]($withContext(wireArgs, ctxOpt))
                     .asInstanceOf[scala.util.Try[Any]]
                   ZIO.fromTry(result)
@@ -141,7 +141,7 @@ private[macros] object PromptProcessor extends AnnotationProcessorBase:
               ZIO
                 .suspend {
                   val result = MapToFunctionMacro
-                    .callByMap($methodRefExpr)
+                    .callByMap($methodRefExpr, MacroUtils.decodeContextOf($server))
                     .asInstanceOf[Map[String, Any] => Any]($withContext(wireArgs, ctxOpt))
                     .asInstanceOf[Either[Throwable, Any]]
                   ZIO.fromEither(result)

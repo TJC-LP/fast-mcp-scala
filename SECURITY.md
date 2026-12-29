@@ -132,6 +132,18 @@ Hardening knobs worth knowing when you deploy over HTTP
   tasks are released even when the request that removed it is itself cut short.
 - Transport failures and defects answer a fixed JSON-RPC error (400/413/500) with no exception
   text, stack trace, or path, on the JVM and on Bun regardless of `NODE_ENV`.
+- An exception from a prompt, resource, completion, skill provider, extension or event source is
+  answered with a fixed text and logged on the server. **A tool is the exception**: its exception's
+  message is sent to the client, because models use it to correct their calls. Set
+  `maskToolErrors = true` when your tools can throw exceptions that name paths, hosts or statements;
+  an `McpError` still reaches the client
+  ([docs/transports.md](docs/transports.md#when-a-handler-fails)).
+- On the JVM a handler that overflows the stack fails its own call and not the server. An
+  `OutOfMemoryError` ends the process. On Scala Native a stack overflow can end the process too, so
+  a handler there must bound what it recurses over, regular expressions included.
+- A resource URI that several templates match is served by the most specific one
+  ([README.md](README.md#resources-static-and-templated)), so a stricter handler for `repos://private/{name}` is not
+  bypassed by one for `repos://{owner}/{name}`.
 - Modern Tasks IDs are bearer handles: possession grants access to that task
   ([docs/tasks.md](docs/tasks.md)). Per-client task caps are keyed on the peer address the HTTP
   transport supplies (`TaskOwnerKey.Transport`); behind a reverse proxy every client collapses to
@@ -149,12 +161,18 @@ Hardening knobs worth knowing when you deploy over HTTP
 - Each tool's advertised `inputSchema` is enforced on `tools/call` before the handler runs
   (`validateToolInput`, on by default, every transport and platform): a value outside a declared
   `enum`, bound, length, type, `required` list or `additionalProperties` rule is answered with an
-  `isError` result and never reaches the handler. The built-in validator covers a documented
+  `isError` result and never reaches the handler. That holds for the value the handler receives: a
+  number that breaks a constraint only after it was rounded to a `Double` or `Float` parameter is
+  refused, as is one the type cannot hold, and an object that repeats a member name is refused
+  whole. The built-in validator covers a documented
   subset of JSON Schema and deliberately does not evaluate `pattern` (no backtracking regular
   expression is ever run on client input), `format`, `multipleOf` or `uniqueItems`; a handler
   that relies on one of those, or that runs with validation switched off, must check it itself.
+  The server logs a WARN at startup for each tool that declares a keyword it does not enforce, and
   `McpServer.toolInputValidation` lists, per tool, whether enforcement is on and which declared
   keywords are skipped ([docs/custom-types.md](docs/custom-types.md#what-the-server-enforces)).
+  The answer to `McpContext.elicit` is held to the `requestedSchema` by the same validator, and only
+  the actions `accept`, `decline` and `cancel` are delivered.
   Schema validation is input hygiene, not authorization.
 - `scanAnnotations` binds each `@Tool` / `@Resource` / `@Prompt` to the exact annotated overload,
   and duplicate registrations within one object are compile-time errors, so the advertised schema

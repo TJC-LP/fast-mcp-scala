@@ -17,6 +17,7 @@ import com.tjclp.fastmcp.core.{
 }
 import com.tjclp.fastmcp.core.wire.EmptyResult
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError, RequestId}
+import com.tjclp.fastmcp.server.HandlerFailure
 import com.tjclp.fastmcp.server.manager.{
   RetainedBytes,
   TaskInput,
@@ -211,9 +212,8 @@ final class TaskMiddleware[R](
     // then on is discarded, not buffered. A bearer task body emits no log or progress
     // notification on any transport (`TaskHandoff.inBearerTask`): the extension does not
     // support them on tasks.
-    (taskManager.ownerKeyFor(ownerContext) <*> session.currentRequestId
-      <*> RequestHeaders.current)
-      .mapError(McpError.fromThrowable)
+    (HandlerFailure.forReply("TaskSettings.ownerKey")(taskManager.ownerKeyFor(ownerContext))
+      <*> session.currentRequestId <*> RequestHeaders.current)
       .flatMap { (key, requestId, headers) =>
         session
           .runWithoutSink(
@@ -503,6 +503,8 @@ final class TaskHandlers[R](taskManager: TaskManager[R]):
       raw <- taskManager
         .result(req.taskId, Some(session.sessionId))
         .mapError(McpError.fromThrowable)
+        // The defect the task ended with, logged when it did.
+        .catchAllDefect(_ => ZIO.fail(McpError.internalError("Task failed")))
       json = raw match
         case value: Json => value
         case other => Json.Str(other.toString)

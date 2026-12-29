@@ -18,6 +18,7 @@ import com.tjclp.fastmcp.core.{
   ToolExecution
 }
 import com.tjclp.fastmcp.core.wire.*
+import com.tjclp.fastmcp.jsonrpc.McpError
 
 /** Pure functions mapping the user-facing registration types (held by the managers) into the
   * 2025-11-25 wire shapes the built-in handlers return. No effects, no platform specifics.
@@ -160,8 +161,33 @@ object WireMapping:
     * with `isError = true`, not as a JSON-RPC protocol error.
     */
   def toolErrorToWire(error: Throwable): CallToolResult =
+    toolErrorToWire(error, masked = false, fallback = "The tool failed")
+
+  /** [[toolErrorToWire]] naming the tool where there is no message to send: the exception has none,
+    * or `masked` is on (`McpServerSettings.maskToolErrors`) and it was not raised for the client.
+    */
+  private[fastmcp] def toolErrorToWire(
+      tool: String,
+      error: Throwable,
+      masked: Boolean
+  ): CallToolResult =
+    toolErrorToWire(error, masked, s"Tool '$tool' failed")
+
+  private def toolErrorToWire(
+      error: Throwable,
+      masked: Boolean,
+      fallback: String
+  ): CallToolResult =
+    val message = Option(error.getMessage)
+      .filter(_.nonEmpty && (!masked || McpError.isForClient(error)))
+      // An exception built from its cause alone has the cause's class name as its message.
+      .flatMap(text =>
+        Option(error.getCause) match
+          case Some(cause) if cause.toString == text => Option(cause.getMessage)
+          case _ => Some(text)
+      )
     CallToolResult(
-      content = List(TextContent(Option(error.getMessage).getOrElse(error.toString))),
+      content = List(TextContent(message.getOrElse(fallback))),
       isError = Some(true)
     )
 

@@ -104,7 +104,41 @@ final class McpServer[R](
         deferTask
       )
       .zipLeft(changeHub.toolsListChanged)
+      // Before the server runs, the start reports it: a logger that is safe on stdio is not
+      // installed yet. After that, the loggers of the running server are used.
+      .zipLeft(
+        ZIO.foreachDiscard(servingFiberRefs.get)(refs =>
+          (ZIO.setFiberRefs(refs) *> warnUnenforcedTools(_ == definition.name)).fork
+            .flatMap(_.await)
+        )
+      )
       .as(this)
+
+  // Of the fiber that built the last router: what a tool registered later is reported with.
+  private val servingFiberRefs =
+    new java.util.concurrent.atomic.AtomicReference[Option[FiberRefs]](None)
+
+  /** One WARN per tool whose advertised `inputSchema` declares what the server does not enforce. */
+  private def warnUnenforcedTools(selected: String => Boolean): UIO[Unit] =
+    warnUnenforced(
+      "tool",
+      toolInputValidation.collect {
+        case (tool, report) if selected(tool) && report.enforced => tool -> report.unenforced
+      }
+    )
+
+  private def warnUnenforced(kind: String, unenforced: Map[String, List[String]]): UIO[Unit] =
+    ZIO.foreachDiscard(unenforced.toList.sortBy(_._1).filter { (name, gaps) =>
+      gaps.nonEmpty && !settings.acknowledgedUnenforcedSchemas(name)
+    }) { (name, gaps) =>
+      ZIO.logWarning(
+        s"The inputSchema of $kind '$name' declares constraints that the server advertises and " +
+          s"does not enforce: ${gaps.mkString(", ")}. A request that breaks them reaches the " +
+          "handler. Check them in the handler or in the type's decoder (the decoders of " +
+          "java.time, UUID, URI and Set parameters already do), then list the name in " +
+          "McpServerSettings.acknowledgedUnenforcedSchemas."
+      )
+    }
 
   override def resource[R1 >: R](
       definition: ResourceDefinition,
@@ -300,7 +334,10 @@ final class McpServer[R](
           case Nil => ZIO.unit
           case problems => ZIO.fail(new IllegalArgumentException(problems.mkString("; ")))
       }
-    (uiReferences *> taskMgr <*> ZIO.getFiberRefs).map { (tm, fiberRefs) =>
+    val warnings = warnUnenforcedTools(_ => true) *>
+      ZIO.suspendSucceed(warnUnenforced("event type", eventRegistry.unenforced))
+    (uiReferences *> warnings *> taskMgr <*> ZIO.getFiberRefs).map { (tm, fiberRefs) =>
+      servingFiberRefs.set(Some(fiberRefs))
       val router = RouterBuilder.buildOn[R](
         clock = clock,
         serverInfo = Implementation(name = name, version = version),
@@ -330,15 +367,19 @@ final class McpServer[R](
     */
   override def runStdio(): ZIO[R, Throwable, Unit] =
     StdioLogging.redirectDefaultLoggers {
-      buildRouterWithTasks.flatMap { (router, tm) =>
-        servingWebhooks(backend.serveStdio(router, settings))
-          .ensuring(tm.fold(ZIO.unit)(_.shutdown))
+      backend.containingStackOverflow {
+        buildRouterWithTasks.flatMap { (router, tm) =>
+          servingWebhooks(backend.serveStdio(router, settings))
+            .ensuring(tm.fold(ZIO.unit)(_.shutdown))
+        }
       }
     }
 
   override def runHttp()(using http: HttpTransportBackend): ZIO[R, Throwable, Unit] =
-    buildRouterWithTasks.flatMap { (router, tm) =>
-      servingWebhooks(http.serveHttp(router, settings)).ensuring(tm.fold(ZIO.unit)(_.shutdown))
+    backend.containingStackOverflow {
+      buildRouterWithTasks.flatMap { (router, tm) =>
+        servingWebhooks(http.serveHttp(router, settings)).ensuring(tm.fold(ZIO.unit)(_.shutdown))
+      }
     }
 
 /** The public `McpServer` factory — one definition for both platforms (replaces the per-platform

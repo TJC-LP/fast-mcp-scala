@@ -58,8 +58,10 @@ class StdioProcessLifecycleTest extends AnyFunSuite with Matchers:
     private val errThread = drain(process.getErrorStream, stderr)
 
     /** Written exactly as given: the caller decides where the newlines are. */
-    def write(text: String): Unit =
-      stdin.write(text.getBytes(UTF_8))
+    def write(text: String): Unit = write(text.getBytes(UTF_8))
+
+    def write(bytes: Array[Byte]): Unit =
+      stdin.write(bytes)
       stdin.flush()
 
     def closeStdin(): Unit = stdin.close()
@@ -147,6 +149,21 @@ class StdioProcessLifecycleTest extends AnyFunSuite with Matchers:
       val reply = server.stdout.asScala.find(responseId(_).contains(2))
       reply.getOrElse(fail(s"the unterminated frame was not answered: ${server.stdout}")) should
         include("42")
+      server.exitCode shouldBe 0
+      assertOnlyFrames(server)
+    }
+  }
+
+  test("malformed UTF-8 on stdin: the frames before and after it are answered, and so is its own") {
+    withServer { server =>
+      server.write(initFrame + "\n" + initializedFrame + "\n" + call(2, "add", """{"a":1,"b":1}""") + "\n")
+      server.write(Array[Byte](-1, '{'.toByte, -30, -126, '\n'.toByte))
+      server.await(server.stdout, "the reply to the malformed frame")(_.contains("-32700"))
+      server.write(call(3, "add", """{"a":2,"b":2}""") + "\n")
+      server.await(server.stdout, "the reply after it")(responseId(_).contains(3))
+      server.stdout.asScala.flatMap(responseId(_)).toSet shouldBe Set(1, 2, 3)
+      server.closeStdin()
+      server.exitWithin(60) should not be empty
       server.exitCode shouldBe 0
       assertOnlyFrames(server)
     }

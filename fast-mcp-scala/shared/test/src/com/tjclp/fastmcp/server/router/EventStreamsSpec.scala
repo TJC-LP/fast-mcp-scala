@@ -346,7 +346,7 @@ class EventStreamsSpec extends AsyncFunSuite:
       _ <- reply.interrupt
     yield
       assert(
-        problem == notification("error", """"error":{"code":-32603,"message":"Gmail API 503"}""")
+        problem == notification("error", """"error":{"code":-32603,"message":"Internal error"}""")
       )
       assert(after == event("e1", "null")))
   }
@@ -484,7 +484,7 @@ class EventStreamsSpec extends AsyncFunSuite:
       assert(listed.contains(""""delivery":["poll","push"]"""))
       assert(confirmed == active("\"2\""))
       assert(sent.toList == List(event("c", "\"2\""), event("d", "\"4\""), event("e", "\"5\"")))
-      assert(problem == notification("error", """"error":{"code":-32603,"message":"db down"}"""))
+      assert(problem == notification("error", """"error":{"code":-32603,"message":"Internal error"}"""))
       assert(later == event("f", "\"6\""))
       assert(ended.contains("notifications/events/terminated"))
       assert(closedWell(last)))

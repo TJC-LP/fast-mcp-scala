@@ -11,6 +11,7 @@ import com.tjclp.fastmcp.codec.JsonLimits
 import com.tjclp.fastmcp.core.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
 import com.tjclp.fastmcp.server.{
+  HandlerFailure,
   McpContext,
   ServerClock,
   StoredWebhook,
@@ -64,7 +65,7 @@ private[fastmcp] final class WebhookSubscriptions[R](
   private val ended = new AtomicReference(Option.empty[Set[String]])
 
   def principalOf(context: McpContext): IO[McpError, Option[String]] =
-    guarded(settings.principal(context)).mapError(McpError.fromThrowable)
+    HandlerFailure.forReply("WebhookSettings.principal")(settings.principal(context))
 
   /** The position of each live subscription. For tests. */
   def cursors: List[Option[String]] = subscriptions.get().values.map(_.cursor).toList
@@ -280,7 +281,9 @@ private[fastmcp] final class WebhookSubscriptions[R](
         result <- restore(
           for
             // First of all the source: it refuses who may not subscribe, before anything is sent.
-            feed <- open(event, key, request.cursor, floor, scope).mapError(McpError.fromThrowable)
+            feed <- HandlerFailure.forReply(s"The source of event '${event.name}'")(
+              open(event, key, request.cursor, floor, scope)
+            )
             _ <- verify(key, List(request.key))
             grant <- granted(request.ttl)
             _ <- save(key, request.secret, grant)

@@ -211,7 +211,8 @@ object RouterBuilder:
       skills = skillRegistry.filter(_ => skillsOn),
       skillSettings = settings.skills,
       changeHub = changeHub,
-      taskSnapshot = taskManager.filter(_ => tasksOn).map(TaskHandlers.snapshotOf)
+      taskSnapshot = taskManager.filter(_ => tasksOn).map(TaskHandlers.snapshotOf),
+      maskToolErrors = settings.maskToolErrors
     )
 
     val taskHandlers = taskManager.map(tm => new TaskHandlers[R](tm))
