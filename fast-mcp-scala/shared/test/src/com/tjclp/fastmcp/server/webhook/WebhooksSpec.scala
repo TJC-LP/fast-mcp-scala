@@ -65,6 +65,10 @@ class WebhooksSpec extends AsyncFunSuite:
         body.getBytes(UTF_8)
       )
 
+  /** A fiber-local value of a request, as its headers are. */
+  private val Requests: FiberRef[String] =
+    Unsafe.unsafe(implicit unsafe => FiberRef.unsafe.make("none"))
+
   private val Public = IpAddress.parse("93.184.216.34").toList
 
   /** `echo`: answer challenges at once, and only count them. */
@@ -72,7 +76,9 @@ class WebhooksSpec extends AsyncFunSuite:
       calls: Queue[Call],
       val addresses: Ref[List[IpAddress]],
       val echo: Ref[Boolean],
-      val challenges: Ref[Int]
+      val challenges: Ref[Int],
+      // What `Requests` was when a message that is no challenge was sent.
+      val sentIn: Ref[List[String]]
   ) extends WebhookTransport:
     def next: UIO[Call] = calls.take
 
@@ -90,6 +96,7 @@ class WebhooksSpec extends AsyncFunSuite:
         call = Call(address.text, headers.toMap, new String(body, UTF_8), reply)
         verification = call.field("type").contains(Json.Str("verification"))
         _ <- challenges.update(_ + 1).when(verification)
+        _ <- Requests.get.flatMap(request => sentIn.update(request :: _)).unless(verification)
         automatic <- echo.get.map(_ && verification)
         _ <-
           if automatic then call.answer(200, s"""{"challenge":"${call.text("challenge")}"}""")
@@ -103,7 +110,8 @@ class WebhooksSpec extends AsyncFunSuite:
       addresses <- Ref.make(Public)
       echo <- Ref.make(true)
       challenges <- Ref.make(0)
-    yield new Endpoint(calls, addresses, echo, challenges)
+      sentIn <- Ref.make(List.empty[String])
+    yield new Endpoint(calls, addresses, echo, challenges, sentIn)
 
   // ---- the source ----
 
@@ -328,7 +336,8 @@ class WebhooksSpec extends AsyncFunSuite:
       c <- client(to, List(from.event), _.withMaxSubscriptions(1, 1))
       _ <- to.echo.set(false)
       attempt = (answer: Call => UIO[Unit]) =>
-        c.subscribe().forkDaemon.flatMap(reply => to.next.flatMap(answer) *> reply.join)
+        // One caller has only so many attempts a minute.
+        c.clock.advance(1.minute) *> c.subscribe().forkDaemon.flatMap(reply => to.next.flatMap(answer) *> reply.join)
       wrong <- attempt(_.answer(200, """{"challenge":"guess"}"""))
       noJson <- attempt(_.answer(200, "secret page"))
       broken <- attempt(_.answer(503, "stack trace"))
@@ -356,6 +365,30 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(!all.exists(r => r.toJson.contains("stack trace") || r.toJson.contains("secret page")))
       assert(closed == 7)
       assert(ok(good, "truncated") == Json.Bool(false)))
+  }
+
+  test("a confirmation nested deeper than any parser should follow is a wrong one") {
+    val half = WebhookTransport.MaxResponseBytes / 2
+    val bodies = List(
+      "[" * half + "]" * half,
+      "[" * (2 * half),
+      """{"a":""" * (WebhookTransport.MaxResponseBytes / 5),
+      """{"challenge":""" * 1000 + "1" + "}" * 1000
+    )
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event))
+      _ <- to.echo.set(false)
+      refused <- ZIO.foreach(bodies)(body =>
+        c.subscribe().forkDaemon.flatMap(reply => to.next.flatMap(_.answer(200, body)) *> reply.join)
+      )
+      _ <- to.echo.set(true)
+      good <- c.subscribe()
+    yield
+      assert(refused.map(code).distinct == List(-32027))
+      assert(refused.map(reason).distinct == List(str("challenge_failed")))
+      assert(ok(good, "cursor") == str("c0")))
   }
 
   test("who may not subscribe is refused before the endpoint hears of it") {
@@ -499,6 +532,22 @@ class WebhooksSpec extends AsyncFunSuite:
     yield
       assert(Set(calls._1, calls._2).map(_.text("eventId")) == Set("e1", "e2"))
       assert(third.text("eventId") == "e3"))
+  }
+
+  test("events accepted behind one that is open neither stop delivery nor move the cursor") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event), _.withMaxInFlight(2))
+      _ <- c.subscribe()
+      _ <- from.emit(happened("e0", Some("c-open")))
+      open <- to.next
+      later <- ZIO.foreach((1 to 200).toList)(n =>
+        from.emit(happened(s"e$n", Some(s"c$n"))) *> to.next.tap(_.answer(200))
+      )
+      _ <- open.answer(200)
+      _ <- Eventually("everything is settled")(c.subscribe())(ok(_, "cursor") == str("c200"))
+    yield assert(later.map(_.text("cursor")).distinct == List("c0")))
   }
 
   // ---- refreshing ----
@@ -786,19 +835,75 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(challenges == 3))
   }
 
-  test("one host is sent ten challenges a minute at most") {
+  test("an address gets ten verifications a minute, and one caller does not use them up for the others") {
     run(for
       to <- endpoint
       from <- source()
       c <- client(to, List(from.event))
-      _ <- ZIO.foreachDiscard(1 to 10)(n => c.subscribe(url = s"$Url/$n"))
-      eleventh <- c.subscribe(url = s"$Url/11")
-      elsewhere <- c.subscribe(url = "https://other.test/")
-      _ <- c.clock.advance(1.minute)
-      later <- c.subscribe(url = s"$Url/11")
+      as = (who: String, n: Int) => c.caller.set(Some(who)) *> c.subscribe(url = s"https://$who.test/$n")
+      alice <- ZIO.foreach((1 to 20).toList)(as("alice", _))
+      bob <- ZIO.foreach((1 to 5).toList)(as("bob", _))
+      carol <- as("carol", 1)
+      full <- to.challenges.get
+      // Another address, and the same one behind another name.
+      _ <- to.addresses.set(IpAddress.parse("93.184.216.35").toList)
+      elsewhere <- as("carol", 2)
+      _ <- to.addresses.set(Public)
+      _ <- c.clock.advance(59_999.millis)
+      early <- as("carol", 3)
+      _ <- c.clock.advance(1.milli)
+      later <- as("carol", 3)
+      again <- as("alice", 20)
     yield
-      assert(at(eleventh, "error", "data", "limit") == str("verifications"))
-      assert(ok(elsewhere, "cursor") == str("c0") && ok(later, "cursor") == str("c0")))
+      val limits = (replies: List[Json]) =>
+        replies.filter(JsonFields.get(_, "error").isDefined).map(at(_, "error", "data").toJson)
+      assert(limits(alice) == List.fill(15)("""{"limit":"verifications","max":5}"""))
+      assert(limits(bob) == Nil)
+      assert(limits(List(carol, early)) == List.fill(2)("""{"limit":"verifications","max":10}"""))
+      assert(full == 10)
+      assert(limits(List(elsewhere, later, again)) == Nil))
+  }
+
+  test("each address that is connected to counts, and one that is refused as written does not") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event))
+      inside <- ZIO.foreach((1 to 30).toList)(n => c.subscribe(url = s"https://10.0.0.$n/"))
+      untouched = c.server.webhooks.map(_.verifications)
+      _ <- to.addresses.set(List("93.184.216.34", "93.184.216.35", "10.0.0.1").flatMap(IpAddress.parse))
+      _ <- to.echo.set(false)
+      pending <- c.subscribe().forkDaemon
+      _ <- to.next.flatMap(_.refuse(Failure.Unreachable))
+      _ <- to.next.flatMap(_.refuse(Failure.Unreachable))
+      reply <- pending.join
+    yield
+      assert(inside.map(code).distinct == List(-32027))
+      assert(inside.map(reason).distinct == List(str("connection_refused")))
+      assert(untouched.contains(0))
+      assert(code(reply) == -32027)
+      // The caller and two addresses.
+      assert(c.server.webhooks.map(_.verifications).contains(3)))
+  }
+
+  test("one caller is allowed five verifications a minute, however many names it has for an address") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event))
+      _ <- to.echo.set(false)
+      failing <- to.next.flatMap(_.answer(404)).forever.forkDaemon
+      replies <- ZIO.foreach((1 to 20).toList)(n => c.subscribe(url = s"https://n$n.wild.test/"))
+      _ <- failing.interrupt
+      challenges <- to.challenges.get
+    yield
+      val (sent, refused) = replies.partition(code(_) == -32027)
+      assert(sent.size == 5 && challenges == 5 && refused.size == 15)
+      assert(
+        refused.map(at(_, "error", "data").toJson).distinct ==
+          List("""{"limit":"verifications","max":5}""")
+      )
+      assert(refused.map(code).distinct == List(-32025)))
   }
 
   test("a trusted URL is not challenged") {
@@ -811,6 +916,131 @@ class WebhooksSpec extends AsyncFunSuite:
     yield
       assert(ok(reply, "cursor") == str("c0"))
       assert(challenges == 0))
+  }
+
+  /** An object with about as many values as one frame may have. */
+  private val Largest: String =
+    List.fill(15)(List.fill(4096)("1").mkString("[", ",", "]")).mkString("""{"only":"x","more":[""", ",", "]}")
+
+  test("a subscription larger than allowed is refused before anything is done for it") {
+    run(for
+      to <- endpoint
+      from <- source()
+      store <- Ref.make(Map.empty[String, StoredWebhook]).map(new Memory(_))
+      c <- client(to, List(from.event), _.withStore(store))
+      reply <- c.subscribe(arguments = Largest)
+      cursor <- c.subscribe(s""""cursor":"${"c" * 200_000}"""")
+      opened <- from.opened.size
+      challenges <- to.challenges.get
+      saved <- store.saved.get
+    yield
+      assert(List(reply, cursor).map(code) == List(-32602, -32602))
+      assert(opened == 0 && challenges == 0 && saved.isEmpty)
+      assert(c.server.webhooks.map(_.retainedBytes).contains(0L)))
+  }
+
+  test("what subscriptions keep is limited for one caller and in all, and given back however they end") {
+    val filter = (n: Int) => s"""{"only":"${n.toString * 1000}"}"""
+    run(for
+      to <- endpoint
+      from <- source()
+      store <- Ref.make(Map.empty[String, StoredWebhook]).map(new Memory(_))
+      // Each of these is between 2000 and 3000 bytes.
+      c <- client(to, List(from.event), _.withStore(store).withMaxSubscriptionBytes(3000L, 6000L, 9000L))
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      as = (who: String, n: Int) => c.caller.set(Some(who)) *> c.subscribe(arguments = filter(n))
+      alice <- ZIO.foreach(List(1, 2, 3))(as("alice", _))
+      refreshed <- as("alice", 1)
+      bob <- ZIO.foreach(List(1, 2))(as("bob", _))
+      full = engine.retainedBytes
+      openings <- from.opened.size
+      // Unsubscribed, expired, never verified, and refused at a refresh.
+      _ <- c.caller.set(Some("alice"))
+      _ <- c.unsubscribe(arguments = filter(1))
+      after = engine.retainedBytes
+      _ <- c.clock.awaitSleepers(2)
+      _ <- c.clock.advance(1.hour)
+      _ <- Eventually("the others expire")(ZIO.succeed(engine.retainedBytes))(_ == 0L)
+      _ <- to.echo.set(false)
+      unverified <- as("alice", 4).forkDaemon.flatMap(r => to.next.flatMap(_.answer(404)) *> r.join)
+      _ <- to.echo.set(true)
+      failed = engine.retainedBytes
+      _ <- as("alice", 5)
+      _ <- from.refusal.set(Some(McpError.forbidden("no")))
+      _ <- as("alice", 5)
+      _ <- to.next.flatMap(_.answer(200))
+      _ <- Eventually("the refused one is gone")(ZIO.succeed(engine.retainedBytes))(_ == 0L)
+      // Resumed ones are charged too, and stopping gives everything back.
+      _ <- from.refusal.set(None)
+      _ <- as("alice", 6)
+      one = engine.retainedBytes
+      _ <- engine.start *> engine.stop
+      stopped = engine.retainedBytes
+      _ <- engine.start
+      _ <- to.next
+      resumed = engine.retainedBytes
+    yield
+      val limits = (replies: List[Json]) =>
+        replies.filter(JsonFields.get(_, "error").isDefined).map(at(_, "error", "data").toJson)
+      assert(limits(alice) == List("""{"limit":"subscriptionBytes","max":6000}"""))
+      assert(limits(bob) == List("""{"limit":"subscriptionBytes","max":9000}"""))
+      assert(ok(refreshed, "id") == ok(alice.head, "id"))
+      assert(full > 6000L && full <= 9000L && after < full && after > 0L)
+      // Three subscriptions and a refresh: nothing was opened for the two that were refused.
+      assert(openings == 4)
+      assert(code(unverified) == -32027 && failed == 0L)
+      assert(one > 0L && stopped == 0L && resumed == one))
+  }
+
+  // ---- telling of the end ----
+
+  test("the end is told a limited number of times, whatever happened before it") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event), _.withRetryDelays(List(1.second)))
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      _ <- c.subscribe()
+      twice = to.next.flatMap(_.answer(500)) *> c.quiet(1.second) *> to.next.tap(_.answer(500))
+      // One failure less than suspends the subscription, and one that nobody answers yet.
+      _ <- ZIO.foreachDiscard(1 to 49)(n => from.emit(happened(s"e$n", Some(s"c$n"))) *> twice)
+      _ <- from.emit(happened("e50", Some("c50"))) *> to.next.flatMap(_.answer(500))
+      _ <- c.clock.awaitSleeping(1.second)
+      _ <- from.fail(McpError.forbidden("Access revoked"))
+      last <- twice
+      _ <- Eventually("no fiber is left")(ZIO.succeed(engine.underWay))(_ == 0)
+      _ <- Eventually("nothing is charged")(ZIO.succeed(engine.retainedBytes))(_ == 0L)
+    yield
+      assert(last.text("type") == "terminated")
+      assert(c.clock.sleepers == 0))
+  }
+
+  test("those being told of their end still count, and keep nothing of the request that ended them") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event), _.withMaxSubscriptions(2, 2))
+      engine <- ZIO.fromOption(c.server.webhooks).orElseFail(new AssertionError("off"))
+      filter = (n: Int) => s"""{"only":"$n"}"""
+      ended <- ZIO.foreach((1 to 6).toList)(n =>
+        for
+          made <- c.subscribe(arguments = filter(n))
+          _ <- from.refusal.set(Some(McpError.forbidden("no")))
+          _ <- Requests.locally("a request")(c.subscribe(arguments = filter(n)))
+          _ <- from.refusal.set(None)
+          call <- ZIO.when(JsonFields.get(made, "result").isDefined)(to.next)
+        yield (made, call, engine.underWay)
+      )
+      sentIn <- to.sentIn.get
+      _ <- ZIO.foreachDiscard(ended.flatMap(_._2))(_.answer(200))
+      _ <- Eventually("both are told")(ZIO.succeed(engine.retainedBytes))(_ == 0L)
+      room <- c.subscribe(arguments = filter(9))
+    yield
+      val (made, refused) = ended.map(_._1).partition(JsonFields.get(_, "result").isDefined)
+      assert(made.size == 2 && refused.map(code).distinct == List(-32025))
+      assert(ended.map(_._3).max == 2)
+      assert(sentIn == List("none", "none"))
+      assert(ok(room, "cursor") == str("c0")))
   }
 
   // ---- polling ----

@@ -67,10 +67,12 @@ object TaskSupport:
       case "required" => Right(TaskSupport.Required)
       case other => Left(s"Invalid taskSupport value: $other")
 
-/** Inputs available to [[TaskOwnerKey.Custom]] when deriving the per-client bucket of a modern
-  * bearer task. Only `transportClientKey` is trustworthy (it is supplied by the transport, e.g. the
-  * peer address); `clientInfo` and `meta` are attacker-controlled request content and must not be
-  * used as a bucket key unless an authenticating proxy rewrites them.
+/** Inputs available to [[TaskOwnerKey.Custom]] and [[TaskOwnerKey.CustomWithHeaders]] when deriving
+  * the per-client bucket of a task. Only `transportClientKey` is trustworthy (it is supplied by the
+  * transport, e.g. the peer address); `clientInfo` and `meta` are attacker-controlled request
+  * content and must not be used as a bucket key unless an authenticating proxy rewrites them. For a
+  * legacy task `transportClientKey` is the peer that opened the session and `clientInfo` is that of
+  * its `initialize`.
   */
 final case class TaskOwnerContext(
     transportClientKey: Option[String],
@@ -78,23 +80,46 @@ final case class TaskOwnerContext(
     meta: Map[String, zio.json.ast.Json]
 )
 
-/** Policy for deriving the per-client bucket key of a modern (2026-07-28) bearer task. Legacy tasks
-  * are always bucketed by their protocol session id.
+/** Policy for deriving the per-client bucket key a task is charged to. Modern (2026-07-28) bearer
+  * tasks and legacy session tasks follow the same policy, in separate pools. When it yields no key,
+  * a modern task is charged to one shared anonymous bucket, and a legacy task to the peer address
+  * or, where the transport knows none (stdio), to its session.
   */
 sealed trait TaskOwnerKey
 
 object TaskOwnerKey:
 
-  /** Default: the transport-supplied `Session.clientKey`; `None` collapses to one anonymous bucket
-    * bounded by `TaskSettings.maxConcurrentPerSession`.
-    */
+  /** Default: the transport-supplied `Session.clientKey` (the peer address over HTTP). */
   case object Transport extends TaskOwnerKey
 
-  /** Operator hook, e.g. an authenticated principal behind a reverse proxy. A throwing `f` fails
-    * the create with `-32603` — it never silently collapses to the shared bucket. Two `Custom`
-    * instances compare by reference.
+  /** Operator hook over the peer address and the request content. A throwing `f` fails the create
+    * with `-32603` — it never silently collapses to the shared bucket. Two `Custom` instances
+    * compare by reference. An authenticated principal arrives in a header: see
+    * [[CustomWithHeaders]].
     */
   final case class Custom(f: TaskOwnerContext => Option[String]) extends TaskOwnerKey
+
+  /** [[Custom]] that can also read the HTTP headers of the request creating the task, which is
+    * where an authenticating proxy puts the principal:
+    *
+    * {{{
+    * McpServerSettings(
+    *   contextHeaders = Set("x-forwarded-user"),
+    *   tasks = TaskSettings(
+    *     enabled = true,
+    *     ownerKey = TaskOwnerKey.CustomWithHeaders((_, header) => header("x-forwarded-user"))
+    *   )
+    * )
+    * }}}
+    *
+    * The second argument of `f` looks a header up as `McpContext.header` does: by name in any case,
+    * only the names listed in `McpServerSettings.contextHeaders`, `None` for every other name and
+    * on stdio, a repeated header as its `", "`-joined value. A header is trustworthy only when the
+    * proxy replaces it on every request and clients cannot reach the server past the proxy.
+    */
+  final case class CustomWithHeaders(
+      f: (TaskOwnerContext, String => Option[String]) => Option[String]
+  ) extends TaskOwnerKey
 
 /** Lifecycle status for a task. Terminal states are absorbing. */
 enum TaskStatus:

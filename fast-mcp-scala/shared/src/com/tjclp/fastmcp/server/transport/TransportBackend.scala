@@ -24,6 +24,12 @@ trait TransportBackend:
   /** Serve over stdio (NDJSON on stdin/stdout). Used by MCP stdio clients. */
   def serveStdio[R](router: McpRouter[R], settings: McpServerSettings): ZIO[R, Throwable, Unit]
 
+  /** `serve` with a stack overflow in a handler reported as that handler's defect, where the
+    * platform would otherwise end the process for it. Only the JVM does: on Scala.js an overflow is
+    * an ordinary exception, and Scala Native does not reliably deliver one at all.
+    */
+  private[fastmcp] def containingStackOverflow[R, E, A](serve: ZIO[R, E, A]): ZIO[R, E, A] = serve
+
   /** Cryptographically-secure random identifier (UUID v4 string). Session and task ids are bearer
     * handles, so they must be unguessable. Lives on the backend because shared code has no CSPRNG:
     * the JVM uses `java.util.UUID` (SecureRandom), JS uses Web Crypto, and Scala Native reads

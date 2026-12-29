@@ -1,16 +1,20 @@
 package com.tjclp.fastmcp.server.webhook
 
-import scala.collection.immutable.Queue
-
 /** The position up to which a subscription is settled: every event at or before it was accepted by
   * the endpoint or given up. Events are settled in any order; the position moves over the settled
   * ones at the front only.
+  *
+  * Settled neighbours are kept as one, with the later position. However many events are settled
+  * while an earlier one is open, no more is kept than twice the number of open events.
   */
 private[fastmcp] final case class Watermark(
     cursor: Option[String],
-    private val pending: Queue[Watermark.Entry] = Queue.empty,
+    private val pending: Vector[Watermark.Entry] = Vector.empty,
     private val nextId: Long = 0L
 ):
+
+  /** How many entries are kept. For tests. */
+  def size: Int = pending.size
 
   /** The position after everything handed in, settled or not. */
   def head: Option[String] =
@@ -21,20 +25,19 @@ private[fastmcp] final case class Watermark(
     (nextId, copy(pending = pending :+ Watermark.Entry(nextId, position), nextId = nextId + 1))
 
   def settle(id: Long): Watermark =
-    copy(pending =
-      pending.map(entry => if entry.id == id then entry.copy(settled = true) else entry)
-    ).advanced
+    val merged = pending.foldLeft(Vector.empty[Watermark.Entry]) { (done, next) =>
+      val entry = if next.id == id then next.copy(settled = true) else next
+      done.lastOption match
+        case Some(last) if last.settled && entry.settled =>
+          done.init :+ entry.copy(cursor = entry.cursor.orElse(last.cursor))
+        case _ => done :+ entry
+    }
+    copy(pending = merged).advanced
 
-  /** Move past what needs no delivery. Successive positions are kept as one, so that a source which
-    * only reports positions adds nothing while an event before them is open.
-    */
+  /** Move past what needs no delivery. */
   def pass(position: Option[String]): Watermark =
-    pending.lastOption match
-      case Some(last) if last.settled =>
-        copy(pending = pending.init :+ last.copy(cursor = position.orElse(last.cursor)))
-      case _ =>
-        val (id, added) = add(position)
-        added.settle(id)
+    val (id, added) = add(position)
+    added.settle(id)
 
   /** The position to send with the event `id`: accepting it settles it, so its own position when
     * nothing before it is open, else the watermark.

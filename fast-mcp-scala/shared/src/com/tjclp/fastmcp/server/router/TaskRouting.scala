@@ -17,6 +17,7 @@ import com.tjclp.fastmcp.core.{
 }
 import com.tjclp.fastmcp.core.wire.EmptyResult
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError, RequestId}
+import com.tjclp.fastmcp.server.HandlerFailure
 import com.tjclp.fastmcp.server.manager.{
   RetainedBytes,
   TaskInput,
@@ -45,13 +46,13 @@ private object TaskUpdateParams:
   * carry `params.task`; 2026 clients declare the Tasks extension and the server may return a task
   * handle without per-call augmentation.
   *
-  * Accounting: legacy tasks are owned by their protocol session ([[TaskScope.session]]) and are
-  * released when the transport terminates that session ([[Session.terminate]]). Modern bearer tasks
-  * are owned by the client key derived from `TaskSettings.ownerKey` — by default the
-  * transport-supplied [[Session.clientKey]]; keyless requests share one anonymous bucket. Each
-  * owner has a running cap (`-32602`); each pool (legacy vs bearer) has running and stored ceilings
-  * (`-32003`), with completed results kept for at least `minResultRetentionMs` before a cap may
-  * evict them.
+  * Accounting: a task is charged to the client key derived from `TaskSettings.ownerKey` — by
+  * default the transport-supplied [[Session.clientKey]]. Keyless modern requests share one
+  * anonymous bucket; a keyless legacy task is charged to its protocol session. Legacy tasks are
+  * visible to the session that created them only, and are released when the transport terminates it
+  * ([[Session.terminate]]), whoever they are charged to. Each owner has a running cap (`-32602`);
+  * each pool (legacy vs bearer) has running and stored ceilings (`-32003`), with completed results
+  * kept for at least `minResultRetentionMs` before a cap may evict them.
   *
   * Memory: a task outlives the request that created it, and for as long as it runs it keeps that
   * request — the handler closes over `params`, and on the 2026-07-28 path the task fiber inherits
@@ -59,7 +60,7 @@ private object TaskUpdateParams:
   * capabilities and request id) and any allow-listed HTTP headers ([[RequestHeaders]]), all of
   * which a handler may read through `McpContext`. That is measured here ([[retainedBytes]]),
   * refused above `TaskSettings.maxRequestBytes`, and charged to the owner's and the pool's byte
-  * budgets until the task is terminal; the store then keeps the result only.
+  * budgets until the task's body has ended; the store then keeps the result only.
   */
 final class TaskMiddleware[R](
     taskManager: TaskManager[R],
@@ -105,14 +106,15 @@ final class TaskMiddleware[R](
             // runWithoutSink: the task fiber (forked inside create) outlives this POST, whose
             // sink queue is shut down when the SSE response ends — sends must go to outbound,
             // which is bounded and, on a transport with no reader for it, keeps nothing.
-            val scope = TaskScope.session(session.sessionId)
             // Session termination (DELETE / idle eviction) releases the session's tasks instead
             // of pinning entries nobody can see until their TTL. Keyed (idempotent), registered
             // BEFORE the create so an interrupt landing after registration can never leave a
             // task without its release hook, and again AFTER it: on a session terminated in the
             // meantime the late registration runs the release immediately.
-            val release = session.addFinalizer("tasks")(taskManager.releaseScope(scope))
-            RequestHeaders.current.flatMap { headers =>
+            val release = session.addFinalizer("tasks")(
+              taskManager.releaseScope(TaskScope.session(session.sessionId))
+            )
+            legacyScope(session, params).flatMap { (scope, headers) =>
               (release *>
                 session
                   .runWithoutSink(
@@ -155,6 +157,27 @@ final class TaskMiddleware[R](
           case (true, TaskSupport.Forbidden) =>
             ZIO.fail(McpError.methodNotFound(s"Tool '$name' does not support task augmentation"))
           case _ => next(session, params)
+
+  /** The scope of a legacy task, and the request headers its owner was derived with. It is charged
+    * to the client, not to the session: a client opens as many sessions as it likes. A policy that
+    * names nobody falls back to the peer address, then to the session.
+    */
+  private def legacyScope(
+      session: Session,
+      params: Json
+  ): IO[McpError, (TaskScope, Map[String, String])] =
+    for
+      headers <- RequestHeaders.current
+      clientInfo <- session.clientInfo
+      meta = JsonFields.get(params, "_meta").flatMap(_.asObject).fold(Map.empty)(_.toMap)
+      key <- ownerKey(TaskOwnerContext(session.clientKey, clientInfo, meta), headers)
+    yield (TaskScope.legacy(session.sessionId, key.orElse(session.clientKey)), headers)
+
+  private def ownerKey(
+      context: TaskOwnerContext,
+      headers: Map[String, String]
+  ): IO[McpError, Option[String]] =
+    HandlerFailure.forReply("TaskSettings.ownerKey")(taskManager.ownerKeyFor(context, headers))
 
   private def modern(
       session: Session,
@@ -202,7 +225,7 @@ final class TaskMiddleware[R](
       context: RequestContext
   ): ZIO[R, McpError, Json] =
     // Bucket per client: only the transport-supplied key is trusted by default;
-    // `clientInfo` / `_meta` reach a Custom hook but are attacker-controlled.
+    // `clientInfo` / `_meta` reach an operator's hook but are attacker-controlled.
     val ownerContext =
       TaskOwnerContext(session.clientKey, context.clientInfo, context.meta)
     // runWithoutSink for the same reason as the legacy branch: an offer to this POST's
@@ -211,9 +234,10 @@ final class TaskMiddleware[R](
     // then on is discarded, not buffered. A bearer task body emits no log or progress
     // notification on any transport (`TaskHandoff.inBearerTask`): the extension does not
     // support them on tasks.
-    (taskManager.ownerKeyFor(ownerContext) <*> session.currentRequestId
-      <*> RequestHeaders.current)
-      .mapError(McpError.fromThrowable)
+    RequestHeaders.current
+      .flatMap(headers =>
+        ownerKey(ownerContext, headers) <*> session.currentRequestId <*> ZIO.succeed(headers)
+      )
       .flatMap { (key, requestId, headers) =>
         session
           .runWithoutSink(
@@ -503,6 +527,8 @@ final class TaskHandlers[R](taskManager: TaskManager[R]):
       raw <- taskManager
         .result(req.taskId, Some(session.sessionId))
         .mapError(McpError.fromThrowable)
+        // The defect the task ended with, logged when it did.
+        .catchAllDefect(_ => ZIO.fail(McpError.internalError("Task failed")))
       json = raw match
         case value: Json => value
         case other => Json.Str(other.toString)

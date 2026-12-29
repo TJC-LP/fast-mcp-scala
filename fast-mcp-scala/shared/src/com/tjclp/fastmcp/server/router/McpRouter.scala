@@ -396,12 +396,12 @@ final class McpRouter[R] private[fastmcp] (
                   // The handler was stopped from outside this dispatch: no response is emitted.
                   if cause.isInterruptedOnly then endedWithoutReply(session, method).as(None)
                   else
-                    val err = McpError.internalError(
-                      Option(cause.squashWith(identity).getMessage).getOrElse("internal error")
-                    )
-                    hooks
-                      .onError(method, err, session)
-                      .as(Some(Failure(Some(id), err.toErrorObject)))
+                    // A defect. Its text is for the log and not for the client.
+                    val err = McpError.internalError("Internal error")
+                    ZIO.logWarningCause(s"Request '$method' ended with a defect", cause) *>
+                      hooks
+                        .onError(method, err, session)
+                        .as(Some(Failure(Some(id), err.toErrorObject)))
         yield resp
 
   /** Say why a request got no reply. Its handler was interrupted by something other than the

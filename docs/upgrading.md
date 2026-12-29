@@ -343,7 +343,8 @@ scanAnnotations[P.type]: 1 duplicate registration(s) in P — @Tool name 'add' <
 ```
 
 The check is per scanned object; duplicates across objects, or between annotations and typed
-contracts on the same server, remain a runtime overwrite with a warning. `scanAnnotations[T]`
+contracts on the same server, remain a runtime overwrite with a warning (for templates that differ
+only in placeholder names, since 1.4.0; before, both stayed registered and either could answer). `scanAnnotations[T]`
 also fails at compile time when `T` is not an object's singleton type.
 
 ### 5.3 Annotation arguments must be literals; description-only tools keep their method name

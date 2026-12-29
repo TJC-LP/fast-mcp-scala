@@ -331,10 +331,11 @@ object ToolSchemaProvider:
   * `inputSchema` and is ENFORCED on `tools/call` before the handler runs: a value that does not
   * conform is rejected, and so is a value the type's decoder would have accepted but the schema
   * does not describe. Keep the schema and the decoder in agreement (or use [[McpInputCodec]], which
-  * holds both). Enforcement covers the keyword subset documented on [[JsonSchemaValidator]];
-  * `pattern`, `format`, `multipleOf` and `uniqueItems` among others are advertised only, so a
-  * constraint expressed with them must be checked by the decoder or the handler. In an
-  * `outputSchema` the schema is descriptive: results are not validated.
+  * holds both). A local `$ref` points into this schema, wherever the type is embedded. Enforcement
+  * covers the keyword subset documented on [[JsonSchemaValidator]]; `pattern`, `format`,
+  * `multipleOf` and `uniqueItems` among others are advertised only, so a constraint expressed with
+  * them must be checked by the decoder or the handler. In an `outputSchema` the schema is
+  * descriptive: results are not validated.
   */
 trait McpSchema[A]:
   def jsonSchema: String

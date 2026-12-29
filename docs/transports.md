@@ -32,6 +32,9 @@ The lifecycle is the same on the JVM (and GraalVM images), Bun and Scala Native:
   arrive any more.
 - **The last line is a frame with or without its newline.** Trailing bytes without a `\n` are
   dispatched and answered at end of stdin.
+- **Malformed UTF-8 is replaced, not fatal.** A byte sequence that is not UTF-8 is read as U+FFFD.
+  Inside a JSON string that is all that happens; anywhere else the line is answered with `-32700`.
+  The frames around it are not affected.
 - **`initialize` is answered before the next frame is read.** A client may write `initialize`,
   `notifications/initialized` and its first requests in one burst; none of them is answered
   `-32600 Server not initialized`. A request that carries its own protocol version in `_meta`
@@ -340,13 +343,39 @@ unknown session 404. A
 legacy `initialize` meets the session cap (`maxSessions`) only after it has succeeded — see
 [The legacy session store](#the-legacy-session-store). Any transport or
 handler-construction defect on the way is answered by a fixed JSON-RPC 500 boundary
-(`Internal server error`) on both backends, with no exception text, stack trace, or path. A defect
-raised *inside* a tool handler (`ZIO.die`, an uncaught exception) is not on this path: the router
-answers it in-band as `-32603` carrying the handler's message, on the legacy and the modern path
-alike — so keep secrets out of the exception messages your tools can throw.
+(`Internal server error`) on both backends, with no exception text, stack trace, or path. A failure
+*inside* a handler is not on this path; see [When a handler fails](#when-a-handler-fails).
 
 The complete wire-behavior and review matrix is in the
 [2026-07-28 upgrade guide](./2026-07-28-upgrade.md#wire-behavior).
+
+### When a handler fails
+
+The same on every transport, platform and protocol path. It makes no difference whether the handler
+returns a failed effect, throws while the effect is built, or dies in one of its steps.
+
+| What failed | The client gets |
+| --- | --- |
+| A tool | an `isError` result with the exception's message, so that a model can correct its call. With `maskToolErrors = true`, and for an exception without a message: `Tool '<name>' failed` |
+| A prompt | `-32603` `Error rendering prompt '<name>'` |
+| A resource or resource template | `-32603` `Error accessing ...` with the URI |
+| A completion provider, an extension method, an event source, `WebhookSettings.principal`, `TaskSettings.ownerKey` | `Internal error` (`-32603`). A `TimeoutException`, an `IllegalArgumentException` and a `NoSuchElementException` keep the codes they always had, with a fixed text |
+| A skill provider | `-32603` `The skill provider failed` |
+
+- **An `McpError` is sent as it is**, and so is an error with an `McpErrorCarrier` form: fail with one
+  to tell the client something. (From a resource handler it is masked like any other exception. From
+  a tool on a legacy session it is an `isError` result.) What the library itself says about the
+  arguments of a call is sent too.
+- **Everything else is logged**, once, with its stack trace, as a warning through the ZIO logger
+  (stderr on stdio). The log line names the tool, prompt, template or provider, never the arguments
+  or a `contextHeaders` value. An exception's own message may of course quote them.
+- **A `StackOverflowError` is such a failure on the JVM** when the server runs through `runStdio()`
+  or `runHttp()`: that call fails and the server goes on. An `OutOfMemoryError` and the other
+  `VirtualMachineError`s end the process, as in any ZIO program, and so does an overflow in an effect
+  that a handler runs on a runtime of its own (`Runtime.default.unsafe.run`). On Bun an overflow is an
+  ordinary exception. **Scala Native does not reliably report one: it can end the process.** Bound
+  the length of what a handler recurses over; a regular expression with a repeated group
+  (`(a|b)*`) recurses once per character in `java.util.regex`.
 
 ### Other routes on the listener (`httpRoutes`)
 
@@ -447,6 +476,8 @@ def whoami(ctx: McpContext): String =
 - **The values are whatever the peer sent.** Listing a name is your statement that the proxy sets
   or strips that header on every request. A client that can reach the server directly can send
   any header it likes, so keep the listener on loopback or a private network behind the proxy.
+- **Task limits can be keyed on a listed header**, so that users behind one proxy do not share an
+  allowance: [Per-client limits behind a proxy](./tasks.md#per-client-limits-behind-a-proxy).
 - The library never logs these values. Treat them as credentials in your own logging too.
 - Same behaviour on the JVM (zio-http and the socket backend), Bun and Scala Native. On stdio
   `ctx.header` is always `None` and `ctx.headers` is empty.
@@ -703,6 +734,7 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `resourcesSubscribe` | `false` | Enable legacy `resources/subscribe` only; `notifyResourceUpdated` reaches its subscribers. For both eras use `changeNotifications.resourceSubscriptions`. |
 | `changeNotifications` | `ChangeNotificationSettings()` | Change notifications (since 1.3.0), all off by default: the `tools` / `prompts` / `resources` list-changed flags, `resourceSubscriptions`, and the listener bounds. See [Change notifications](#change-notifications). |
 | `events` | `EventSettings()` | Events extension (since 1.4.0): heartbeat bounds and caps of `events/stream`, `listChanged`, and webhook delivery (`webhooks`, off by default). See [events.md](./events.md#push) |
+| `maskToolErrors` | `false` | Answer a tool's exception with `Tool '<name>' failed` instead of its message (since 1.4.0). See [When a handler fails](#when-a-handler-fails). |
 | `exposeTemplatesEndpoint` | `false` | List registered resource templates through `resources/templates/list`. `resources/list` never lists templates; with the default the templates endpoint answers an empty page (clients derive templates from `{}` URIs) and `resources/read` on a matching URI works either way. Applies on every transport. |
 | `contextHeaders` | `Set.empty` | HTTP request headers a handler may read through `McpContext.header` / `McpContext.headers`; nothing is exposed unless listed. See "Request headers in handlers". |
 | `sessionPrincipal` | `None` | Names the caller of a legacy request from its `contextHeaders`; a session then belongs to the caller that opened it. See "Who may use a session". |
@@ -799,11 +831,17 @@ validation is off: a schema derived from `BigDecimal` advertises `number`, and
 also with `isError: true`. Frame limits run before that validation, and the decoder check after
 it.) For string-encoded numbers
 the check looks inside case classes, tuples, `Option`, `Either`, arrays and standard collections; a
-`BigDecimal` that a custom decoder wraps in a class of its own is not seen. The parser
+`BigDecimal` that a custom decoder wraps in a class of its own is not seen. A number that became a
+`Double` or `Float` is refused as well when that type cannot hold it (`Infinity`, `NaN`, or zero for
+a number that is not zero). The parser
 independently refuses a significand over 256 bits (about 77 significant digits).
 
 JSON embedded in a string argument (`McpDecodeContext.parseJsonObject` / `parseJsonArray`) is held
 to the same depth, object, array, value-count and number bounds, answered with `-32602`.
+
+The configured limits apply to typed contracts and to annotated methods alike. One exception: the
+handlers of a library jar whose `scanAnnotations` was compiled against 1.0.0 to 1.3.0 decode with the
+default limits until the jar is recompiled. (The frame limits apply to those too.)
 
 Frames carrying large payloads must fit: a `sampling/createMessage` result with base64 images over
 stdio may need a larger frame, e.g.

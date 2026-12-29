@@ -1,8 +1,9 @@
 package com.tjclp.fastmcp.core
 
 /** FNV-1a 64-bit over UTF-8 bytes — pure Long arithmetic, identical on JVM and Scala.js. Used for
-  * content-derived identifiers (MRTR input keys, test-fixture request-state signing); not a
-  * cryptographic hash.
+  * the staleness check of pagination cursors and test-fixture request-state signing. Not a
+  * cryptographic hash: anyone can make two texts collide, so it must never be the identity of
+  * content a client can influence.
   */
 private[fastmcp] object Fnv1a:
 
