@@ -149,7 +149,7 @@ class ChangeNotificationsHandlerTest extends AnyFunSuite with Matchers:
     runUnsafe(server.notifyToolsListChanged)
   }
 
-  test("2026-07-28: a stream the client does not read is ended with the closure result") {
+  test("2026-07-28: a stream the client does not read is cut off, and what it has not read is gone") {
     val uris = (1 to 6).map(n => s"test://slow/$n").toList
     val server = serverWith(
       McpServerSettings(
@@ -178,14 +178,60 @@ class ChangeNotificationsHandlerTest extends AnyFunSuite with Matchers:
         round.as(server.changeHub.registry.listenerCount)
       )(_ == 0)
     )
-    // The client reads at last: what was written, then the result that ends the subscription.
-    val all = runUnsafe(framesOf(reply).runCollect).map(_.data).toList
-    all.head should include("notifications/subscriptions/acknowledged")
-    all.last should include(""""id":"slow"""")
-    all.last should include(""""resultType":"complete"""")
-    all.last should include(""""io.modelcontextprotocol/subscriptionId":"slow"""")
-    // The acknowledgement, at most the bound plus one round of notifications, and the result.
-    all.size should be <= (1 + 2 + uris.size + 1)
+    // The client reads at last: nothing is left for it, not even the result. The stream is broken
+    // off, not ended, which is what has the backend close the connection.
+    val (all, exit) = runUnsafe(
+      for
+        read <- Ref.make(List.empty[String])
+        exit <- framesOf(reply).runForeach(frame => read.update(_ :+ frame.data)).exit
+        all <- read.get
+      yield (all, exit)
+    )
+    exit.isInterrupted shouldBe true
+    all.size should be <= 1
+    all.foreach(_ should include("notifications/subscriptions/acknowledged"))
+  }
+
+  test("2026-07-28: a cut-off reply runs the backend's hook, whether or not its stream was started") {
+    val server = serverWith(
+      McpServerSettings(
+        limits = LimitSettings(maxOutboundMessages = 1),
+        changeNotifications = ChangeNotificationSettings.all
+      )
+    )
+    val reply = runUnsafe(
+      handlerOf(server).post(
+        request(
+          "POST",
+          modernHeaders("subscriptions/listen"),
+          listenBody("hook", s"""{"resourceSubscriptions":["$ResourceA"]}""")
+        )
+      )
+    ) match
+      case sse: HttpReply.Sse => sse
+      case other => fail(s"expected a stream, got $other")
+    runUnsafe(
+      for
+        ended <- Promise.make[Nothing, Unit]
+        _ <- reply.onCutOff(ended.succeed(()).unit)
+        publisher <- server.notifyResourceUpdated(ResourceA).forever.fork
+        _ <- ended.await.timeoutFail(new RuntimeException("the hook did not run"))(60.seconds)
+        _ <- publisher.interrupt
+      yield ()
+    )
+    awaitListeners(server, 0)
+  }
+
+  test("2026-07-28: a listen whose body is padded past its budget is refused, not kept") {
+    val server = serverWith(McpServerSettings())
+    val body = listenBody("padded", "{}") + " " * 500_000
+    val reply = runUnsafe(
+      handlerOf(server).post(request("POST", modernHeaders("subscriptions/listen"), body))
+    )
+    reply match
+      case HttpReply.Json(400, json, _) => json should include("-32602")
+      case other => fail(s"expected a refusal, got $other")
+    server.changeHub.registry.listenerCount shouldBe 0
   }
 
   test("legacy session: changes arrive on the GET stream, and not before it is initialized") {

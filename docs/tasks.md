@@ -381,9 +381,10 @@ A client names the tasks in a `subscriptions/listen` request:
 - A change marks the task as pending for the stream, and the task is read when the notification
   is written, so nothing of a task is kept on a stream's behalf and a client that reads slowly
   gets the latest status once, not every status in between. A notification that was written and
-  that an HTTP client has not read yet does carry the result, as a reply would; those are
-  counted in messages (`limits.maxOutboundMessages`), not in bytes. Keep polling `tasks/get` if you need every step; the
-  extension allows both.
+  that an HTTP client has not read yet does carry the result, as a reply would, so the next one
+  is written only once it was taken: one waits at most. An update that changes nothing (a
+  finished task, unknown keys) sends nothing. Keep polling `tasks/get` if you need every step;
+  the extension allows both.
 - A task that leaves the store (its TTL passed, or it was evicted) produces no notification:
   there is no status left to report.
 - `notifications/progress` and `notifications/message` are never sent on a `subscriptions/listen`

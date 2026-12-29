@@ -434,6 +434,44 @@ class StreamableHttpHandlerTest extends AnyFunSuite with Matchers:
     frames should include("held done")
   }
 
+  test("a handler that reports to a client that does not read fills its reply to the bound, in both eras") {
+    // Far more than `limits.maxOutboundMessages` (256); the handler is never made to wait.
+    val finished = runUnsafe(Queue.unbounded[Unit])
+    val chatty = McpTool
+      .withSchema[HoldArgs, String](
+        name = "chatty",
+        inputSchema = ToolInputSchema.unsafeFromJsonString("""{"type":"object","properties":{}}""")
+      )
+      .contextual { (_, ctx) =>
+        val report = ctx.get.sendProgress(ProgressToken.StringToken("t"), 0.5)
+        (report.repeatN(4999) *> finished.offer(())).as("chatty done")
+      }
+    val handler = makeHandler(register = _.tool(chatty))
+    val sid = openSession(handler)
+    val legacy = """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"chatty","arguments":{}}}"""
+    val modern =
+      """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"chatty","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"""
+    val modernHeaders = postHeaders ++ Map(
+      "mcp-protocol-version" -> "2026-07-28",
+      "mcp-method" -> "tools/call",
+      "mcp-name" -> "chatty"
+    )
+    List(legacy -> (postHeaders + ("mcp-session-id" -> sid)), modern -> modernHeaders).foreach {
+      (body, headers) =>
+        val reply = runUnsafe(handler.post(request("POST", headers, body)))
+        runUnsafe(finished.take.timeoutFail(new RuntimeException("the handler waits"))(60.seconds))
+        // Encoded one message at a time: a chunk is what a backend holds as text at once.
+        val chunks = runUnsafe(framesOf(reply).chunks.runCollect)
+        chunks.map(_.size).max shouldBe 1
+        val frames = chunks.flatten.map(_.data)
+        // The first message was taken to choose the reply's shape; then the bound, and the reply.
+        frames.size should be <= (1 + 256 + 1)
+        frames.size should be > 200
+        frames.init.foreach(_ should include("notifications/progress"))
+        frames.last should include("chatty done")
+    }
+  }
+
   test("a POST interrupted while it waits for its first frame stops the request") {
     val held = new Held(progressFirst = false)
     val handler = makeHandler(register = _.tool(held.tool))

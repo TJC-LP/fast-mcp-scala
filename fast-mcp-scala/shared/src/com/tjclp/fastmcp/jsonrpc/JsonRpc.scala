@@ -23,7 +23,8 @@ private[fastmcp] object JsonFields:
 
 /** A JSON-RPC 2.0 request/response id. The spec allows `string | number`; we keep numbers as `Long`
   * (the spec discourages fractional ids) and preserve the original kind so responses echo the
-  * client's id shape exactly.
+  * client's id shape exactly. A string id longer than `Protocol.MaxCorrelationIdChars` (512) is not
+  * decoded: the request that carries one is answered `-32600` with a null id.
   */
 enum RequestId:
   case StrId(value: String)
@@ -37,7 +38,12 @@ object RequestId:
       case NumId(n) => Json.Num(BigDecimal(n))
     },
     JsonDecoder[Json].mapOrFail {
-      case Json.Str(s) => Right(StrId(s))
+      case Json.Str(s) =>
+        Either.cond(
+          s.length <= Protocol.MaxCorrelationIdChars,
+          StrId(s),
+          s"JSON-RPC id must be at most ${Protocol.MaxCorrelationIdChars} characters"
+        )
       case Json.Num(n) =>
         longId(n)
           .map(NumId(_))

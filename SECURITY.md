@@ -107,11 +107,31 @@ Hardening knobs worth knowing when you deploy over HTTP
   channel (Bun HTTP, 2026-07-28 HTTP requests, the legacy stateless adapter) buffer none; stdio
   applies back-pressure. The bound counts messages, not bytes: a tool that emits very large log
   or progress messages from a task should keep them small.
+- The same number bounds what one HTTP request holds for a client that does not read its reply, in
+  both protocol eras and on every backend: while `limits.maxOutboundMessages` messages are unread,
+  further log and progress messages are dropped (one warning per request). The handler never waits
+  for the client. The final reply, server-to-client requests and the notifications of a
+  long-lived stream are never dropped. A backlog is encoded one message at a time as it is written.
+- A `subscriptions/listen` or `events/stream` request whose client does not read is cut off: its
+  unread messages are released with its slot, and the connection is closed (zio-http at once, Bun
+  within a few seconds, the socket backend after its 30 s write timeout). A `notifications/tasks`,
+  which carries the task's result, is written only when everything before it was taken, so an
+  unread stream holds one of them however often the task changes. Such a request is itself kept
+  for as long as it is open, so its size is bounded (`-32602`): 256 JSON values and 16 KiB of text
+  besides the filter of a `subscriptions/listen`
+  ([docs/transports.md](docs/transports.md#bounds-and-what-a-slow-client-costs)). Every open
+  `subscriptions/listen` counts towards `changeNotifications.maxListeners` and
+  `maxListenersPerClient`, also on a server that publishes nothing.
+- A string request id or `_meta.progressToken` may hold at most 512 characters, on every transport:
+  the server repeats both in what it sends and may remember an id. A longer id is answered
+  `-32600` with a null id, a longer token `-32602`. The limit is fixed.
 - `maxSessions` (`Some(1000)`) caps the legacy session store, and what each stored session keeps
   from its client is bounded too: a session is stored only for an `initialize` that succeeded, and
   its `clientInfo` + `capabilities` may hold at most 256 JSON values and 16 KiB of text (`-32602`
-  otherwise; a fixed budget, independent of `maxRequestBodyBytes`). The store's worst case is
-  therefore `maxSessions` × the per-session budget — about 100 MiB of heap at the defaults; the
+  otherwise; a fixed budget, independent of `maxRequestBodyBytes`). It also remembers at most 64
+  cancellations of requests it has not seen, each an id of at most 512 characters, for 10 seconds.
+  The store's worst case is
+  therefore `maxSessions` × the per-session budget — about 170 MiB of heap at the defaults; the
   table in [docs/transports.md](docs/transports.md#the-legacy-session-store) adds the terms that
   `resourcesSubscribe` and tasks contribute when enabled.
 - At the cap, sessions are counted per client (the peer address the backend reports): a client

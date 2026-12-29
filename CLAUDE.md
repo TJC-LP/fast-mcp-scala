@@ -480,9 +480,15 @@ val tool = McpTool[Args, Result](name = "expensive-op")(args => work(args))
 - **2026-07-28**: `Builtins.subscriptionsListen` registers before it sends the acknowledgement
   (first message), then its own fiber forwards each pending topic with the request id in
   `_meta["io.modelcontextprotocol/subscriptionId"]`. Open/close are one `acquireReleaseWith`. Stdio
-  back-pressures on `Session.outbound`; on HTTP the request's reply queue is unbounded, so the
-  handler reads `Session.sinkBacklog` and at `limits.maxOutboundMessages` unread messages ends the
-  subscription with the graceful-closure result. `-32003` at the listener caps.
+  back-pressures on `Session.outbound`; on HTTP the reply goes through a `ReplyChannel`
+  (`server/router/ReplyChannel.scala`, every HTTP request in both eras: offers never wait, log and
+  progress messages are shed at `limits.maxOutboundMessages` unread messages, nothing else is), so
+  the handler reads `Session.sinkBacklog` and at the bound cuts the reply off
+  (`Session.cutOffSink`: unread messages released, connection closed through
+  `HttpReply.Sse.onCutOff` / `server.timeout` on Bun, no result). A task notification waits until
+  the reply is taken (`awaitSinkTaken`). `-32003` at the listener caps, which count a listen
+  acknowledged for nothing too; `ClientRetention` bounds what an open listen or `events/stream`
+  request keeps (`-32602`).
 - **Legacy**: attached at `notifications/initialized` (never before), only on a session with an
   out-of-request channel (`outboundCapacity > 0`: stdio, JVM / Native legacy HTTP); delivered with
   `Session.sendOutOfRequest`, never on a POST's reply. Detached by `Session.terminate` and
@@ -547,6 +553,7 @@ Key test classes:
 - `StdioLoopLifecycleTest` - stdin-EOF / interruption contracts for the stdio loop
 - `StdioLifecycleContractTest` (`jvm-native/test`, JVM + Native) and `JsStdioLifecycleTest` (JS) - the stdio lifecycle contract (GH #113): EOF drain and its timeout, task bodies, the final frame without a newline, `initialize` ordering, interruption; ordered by promises, never by sleeps. `StdioProcessLifecycleTest` (JVM subprocess: replies owed at EOF, SIGTERM/SIGINT with stdin open, stdout holds only frames), `JvmStdinReaderTest` (the reader thread: interruption while blocked, back-pressure)
 - `StdioLoggingSpec` (`shared/test/src`, compiled into all three test modules via `CrossPlatformTests` / `SharedTests`) - the stderr-logger swap on the logger set itself; a test there must be asynchronous (`AsyncFunSuite` on `ExecutionContext.global`) to run on Scala.js
+- `StreamMemorySpec` (`shared/test/src`, all three platforms), `JvmHttpUnreadStreamTest` (zio-http, a real client that never reads), `JsUnreadStreamTest` (Bun) - the bounded reply channel, the 512-character bound on ids and progress tokens, early cancellations, budgets and caps of open streams, cut-off
 - `HandlerFailureSpec` (`shared/test/src`, all three platforms) - what the client is told and what is logged when author code fails, on both eras; `StackOverflowProcessTest` (JVM subprocess on stdio, zio-http, socket: `StackOverflowApp`) - an overflow fails the call, `OutOfMemoryError` stays fatal; `JvmStdinDecodingTest` - malformed UTF-8 on stdin; `TemplatePrecedenceSpec` (all three platforms) - which of several matching templates serves a URI
 - `JsonRpcEnvelopeTest` / `McpErrorMappingTest` - envelope discrimination + wire error codes
 - `WireCodecRoundTripTest` - wire-type codec round-trips (2026-07-28 + legacy shapes)

@@ -313,8 +313,8 @@ case class SkillSettings(
   *   (`resources.subscribe` is advertised to them), and the legacy `resources/subscribe` /
   *   `resources/unsubscribe` methods are wired as with `McpServerSettings.resourcesSubscribe`.
   * @param maxListeners
-  *   Open `subscriptions/listen` streams that hold at least one acknowledged filter, per server. A
-  *   request beyond it is refused with `-32003`.
+  *   Open `subscriptions/listen` streams per server, whatever was acknowledged for them and also
+  *   when every flag here is off. A request beyond it is refused with `-32003`.
   * @param maxListenersPerClient
   *   The same, per client: the peer address on HTTP (requests whose transport reports none share
   *   one bucket), the one connection on stdio. A request beyond it is refused with `-32003`.
@@ -1254,7 +1254,8 @@ object McpServerSettings:
   *   session applies back-pressure (the emitter waits for the stdout writer; nothing is lost).
   *   Sessions with no reader for this channel (every 2026-07-28 HTTP request, the legacy stateless
   *   adapter, every Bun HTTP session) buffer nothing. The buffer is allocated up front, per
-  *   session. Default 256.
+  *   session. It is also the number of unread messages of one HTTP request's reply at which further
+  *   log and progress messages are dropped, on every backend and in both eras. Default 256.
   * @param maxArrayElements
   *   Max elements of any single JSON array anywhere in a frame. The array counterpart of
   *   `maxObjectFields`: a handler parameter that builds a hash set from a client array (`Set[T]`,

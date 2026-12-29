@@ -161,13 +161,21 @@ private[fastmcp] object HttpReply:
     * something written ahead of the merge is certain to come first. It is encoded with
     * [[SseFrame.encode]] on every backend. It shares the second parameter list so that the existing
     * matches on the three fields above keep their shape.
+    *
+    * `onCutOff` registers what ends the connection when the server gives up on a client that does
+    * not read ([[com.tjclp.fastmcp.server.router.ReplyChannel.cutOff]]). `frames` ends then too,
+    * but a backend blocked in a write does not pull it: one without a bound of its own on a blocked
+    * write registers a way out of it. The hook signals; it must not wait for the reply to end.
     */
   final case class Sse(
       headers: List[(String, String)],
       frames: ZStream[Any, Nothing, SseFrame],
       keepAlive: Option[Duration] = None
-  )(val abandon: UIO[Unit], val opening: Option[SseFrame] = None)
-      extends HttpReply:
+  )(
+      val abandon: UIO[Unit],
+      val opening: Option[SseFrame] = None,
+      val onCutOff: UIO[Unit] => UIO[Unit] = _ => ZIO.unit
+  ) extends HttpReply:
     def status: Int = 200
 
   /** A `200 text/event-stream` response whose whole body is known before it starts: the reply to a

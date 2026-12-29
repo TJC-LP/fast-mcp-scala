@@ -228,12 +228,54 @@ object JvmHttpBackend extends HttpTransportBackend:
         )
       case sse @ HttpReply.Sse(_, frames, keepAlive) =>
         val events =
-          withKeepAlive(frames.map(f => ServerSentEvent(f.data, eventType = f.event)), keepAlive)
+          endingConnection(
+            sse,
+            withKeepAlive(frames.map(f => ServerSentEvent(f.data, eventType = f.event)), keepAlive)
+          )
         sse.opening match
           case None => Response.fromServerSentEvents(events)
           case Some(opening) => openedStream(opening, events)
     reply.headers.foldLeft(base) { case (resp, (name, value)) =>
       resp.addHeader(Header.Custom(name, value))
+    }
+
+  /** `events`, whose connection is closed when the reply is cut off (`HttpReply.Sse.onCutOff`).
+    * zio-http runs the response body on one fiber that waits for the client in each write, and it
+    * closes the connection when that fiber is interrupted.
+    */
+  private def endingConnection(
+      sse: HttpReply.Sse,
+      events: ZStream[Any, Nothing, ServerSentEvent[String]]
+  ): ZStream[Any, Nothing, ServerSentEvent[String]] =
+    ZStream.unwrap(
+      currentFiber.flatMap(writer =>
+        sse
+          .onCutOff(ZIO.foreachDiscard(writer)(StreamableHttpHandler.signalInterrupt(_)))
+          .as(events)
+      )
+    )
+
+  /** The calling fiber. ZIO tells a fiber its id only, and `Fiber.roots`, which could be searched
+    * for it, is only weakly consistent; a supervisor is handed the fiber itself when it suspends,
+    * which `yieldNow` makes it do.
+    */
+  private def currentFiber: UIO[Option[Fiber.Runtime[?, ?]]] =
+    ZIO.suspendSucceed {
+      val seen = new java.util.concurrent.atomic.AtomicReference(Option.empty[Fiber.Runtime[?, ?]])
+      val capture = new Supervisor[Unit]:
+        def value(implicit trace: Trace): UIO[Unit] = ZIO.unit
+        def onStart[R, E, A](
+            environment: ZEnvironment[R],
+            effect: ZIO[R, E, A],
+            parent: Option[Fiber.Runtime[Any, Any]],
+            fiber: Fiber.Runtime[E, A]
+        )(implicit unsafe: Unsafe): Unit = ()
+        def onEnd[R, E, A](value: Exit[E, A], fiber: Fiber.Runtime[E, A])(implicit
+            unsafe: Unsafe
+        ): Unit = ()
+        override def onSuspend[E, A](fiber: Fiber.Runtime[E, A])(implicit unsafe: Unsafe): Unit =
+          seen.set(Some(fiber))
+      ZIO.yieldNow.supervised(capture) *> ZIO.succeed(seen.get())
     }
 
   /** A streamed reply that starts with an opening event (`HttpReply.Sse.opening`: the `retry`

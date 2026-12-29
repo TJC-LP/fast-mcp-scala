@@ -929,14 +929,17 @@ class TaskManager[R] private[manager] (
       taskId: String,
       responses: Map[String, Json]
   ): UIO[Either[Throwable, Unit]] =
+    // Whether the update changed the stored task, and the fiber it resumes.
     type Wake = Option[(Promise[Nothing, Map[String, Json]], Map[String, Json])]
+    val unchanged: (Boolean, Wake) = (false, None)
     val nowMs = System.currentTimeMillis()
     val nowMono = clock.monotonicMs()
     storeRef
-      .modify[(Either[Throwable, Unit], Wake)] { s =>
+      .modify[(Either[Throwable, Unit], (Boolean, Wake))] { s =>
         visible(s.entries, taskId, None) match
-          case None => ((Left(new TaskNotFoundError(taskId)), None), s)
-          case Some(entry) if entry.status != TaskStatus.InputRequired => ((Right(()), None), s)
+          case None => ((Left(new TaskNotFoundError(taskId)), unchanged), s)
+          case Some(entry) if entry.status != TaskStatus.InputRequired =>
+            ((Right(()), unchanged), s)
           case Some(entry) =>
             val accepted = entry.inputRequests.collect {
               case (key, request) if responses.contains(key) => (key, request, responses(key))
@@ -944,20 +947,20 @@ class TaskManager[R] private[manager] (
             val malformed = accepted.collectFirst {
               case (key, _, response) if response.asObject.isEmpty => key
             }
-            if accepted.isEmpty then ((Right(()), None), s)
+            if accepted.isEmpty then ((Right(()), unchanged), s)
             else if malformed.isDefined then
-              ((Left(new TaskInputResponseInvalid(malformed.getOrElse(""))), None), s)
+              ((Left(new TaskInputResponseInvalid(malformed.getOrElse(""))), unchanged), s)
             else
               // A response takes the place of the request it answers in the task's charge.
               val delta = accepted.foldLeft(0L) { case (sum, (key, request, response)) =>
                 sum + inputBytes(key, response) - inputBytes(key, request)
               }
               if entry.bytes + delta > settings.maxRequestBytes then
-                ((Left(new TaskInputResponseTooLarge(settings.maxRequestBytes)), None), s)
+                ((Left(new TaskInputResponseTooLarge(settings.maxRequestBytes)), unchanged), s)
               else
                 val cutoff = nowMono - settings.minResultRetentionMs
                 fitBytes(s, entry.ownerKey, entry.pool, cutoff, delta, Some(taskId)) match
-                  case Left(budget) => ((Left(budget), None), s)
+                  case Left(budget) => ((Left(budget), unchanged), s)
                   case Right(fitted) =>
                     val answers = entry.inputAnswers ++ accepted.map(a => a._1 -> a._3)
                     val remaining = entry.inputRequests.filterNot(r => responses.contains(r._1))
@@ -976,13 +979,13 @@ class TaskManager[R] private[manager] (
                       inputWaiter = if resumed then None else entry.inputWaiter
                     )
                     val wake = if resumed then entry.inputWaiter.map(_ -> answers) else None
-                    ((Right(()), wake), fitted.recharge(entry, next))
+                    ((Right(()), (true, wake)), fitted.recharge(entry, next))
       }
-      .flatMap { case (outcome, wake) =>
+      .flatMap { case (outcome, (changed, wake)) =>
         ZIO.foreachDiscard(wake)((waiter, answers) => waiter.succeed(answers)) *>
-          // Told on every accepted update, including one that changed nothing: a listener reads
-          // the task when it is told, and is told at most once per unread change.
-          statusChanged(taskId).when(outcome.isRight).as(outcome)
+          // An accepted update that changed nothing tells nobody: the client could otherwise have
+          // every listener sent a finished task, result included, as often as it likes.
+          statusChanged(taskId).when(changed).as(outcome)
       }
 
   // ------- lifecycle -------
