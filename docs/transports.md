@@ -32,6 +32,9 @@ The lifecycle is the same on the JVM (and GraalVM images), Bun and Scala Native:
   arrive any more.
 - **The last line is a frame with or without its newline.** Trailing bytes without a `\n` are
   dispatched and answered at end of stdin.
+- **Malformed UTF-8 is replaced, not fatal.** A byte sequence that is not UTF-8 is read as U+FFFD.
+  Inside a JSON string that is all that happens; anywhere else the line is answered with `-32700`.
+  The frames around it are not affected.
 - **`initialize` is answered before the next frame is read.** A client may write `initialize`,
   `notifications/initialized` and its first requests in one burst; none of them is answered
   `-32600 Server not initialized`. A request that carries its own protocol version in `_meta`
@@ -293,13 +296,39 @@ unknown session 404. A
 legacy `initialize` meets the session cap (`maxSessions`) only after it has succeeded — see
 [The legacy session store](#the-legacy-session-store). Any transport or
 handler-construction defect on the way is answered by a fixed JSON-RPC 500 boundary
-(`Internal server error`) on both backends, with no exception text, stack trace, or path. A defect
-raised *inside* a tool handler (`ZIO.die`, an uncaught exception) is not on this path: the router
-answers it in-band as `-32603` carrying the handler's message, on the legacy and the modern path
-alike — so keep secrets out of the exception messages your tools can throw.
+(`Internal server error`) on both backends, with no exception text, stack trace, or path. A failure
+*inside* a handler is not on this path; see [When a handler fails](#when-a-handler-fails).
 
 The complete wire-behavior and review matrix is in the
 [2026-07-28 upgrade guide](./2026-07-28-upgrade.md#wire-behavior).
+
+### When a handler fails
+
+The same on every transport, platform and protocol path. It makes no difference whether the handler
+returns a failed effect, throws while the effect is built, or dies in one of its steps.
+
+| What failed | The client gets |
+| --- | --- |
+| A tool | an `isError` result with the exception's message, so that a model can correct its call. With `maskToolErrors = true`, and for an exception without a message: `Tool '<name>' failed` |
+| A prompt | `-32603` `Error rendering prompt '<name>'` |
+| A resource or resource template | `-32603` `Error accessing ...` with the URI |
+| A completion provider, an extension method, an event source, `WebhookSettings.principal`, `TaskSettings.ownerKey` | `Internal error` (`-32603`). A `TimeoutException`, an `IllegalArgumentException` and a `NoSuchElementException` keep the codes they always had, with a fixed text |
+| A skill provider | `-32603` `The skill provider failed` |
+
+- **An `McpError` is sent as it is**, and so is an error with an `McpErrorCarrier` form: fail with one
+  to tell the client something. (From a resource handler it is masked like any other exception. From
+  a tool on a legacy session it is an `isError` result.) What the library itself says about the
+  arguments of a call is sent too.
+- **Everything else is logged**, once, with its stack trace, as a warning through the ZIO logger
+  (stderr on stdio). The log line names the tool, prompt, template or provider, never the arguments
+  or a `contextHeaders` value. An exception's own message may of course quote them.
+- **A `StackOverflowError` is such a failure on the JVM** when the server runs through `runStdio()`
+  or `runHttp()`: that call fails and the server goes on. An `OutOfMemoryError` and the other
+  `VirtualMachineError`s end the process, as in any ZIO program, and so does an overflow in an effect
+  that a handler runs on a runtime of its own (`Runtime.default.unsafe.run`). On Bun an overflow is an
+  ordinary exception. **Scala Native does not reliably report one: it can end the process.** Bound
+  the length of what a handler recurses over; a regular expression with a repeated group
+  (`(a|b)*`) recurses once per character in `java.util.regex`.
 
 ### Other routes on the listener (`httpRoutes`)
 
@@ -534,12 +563,13 @@ hold:
 | Per session | Bound | Worst case |
 | --- | --- | --- |
 | `clientInfo` + `capabilities` | 256 JSON values, 16 KiB of text | under 100 KiB of heap on the JVM: the text at up to two bytes a character (32 KiB) plus object overhead per value |
+| Cancellations of requests not seen yet | 64 ids of at most 512 characters; dropped after 10 s, at the session's next request or cancellation | 32 Ki characters, about 64 KiB |
 | `resources/subscribe` URIs (only with `resourcesSubscribe = true`) | `limits.maxSubscriptionsPerSession` × `limits.maxUriChars` (1024 × 8192) | 8 Mi characters, about 16 MiB |
 | Legacy tasks (only with `tasks.enabled`) | `TaskSettings` caps, in entries and in bytes | see [tasks.md](tasks.md#memory-bounds) |
 | Messages buffered for the GET stream (JVM; server-emitted, not client-supplied) | `limits.maxOutboundMessages` messages (256); a count, not a byte bound | see [Messages outside a request](#messages-outside-a-request) |
 
 At the defaults (`maxSessions = Some(1000)`, subscriptions and tasks off) the client-supplied data
-the store can pin is therefore at most about **100 MiB**, and a few hundred kilobytes in normal
+the store can pin is therefore at most about **170 MiB**, and a few hundred kilobytes in normal
 use. The value and character bounds are exact; the heap figure is a rounded-up estimate of object
 overhead on top of them (sessions built to sit exactly at the budget measured between 5 and 50 KiB
 each on a 64-bit JVM, depending on the shape). `maxSessions = None` removes the bound on the number
@@ -624,6 +654,7 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `resourcesSubscribe` | `false` | Enable legacy `resources/subscribe` only; `notifyResourceUpdated` reaches its subscribers. For both eras use `changeNotifications.resourceSubscriptions`. |
 | `changeNotifications` | `ChangeNotificationSettings()` | Change notifications (since 1.3.0), all off by default: the `tools` / `prompts` / `resources` list-changed flags, `resourceSubscriptions`, and the listener bounds. See [Change notifications](#change-notifications). |
 | `events` | `EventSettings()` | Events extension (since 1.4.0): heartbeat bounds and caps of `events/stream`, `listChanged`, and webhook delivery (`webhooks`, off by default). See [events.md](./events.md#push) |
+| `maskToolErrors` | `false` | Answer a tool's exception with `Tool '<name>' failed` instead of its message (since 1.4.0). See [When a handler fails](#when-a-handler-fails). |
 | `exposeTemplatesEndpoint` | `false` | List registered resource templates through `resources/templates/list`. `resources/list` never lists templates; with the default the templates endpoint answers an empty page (clients derive templates from `{}` URIs) and `resources/read` on a matching URI works either way. Applies on every transport. |
 | `contextHeaders` | `Set.empty` | HTTP request headers a handler may read through `McpContext.header` / `McpContext.headers`; nothing is exposed unless listed. See "Request headers in handlers". |
 | `httpRoutes` | `Nil` | Plain `GET` (and `HEAD`) routes served next to the MCP endpoint (since 1.1.0): `HttpRoute.get("/health")(...)`. Behind the Host/Origin guard; never the endpoint itself. See [Other routes on the listener](#other-routes-on-the-listener-httproutes). |
@@ -649,7 +680,11 @@ cannot be disabled, only moved; the constructor rejects out-of-range values at c
 | `maxNumberExponent` | `512` | Absolute value of a number's exponent (the part after `e` / `E`). Hard ceiling `LimitSettings.MaxSupportedNumberExponent` (4096). |
 | `maxUriChars` | `8192` | A client-supplied resource URI (`resources/read`, `resources/subscribe`, `resources/unsubscribe`, `subscriptions/listen` entries). |
 | `maxSubscriptionsPerSession` | `1024` | Distinct URIs one legacy session may hold via `resources/subscribe`. |
-| `maxOutboundMessages` | `256` | Server→client messages one session buffers outside a request's own response stream — see [Messages outside a request](#messages-outside-a-request). Applies to the stdio session (back-pressure at the bound) and to each legacy JVM HTTP session (oldest dropped at the bound); sessions with no reader buffer nothing. |
+| `maxOutboundMessages` | `256` | Server→client messages one session buffers outside a request's own response stream — see [Messages outside a request](#messages-outside-a-request). Applies to the stdio session (back-pressure at the bound) and to each legacy JVM HTTP session (oldest dropped at the bound); sessions with no reader buffer nothing. Also the unread messages of one HTTP request's reply, on every backend and in both eras: at the bound further log and progress messages are dropped until the client reads, and nothing else is. |
+
+One limit is fixed: a string request id or `_meta.progressToken` holds at most **512 characters**, on
+every transport. A request with a longer id is answered `-32600` with a null id, one with a longer
+token `-32602`; neither error repeats the value.
 
 A frame that violates `maxFrameChars`, `maxDepth`, `maxObjectFields`, `maxArrayElements`,
 `maxValues`, `maxNumberDigits` or `maxNumberExponent` is answered with JSON-RPC `-32700` (HTTP 400)
@@ -715,11 +750,17 @@ validation is off: a schema derived from `BigDecimal` advertises `number`, and
 also with `isError: true`. Frame limits run before that validation, and the decoder check after
 it.) For string-encoded numbers
 the check looks inside case classes, tuples, `Option`, `Either`, arrays and standard collections; a
-`BigDecimal` that a custom decoder wraps in a class of its own is not seen. The parser
+`BigDecimal` that a custom decoder wraps in a class of its own is not seen. A number that became a
+`Double` or `Float` is refused as well when that type cannot hold it (`Infinity`, `NaN`, or zero for
+a number that is not zero). The parser
 independently refuses a significand over 256 bits (about 77 significant digits).
 
 JSON embedded in a string argument (`McpDecodeContext.parseJsonObject` / `parseJsonArray`) is held
 to the same depth, object, array, value-count and number bounds, answered with `-32602`.
+
+The configured limits apply to typed contracts and to annotated methods alike. One exception: the
+handlers of a library jar whose `scanAnnotations` was compiled against 1.0.0 to 1.3.0 decode with the
+default limits until the jar is recompiled. (The frame limits apply to those too.)
 
 Frames carrying large payloads must fit: a `sampling/createMessage` result with base64 images over
 stdio may need a larger frame, e.g.
@@ -957,7 +998,8 @@ stdout and are told apart by that id. What is acknowledged:
 - `taskIds`, when tasks are enabled: see [tasks.md](./tasks.md#task-status-notifications).
 
 A request that is acknowledged for nothing stays open and silent, as every `subscriptions/listen`
-did before 1.3.0, and is not counted as a listener.
+did before 1.3.0. It is counted as a listener like any other, also on a server that publishes
+nothing.
 
 **Legacy.** A session is sent nothing before its `notifications/initialized`, and a change
 notification never rides the reply stream of a POST, even when a handler of that very request
@@ -973,27 +1015,28 @@ is told once about each thing that changed while it was busy.
 
 | Bound | Default | At the bound |
 |---|---|---|
-| `changeNotifications.maxListeners` | 1024 | open `subscriptions/listen` requests that hold at least one acknowledged filter, per server; one more is refused with `-32003` before any acknowledgement |
+| `changeNotifications.maxListeners` | 1024 | open `subscriptions/listen` requests, whatever was acknowledged, per server; one more is refused with `-32003` before any acknowledgement |
 | `changeNotifications.maxListenersPerClient` | 64 | the same per client: the peer address on HTTP (requests without one share a bucket; behind a reverse proxy every client is the proxy), the one connection on stdio. `-32003` |
 | `limits.maxSubscriptionsPerSession`, `changeNotifications.maxSubscribedChars` | 1024, 64 KiB | URIs / task ids kept per `subscriptions/listen` request (above) |
 | `limits.maxOutboundMessages` | 256 | see below |
+| the request itself | fixed: 256 JSON values and 16 KiB of text without `notifications`; for `notifications`, `2 × maxSubscriptionsPerSession` values and `maxSubscribedChars` of text, each plus that budget; for the whole body, twice the text allowed | the request is kept for as long as it is open, so a larger one is refused with `-32602` before it is acknowledged |
 
 What a receiver that does not read costs, per transport:
 
 - **stdio** (both eras): the write waits for the stdout writer, as every out-of-request message
   does there. Up to `maxOutboundMessages` messages sit in the channel; behind them the pending
   set, one entry per topic.
-- **2026-07-28 over HTTP**: a request's reply queue is not bounded by the transport, so the
-  listener checks it before each batch. When the transport has not taken `maxOutboundMessages`
-  messages, the client is not reading: the server **ends the subscription**, logs a warning, and
-  the request is answered with the spec's graceful-closure result (`resultType: "complete"`, the
-  subscription id in `_meta`). The client learns of later changes when it listens again. The most
-  such a stream ever holds is `maxOutboundMessages - 1` messages plus one notification per topic
-  of its filter. The check measures what the transport has not taken from the request's queue.
-  The socket backend writes blocking, so there that is what the client has not read. zio-http
-  3.11.4 awaits each chunk's write before it pulls the next (its `NettyBodyWriter`, read in
-  source), and Bun pulls its `ReadableStream`; how much either holds below our queue for a
-  stalled client was not measured, and no test drives a real client that stops reading.
+- **2026-07-28 over HTTP**: change notifications are never dropped from a request's reply, so the
+  listener checks its backlog before each batch. When the transport has not taken
+  `maxOutboundMessages` messages, the client is not reading: the server **cuts the subscription
+  off** and logs a warning. The unread messages are released together with the listener's slot, and
+  the connection is closed without waiting for the client: at once on zio-http, within a few
+  seconds on Bun (`server.timeout`), and by the 30 s write timeout on the socket backend. The
+  client gets no result; it learns of later changes when it listens again. The most such a stream
+  ever holds is `maxOutboundMessages - 1` messages plus one notification per topic of its filter,
+  encoded one at a time as they are written. A `notifications/tasks` can carry a result of
+  megabytes, so it is written only once the transport has taken everything before it: one waits at
+  most, and later changes of the task stay pending, once.
 - **legacy streamable HTTP (JVM, Scala Native)**: the session's channel drops its oldest message
   at `maxOutboundMessages`, as documented under
   [Messages outside a request](#messages-outside-a-request); a client that never opens its GET

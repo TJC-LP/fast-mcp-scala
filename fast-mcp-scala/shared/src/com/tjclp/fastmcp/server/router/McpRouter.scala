@@ -310,6 +310,17 @@ final class McpRouter[R] private[fastmcp] (
       params: Json,
       modern: Boolean
   ): URIO[R, Option[JsonRpcMessage]] =
+    if McpRouter.progressTokenTooLong(params) then
+      ZIO.some(Failure(Some(id), McpError.invalidParams(ProgressToken.TooLong).toErrorObject))
+    else dispatchAdmitted(session, id, method, params, modern)
+
+  private def dispatchAdmitted(
+      session: Session,
+      id: RequestId,
+      method: String,
+      params: Json,
+      modern: Boolean
+  ): URIO[R, Option[JsonRpcMessage]] =
     requestHandlers.get(method) match
       case None =>
         ZIO.succeed(Some(Failure(Some(id), McpError.methodNotFound(method).toErrorObject)))
@@ -373,12 +384,12 @@ final class McpRouter[R] private[fastmcp] (
                   // The handler was stopped from outside this dispatch: no response is emitted.
                   if cause.isInterruptedOnly then endedWithoutReply(session, method).as(None)
                   else
-                    val err = McpError.internalError(
-                      Option(cause.squashWith(identity).getMessage).getOrElse("internal error")
-                    )
-                    hooks
-                      .onError(method, err, session)
-                      .as(Some(Failure(Some(id), err.toErrorObject)))
+                    // A defect. Its text is for the log and not for the client.
+                    val err = McpError.internalError("Internal error")
+                    ZIO.logWarningCause(s"Request '$method' ended with a defect", cause) *>
+                      hooks
+                        .onError(method, err, session)
+                        .as(Some(Failure(Some(id), err.toErrorObject)))
         yield resp
 
   /** Say why a request got no reply. Its handler was interrupted by something other than the
@@ -417,6 +428,15 @@ final class McpRouter[R] private[fastmcp] (
       case Left(_) => ZIO.unit
 
 object McpRouter:
+
+  /** A handler repeats `_meta.progressToken` in every progress notification it sends, so its length
+    * is checked before any handler runs.
+    */
+  private def progressTokenTooLong(params: Json): Boolean =
+    JsonFields.get(params, "_meta").flatMap(JsonFields.get(_, "progressToken")).exists {
+      case Json.Str(token) => ProgressToken.isTooLong(token)
+      case _ => false
+    }
 
   /** The `-32600` text for a request that reached a session before `initialize` and without a
     * protocol version of its own. It names both ways to be served: the handshake of MCP <=

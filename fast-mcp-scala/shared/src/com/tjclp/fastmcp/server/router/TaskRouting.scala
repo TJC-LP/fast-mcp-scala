@@ -17,6 +17,7 @@ import com.tjclp.fastmcp.core.{
 }
 import com.tjclp.fastmcp.core.wire.EmptyResult
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError, RequestId}
+import com.tjclp.fastmcp.server.HandlerFailure
 import com.tjclp.fastmcp.server.manager.{
   RetainedBytes,
   TaskInput,
@@ -169,10 +170,14 @@ final class TaskMiddleware[R](
       headers <- RequestHeaders.current
       clientInfo <- session.clientInfo
       meta = JsonFields.get(params, "_meta").flatMap(_.asObject).fold(Map.empty)(_.toMap)
-      key <- taskManager
-        .ownerKeyFor(TaskOwnerContext(session.clientKey, clientInfo, meta), headers)
-        .mapError(McpError.fromThrowable)
+      key <- ownerKey(TaskOwnerContext(session.clientKey, clientInfo, meta), headers)
     yield (TaskScope.legacy(session.sessionId, key.orElse(session.clientKey)), headers)
+
+  private def ownerKey(
+      context: TaskOwnerContext,
+      headers: Map[String, String]
+  ): IO[McpError, Option[String]] =
+    HandlerFailure.forReply("TaskSettings.ownerKey")(taskManager.ownerKeyFor(context, headers))
 
   private def modern(
       session: Session,
@@ -231,10 +236,8 @@ final class TaskMiddleware[R](
     // support them on tasks.
     RequestHeaders.current
       .flatMap(headers =>
-        taskManager.ownerKeyFor(ownerContext, headers) <*> session.currentRequestId <*>
-          ZIO.succeed(headers)
+        ownerKey(ownerContext, headers) <*> session.currentRequestId <*> ZIO.succeed(headers)
       )
-      .mapError(McpError.fromThrowable)
       .flatMap { (key, requestId, headers) =>
         session
           .runWithoutSink(
@@ -524,6 +527,8 @@ final class TaskHandlers[R](taskManager: TaskManager[R]):
       raw <- taskManager
         .result(req.taskId, Some(session.sessionId))
         .mapError(McpError.fromThrowable)
+        // The defect the task ended with, logged when it did.
+        .catchAllDefect(_ => ZIO.fail(McpError.internalError("Task failed")))
       json = raw match
         case value: Json => value
         case other => Json.Str(other.toString)

@@ -6,7 +6,7 @@ import zio.json.ast.Json
 import com.tjclp.fastmcp.core.{McpApps, McpEvents, Tasks}
 import com.tjclp.fastmcp.core.wire.{ClientCapabilities, ServerCapabilities, Skills}
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, McpError}
-import com.tjclp.fastmcp.server.{McpContext, McpExtension}
+import com.tjclp.fastmcp.server.{HandlerFailure, McpContext, McpExtension}
 
 /** What every extension shares, the built-in ones (Tasks, Skills, Apps, Events) and the registered
   * ones ([[com.tjclp.fastmcp.server.McpExtension]]): the declaration under
@@ -214,7 +214,9 @@ private[fastmcp] object ExtensionSupport:
             )
           )
         context <- contextFor(session, params, changeHub)
-        result <- handler(params, context).mapError(McpError.fromThrowable)
+        result <- HandlerFailure.forReply(s"A method of extension '${extension.id}'")(
+          handler(params, context)
+        )
       yield result
 
   /** The [[McpContext]] an extension's handler gets for the current request, on either path. */

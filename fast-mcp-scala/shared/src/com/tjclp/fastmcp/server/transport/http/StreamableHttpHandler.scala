@@ -8,7 +8,14 @@ import zio.stream.*
 import com.tjclp.fastmcp.core.{ErrorCodes, Protocol}
 import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError, RequestId}
 import com.tjclp.fastmcp.server.{HttpRoute, McpServerSettings, ServerClock}
-import com.tjclp.fastmcp.server.router.{McpRouter, RequestContext, RequestHeaders, Session}
+import com.tjclp.fastmcp.server.router.{
+  ClientRetention,
+  McpRouter,
+  ReplyChannel,
+  RequestContext,
+  RequestHeaders,
+  Session
+}
 import com.tjclp.fastmcp.server.transport.{
   HttpHeaderValidation,
   HttpRequestGuards,
@@ -191,7 +198,7 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
                         if modern || name == HttpHeaderValidation.ProtocolVersionHeader =>
                       ZIO.succeed(repeatedHeaderReply(message, name))
                     case _ =>
-                      if modern then modernPost(req, message)
+                      if modern then modernPost(req, message, body.length)
                       else
                         store match
                           case None => legacyStatelessDispatch(req, message)
@@ -373,9 +380,9 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     for
       // Anything the handler chain sends while it runs rides this reply, ahead of the result,
       // exactly as on a stored session's request.
-      sink <- Queue.unbounded[JsonRpcMessage]
+      sink <- ReplyChannel.make(settings.limits.maxOutboundMessages)
       answer <- session.runWithSink(sink)(router.dispatch(session, message))
-      sent <- sink.takeAll <* sink.shutdown
+      sent <- sink.closeAndDrain
       reply <- answer match
         case Some(_: JsonRpcMessage.Success) =>
           // Uninterruptible, from the store update to the last termination it calls for: once the
@@ -517,7 +524,7 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
       case None => router.dispatch(session, message)
     ZIO.uninterruptibleMask { restore =>
       for
-        reqQueue <- Queue.unbounded[JsonRpcMessage]
+        reqQueue <- ReplyChannel.make(settings.limits.maxOutboundMessages)
         // `ensuring` (uninterruptible) offers the close sentinel after the dispatch delivers its
         // reply — or after it is cancelled / dies replyless — so a streamed reply always ends.
         //
@@ -569,7 +576,7 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     */
   private def firstFrameReply(
       restore: ZIO.InterruptibilityRestorer,
-      reqQueue: Queue[JsonRpcMessage],
+      reqQueue: ReplyChannel,
       reqId: RequestId,
       session: Session,
       isNew: Boolean,
@@ -613,7 +620,7 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
         yield reply
 
   private def requestSse(
-      reqQueue: Queue[JsonRpcMessage],
+      reqQueue: ReplyChannel,
       reqId: RequestId,
       headers: List[(String, String)],
       dispatchFiber: Fiber.Runtime[?, ?],
@@ -625,7 +632,10 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     // builder for a full default chunk (4096 slots, a 32 KiB array) to carry this one message — on
     // every streamed request. Besides the waste, an allocation that size takes Scala Native's
     // large-object path, which was not safe under concurrent allocation up to 0.5.12.
-    val queued = ZStream.fromQueue(reqQueue)
+    //
+    // One message at a time: each is encoded when the backend asks for it, so an unread backlog
+    // costs its messages and never their encoded text.
+    val queued = ZStream.repeatZIOOption(reqQueue.next.some)
     val messages: ZStream[Any, Nothing, SseFrame] =
       first
         .fold(queued)(message => ZStream.succeed(message) ++ queued)
@@ -644,7 +654,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
       headers,
       frames,
       dispatchFiber.interrupt *> reqQueue.shutdown,
-      opening = if modern then None else retryFrame
+      opening = if modern then None else retryFrame,
+      onCutOff = reqQueue.onCutOff
     )
 
   /** `400` with the header-mismatch error (`-32020`), addressed to the request when it has an id.
@@ -658,10 +669,21 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
     HttpReply.Json(400, failure.toJson)
 
   /** Dispatch a 2026-07-28 request without consulting or mutating the legacy session store. */
-  private def modernPost(req: HttpRequest, message: JsonRpcMessage): URIO[R, HttpReply] =
+  private def modernPost(
+      req: HttpRequest,
+      message: JsonRpcMessage,
+      frameChars: Int
+  ): URIO[R, HttpReply] =
     message match
       case rpc: JsonRpcMessage.Request =>
-        ModernHttpValidation.validateRequestContext(router, rpc, req.header) match
+        ModernHttpValidation
+          .validateRequestContext(router, rpc, req.header)
+          .flatMap(context =>
+            ClientRetention
+              .streamFrameTooLong(rpc, frameChars, settings)
+              .map(400 -> _)
+              .toLeft(context)
+          ) match
           case Left((status, error)) =>
             val failure: JsonRpcMessage =
               JsonRpcMessage.Failure(Some(rpc.id), error.toErrorObject)
@@ -731,7 +753,9 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
                   transportError(409, "A GET SSE stream is already open for this session")
                 )
               case true =>
-                val frames = ZStream.fromQueue(session.outbound).map(SseFrame.message)
+                // One message at a time, as for a POST's reply: a backlog is never encoded whole.
+                val frames =
+                  ZStream.fromQueue(session.outbound, maxChunkSize = 1).map(SseFrame.message)
                 // The GET stream can stay silent for as long as it is open: the `retry`
                 // announcement must not wait for a first message.
                 ownedSse(Nil, frames, session.releaseGet, opening = retryFrame)
@@ -759,7 +783,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
       headers: List[(String, String)],
       frames: ZStream[Any, Nothing, SseFrame],
       release: UIO[Unit],
-      opening: Option[SseFrame]
+      opening: Option[SseFrame],
+      onCutOff: UIO[Unit] => UIO[Unit] = _ => ZIO.unit
   ): UIO[HttpReply.Sse] =
     ZIO.suspendSucceed {
       val state = new java.util.concurrent.atomic.AtomicInteger(ReplyPending)
@@ -793,7 +818,8 @@ private[fastmcp] final class StreamableHttpHandler[R] private (
         }
         HttpReply.Sse(headers, ZStream.fromChannel(started).ensuring(finish), keepAlive)(
           giveUp *> stopWatchdog,
-          opening
+          opening,
+          onCutOff
         )
       }
     }

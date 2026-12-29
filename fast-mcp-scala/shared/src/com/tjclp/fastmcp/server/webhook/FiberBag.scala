@@ -32,6 +32,9 @@ private[webhook] final class FiberBag:
       yield ()
     }
 
+  /** How many fibers there are. For tests. */
+  def size: Int = state.get().fold(0)(_._2.size)
+
   /** Interrupt every fiber and wait until they are gone. Not from one of them. */
   def close: UIO[Unit] = stop(_ => None)
 

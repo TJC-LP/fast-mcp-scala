@@ -21,6 +21,8 @@ import com.tjclp.fastmcp.core.McpDecoder
   */
 object MapToFunctionMacro:
 
+  // The default limits: for direct calls, and for annotated handlers that 1.0.0 to 1.3.0 expanded.
+  // The processors pass the server's own context (`MacroUtils.decodeContextOf`).
   private val baseContext = DefaultDecodeContext.default
 
   transparent inline def callByMap[F](inline f: F): Any =

@@ -7,7 +7,13 @@ import zio.json.ast.Json
 import com.tjclp.fastmcp.core.{Protocol, SetLevelRequestParams, Tasks}
 import com.tjclp.fastmcp.core.wire.*
 import com.tjclp.fastmcp.jsonrpc.{JsonFields, JsonRpcMessage, McpError}
-import com.tjclp.fastmcp.server.{CompletionHandler, LimitSettings, McpContext, SkillSettings}
+import com.tjclp.fastmcp.server.{
+  CompletionHandler,
+  HandlerFailure,
+  LimitSettings,
+  McpContext,
+  SkillSettings
+}
 import com.tjclp.fastmcp.server.manager.{
   PromptManager,
   ResourceManager,
@@ -49,8 +55,49 @@ final class Builtins[R](
     /** The `tasks/get` view of a 2026-07-28 task, for `notifications/tasks` on a
       * `subscriptions/listen` stream; `None` when tasks are off.
       */
-    taskSnapshot: Option[String => UIO[Option[Json]]] = None
+    taskSnapshot: Option[String => UIO[Option[Json]]] = None,
+    /** `McpServerSettings.maskToolErrors`. */
+    maskToolErrors: Boolean = false
 ):
+
+  // Binary compatibility with 1.3.0: the 16-parameter constructor, from before `maskToolErrors`.
+  private[fastmcp] def this(
+      serverInfo: Implementation,
+      instructions: Option[String],
+      capabilities: ServerCapabilities,
+      modernCapabilities: ServerCapabilities,
+      toolManager: ToolManager[R],
+      promptManager: PromptManager[R],
+      resourceManager: ResourceManager[R],
+      tasksEnabled: Boolean,
+      exposeTemplates: Boolean,
+      completionHandler: Option[CompletionHandler[R]],
+      hooks: ServerHooks[R],
+      limits: LimitSettings,
+      skills: Option[SkillRegistry[R]],
+      skillSettings: SkillSettings,
+      changeHub: Option[ChangeHub],
+      taskSnapshot: Option[String => UIO[Option[Json]]]
+  ) =
+    this(
+      serverInfo,
+      instructions,
+      capabilities,
+      modernCapabilities,
+      toolManager,
+      promptManager,
+      resourceManager,
+      tasksEnabled,
+      exposeTemplates,
+      completionHandler,
+      hooks,
+      limits,
+      skills,
+      skillSettings,
+      changeHub,
+      taskSnapshot,
+      maskToolErrors = false
+    )
 
   // Binary compatibility with 1.1.0 to 1.2.0: the 14-parameter constructor, from before the change
   // publishers. `changeHub` and `taskSnapshot` take their defaults.
@@ -248,10 +295,25 @@ final class Builtins[R](
       ctx <- contextFor(session, req._meta)
       modern <- session.currentRequestContext.map(_.isDefined)
       _ <- hooks.beforeToolCall(req.name, params, session)
-      outcome <- toolManager.callTool(req.name, args, Some(ctx)).either
-      outputSchema = toolManager.getToolDefinition(req.name).flatMap(_.outputSchema)
+      // The map above kept one member per name; `callTool` looks for repeated names further down.
+      repeated = req.arguments
+        .collect { case Json.Obj(fields) if fields.length > args.size => req.name }
+        .flatMap(toolManager.repeatedMemberError)
+      // Rendering the result runs code of the author too (its `toString`).
+      outcome <- HandlerFailure
+        .guarded(
+          repeated
+            .fold(toolManager.callTool(req.name, args, Some(ctx)))(ZIO.fail(_))
+            .map(result =>
+              WireMapping.toolResultToWire(
+                result,
+                toolManager.getToolDefinition(req.name).flatMap(_.outputSchema)
+              )
+            )
+        )
+        .either
       json <- outcome match
-        case Right(result) => ok(WireMapping.toolResultToWire(result, outputSchema))
+        case Right(result) => ok(result)
         case Left(err) if McpError.inputRequiredResult(err).isDefined =>
           ZIO.succeed(McpError.inputRequiredResult(err).get)
         // Unknown tool is bad input (protocol error) in both eras. Modern (2026-07-28): a
@@ -261,7 +323,9 @@ final class Builtins[R](
         case Left(_: ToolNotFoundError) =>
           ZIO.fail(McpError.invalidParams(s"Unknown tool: ${req.name}"))
         case Left(err: McpError) if modern => ZIO.fail(err)
-        case Left(err) => ok(WireMapping.toolErrorToWire(err))
+        case Left(err) =>
+          HandlerFailure.log(s"Tool '${req.name}'", err) *>
+            ok(WireMapping.toolErrorToWire(req.name, err, maskToolErrors))
       _ <- hooks.afterToolCall(req.name, json, session)
     yield json
 
@@ -439,27 +503,34 @@ final class Builtins[R](
     * the acknowledgement. Only what was acknowledged is ever sent ("The server MUST NOT send
     * notification types the client has not explicitly requested").
     *
-    * A request with nothing acknowledged is not a listener: it is acknowledged and parked, as every
-    * `subscriptions/listen` was before the publishers existed. Otherwise it is registered with the
-    * server's [[ListenerRegistry]] BEFORE the acknowledgement is sent — a change published from
-    * then on is pending for it — and the acknowledgement is the first message, so nothing precedes
-    * it on the subscription. Registration and removal are one acquire/release: the entry is gone
-    * however the request ends (the HTTP stream closing, `notifications/cancelled`, stdin EOF, the
-    * server ending it).
+    * A request within its budget ([[ClientRetention.listenOverBudget]]: it is kept for as long as
+    * it is open) is registered with the server's [[ListenerRegistry]] BEFORE the acknowledgement is
+    * sent — a change published from then on is pending for it — and the acknowledgement is the
+    * first message, so nothing precedes it on the subscription. One with nothing acknowledged is a
+    * listener too: it receives nothing, and counts towards the caps like any open stream.
+    * Registration and removal are one acquire/release: the entry is gone however the request ends
+    * (the HTTP stream closing, `notifications/cancelled`, stdin EOF, the server ending it).
     *
     * Publishers never wait for this stream. They mark a topic as pending; this fiber writes one
     * notification per pending topic, so a stream that is slow is told once about each thing that
     * changed meanwhile. On stdio the write waits for the stdout writer (`Session.outbound` applies
-    * back-pressure). On HTTP the request's reply queue is unbounded, so its backlog is checked
-    * before each batch: when the transport has `limits.maxOutboundMessages` messages it has not
-    * taken, the client is not reading and the subscription is ended with its result (below).
+    * back-pressure). On HTTP nothing sent here is ever dropped, so the backlog is checked before
+    * each batch: when the transport has `limits.maxOutboundMessages` messages it has not taken, the
+    * client is not reading, and the reply is cut off ([[ReplyChannel.cutOff]]).
     *
     * The request's result is the spec's graceful closure: `resultType: "complete"` with the
     * subscription id in `_meta`. It is sent when the server ends the subscription itself. At stdin
-    * EOF there is nobody to read it, and the handler ends without a reply.
+    * EOF, and on a reply that was cut off, there is nobody to read it.
     */
   val subscriptionsListen: RequestHandler[R] = (session, params) =>
     for
+      _ <- ZIO.foreachDiscard(
+        ClientRetention.listenOverBudget(
+          params,
+          limits.maxSubscriptionsPerSession,
+          changeHub.fold(0)(_.settings.maxSubscribedChars)
+        )
+      )(reason => ZIO.fail(McpError.invalidParams(s"subscriptions/listen: $reason")))
       req <- decodeParams[SubscriptionsListenRequestParams](params, "subscriptions/listen")
       // SEP-2663 ("Task Status Notifications"): a client that asks for task status notifications
       // without declaring the Tasks extension on the request MUST get -32021.
@@ -529,12 +600,12 @@ final class Builtins[R](
         .addAll(taskIds.map(Topic.task))
         .result()
       result <- changeHub match
-        case Some(hub) if topics.nonEmpty =>
+        case Some(hub) =>
           listen(hub, session, topics, taskIds, acknowledgement, subscriptionId)
-        case _ =>
-          // Nothing to deliver. The subscription lasts as long as the request's transport. On
-          // stdio that ends at stdin EOF: the handler owes no reply, so it ends there instead of
-          // holding the EOF drain.
+        case None =>
+          // A router built without a server (`McpServer` always has a hub): nothing to deliver
+          // and nothing to count with. On stdio the request ends at stdin EOF: the handler owes no
+          // reply, so it ends there instead of holding the EOF drain.
           session.send(acknowledgement) *> session.awaitInboundClosed *> ZIO.interrupt
     yield result
 
@@ -611,11 +682,14 @@ final class Builtins[R](
                 s"subscriptions/listen: the client has not read $backlog messages " +
                   s"(limits.maxOutboundMessages = ${limits.maxOutboundMessages}); the subscription " +
                   "is ended. The client learns of later changes when it listens again."
-              )
-              .as(ChangeHub.closure(subscriptionId))
+              ) *> session.cutOffSink.as(ChangeHub.closure(subscriptionId))
           else
             ZIO.foreachDiscard(batch) { topic =>
-              rendered(topic, subscriptionId).flatMap(ZIO.foreachDiscard(_)(session.send))
+              // A task's notification carries its result, which can be megabytes: it is written
+              // only once the transport has taken everything before it, so at most one waits. What
+              // changes meanwhile stays pending, once per task.
+              session.awaitSinkTaken.when(Topic.taskId(topic).isDefined) *>
+                rendered(topic, subscriptionId).flatMap(ZIO.foreachDiscard(_)(session.send))
             } *> forward(session, listener, subscriptionId)
         }
     }
@@ -623,7 +697,7 @@ final class Builtins[R](
   /** A pending topic as the notification that is true NOW: a task is read when it is written, so
     * what is pending for a stream never holds a task's result, and a slow stream gets the latest
     * status only. (A notification already written and not yet read by an HTTP client does hold its
-    * result, like any reply; the backlog bound in [[forward]] counts those messages.)
+    * result, like any reply; [[forward]] writes one of those at a time.)
     */
   private def rendered(topic: Topic, subscriptionId: Json): UIO[Option[JsonRpcMessage]] =
     Topic.taskId(topic) match
@@ -682,7 +756,9 @@ final class Builtins[R](
         for
           req <- decodeParams[CompleteRequestParams](params, "completion/complete")
           ctx <- contextFor(session)
-          completion <- handler(req, Some(ctx)).mapError(McpError.fromThrowable)
+          completion <- HandlerFailure.forReply("The completion provider")(
+            handler(req, Some(ctx))
+          )
           json <- ok(CompleteResult(completion = completion))
         yield json
 

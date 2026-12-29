@@ -100,8 +100,8 @@ then a name that starts and ends with a letter or digit and contains letters, di
 **Methods.** `params` is decoded into `P`; an absent `params` decodes as `{}` and a failure is
 `-32602`. The result is encoded with `JsonEncoder[A]` and completed like every other result: on
 2026-07-28 it gets `resultType: "complete"` and the server's `_meta`, on a legacy session it is sent
-as encoded, so encode an object. A failed handler is mapped like a failed tool handler; fail with an
-`McpError` to choose the code. Input limits, cancellation (`notifications/cancelled`), middleware
+as encoded, so encode an object. A failed handler is answered with a fixed text, and the exception is
+logged; fail with an `McpError` to choose the code and the message. Input limits, cancellation (`notifications/cancelled`), middleware
 and `ServerHooks.onError` apply as they do to built-in methods. A method name is visible ASCII
 (it travels in `Mcp-Method`) outside the `notifications/` and `rpc.` namespaces. An extension
 method cannot ask its client for input on 2026-07-28: `ctx.elicit` and its siblings need an

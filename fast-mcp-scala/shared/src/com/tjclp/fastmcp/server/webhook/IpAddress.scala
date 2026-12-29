@@ -40,6 +40,14 @@ private[fastmcp] final case class IpAddress private (bytes: Chunk[Byte]):
       in(IpAddress.Global6, 3) &&
       !IpAddress.Special6.exists((prefix, length) => in(prefix, length))
 
+  /** What is counted as one destination: an IPv4 address, also one written behind the NAT64 prefix,
+    * or an IPv6 /64, which is as little as anybody is given.
+    */
+  def destination: IpAddress =
+    if isV4 then this
+    else if in(IpAddress.Nat64, 96) then new IpAddress(bytes.drop(12))
+    else new IpAddress(bytes.take(8) ++ Chunk.fill(8)(0.toByte))
+
 private[fastmcp] object IpAddress:
 
   def fromBytes(bytes: Array[Byte]): Option[IpAddress] =

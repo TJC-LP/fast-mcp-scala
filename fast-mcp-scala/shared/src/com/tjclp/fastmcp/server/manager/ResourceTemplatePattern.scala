@@ -110,6 +110,16 @@ object ResourceTemplatePattern:
     case Literal(text: String)
     case Variable(name: String)
 
+  /** More specific templates first; the rule is stated on `ResourceManager.findMatchingTemplate`.
+    */
+  private[fastmcp] val bySpecificity: Ordering[ResourceTemplatePattern] =
+    import scala.math.Ordering.Implicits.seqOrdering
+    Ordering
+      .by[ResourceTemplatePattern, Vector[(Boolean, Int)]](_.segments.map { parts =>
+        val hasVariable = parts.exists { case Part.Variable(_) => true; case _ => false }
+        (hasVariable, -parts.collect { case Part.Literal(text) => text.length }.sum)
+      })
+
   /** Compile `pattern`; `Left(reason)` for an invalid template. */
   @SuppressWarnings(Array("org.wartremover.warts.Var", "org.wartremover.warts.Return"))
   def parse(pattern: String): Either[String, ResourceTemplatePattern] =

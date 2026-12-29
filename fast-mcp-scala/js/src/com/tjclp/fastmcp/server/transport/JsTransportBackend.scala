@@ -19,7 +19,14 @@ import com.tjclp.fastmcp.facades.runtime.{
 }
 import com.tjclp.fastmcp.interop.ZioJsPromise
 import com.tjclp.fastmcp.server.{McpServerSettings, ServerClock}
-import com.tjclp.fastmcp.server.router.{McpRouter, RequestContext, RequestHeaders, Session}
+import com.tjclp.fastmcp.server.router.{
+  ClientRetention,
+  McpRouter,
+  ReplyChannel,
+  RequestContext,
+  RequestHeaders,
+  Session
+}
 import com.tjclp.fastmcp.server.transport.http.StreamableHttpHandler
 
 /** Scala.js (Bun-first) [[TransportBackend]].
@@ -318,14 +325,9 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
               settings,
               store,
               req,
-              // The peer address buckets bearer tasks and counts `subscriptions/listen` streams
-              // per client (`maxListenersPerClient`): skip the per-request lookup only when
-              // neither is on. The one other reader — a header-less legacy `initialize`, which
-              // records who opens a session — looks it up itself from `server`.
-              if settings.tasks.enabled || settings.changeNotifications.anyListChanged ||
-                settings.changeNotifications.resourceSubscriptions
-              then clientKeyOf(server, req)
-              else None,
+              // The peer address buckets bearer tasks, sessions and open streams per client.
+              // Every server serves `subscriptions/listen`, whatever its settings.
+              clientKeyOf(server, req),
               server
             )
           )
@@ -474,7 +476,7 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
         case Some(err) => ZIO.succeed(err)
         case None =>
           val handled =
-            if settings.stateless then handleStateless(router, settings, req, clientKey)
+            if settings.stateless then handleStateless(router, settings, req, clientKey, server)
             else handleStreamable(router, settings, store, req, clientKey, server)
           // Bind the allow-listed headers of THIS request around its dispatch (JVM twin:
           // `StreamableHttpHandler.post`). `Headers.get` already joins a repeated header.
@@ -497,7 +499,8 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       router: McpRouter[R],
       settings: McpServerSettings,
       req: js.Dynamic,
-      clientKey: Option[String]
+      clientKey: Option[String],
+      server: js.Dynamic
   ): ZIO[R, Throwable, js.Dynamic] =
     methodOf(req) match
       case "POST" =>
@@ -510,7 +513,7 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                 ZIO.succeed(jsonResponse(parseFailure.toJson, Map.empty, status = 400))
               case Right(message) =>
                 if isModernRequest(req, message) then
-                  modernPost(router, req, message, settings, clientKey)
+                  modernPost(router, req, message, body.length, settings, clientKey, server)
                 else
                   for
                     session <- Session.makeRequestScoped(
@@ -557,7 +560,7 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                 ZIO.succeed(jsonResponse(parseFailure.toJson, Map.empty, status = 400))
               case Right(message) =>
                 if isModernRequest(req, message) then
-                  modernPost(router, req, message, settings, clientKey)
+                  modernPost(router, req, message, body.length, settings, clientKey, server)
                 else
                   sessionIdHeader(req) match
                     case Some(sid) =>
@@ -572,14 +575,13 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                               message,
                               isNew = false,
                               settings,
-                              req
+                              req,
+                              server
                             )
                     case None =>
                       message match
                         case rpc: JsonRpcMessage.Request if MessageLoop.isInitialize(rpc) =>
-                          // The peer address, read here when the task buckets did not need it.
-                          val peer = clientKey.orElse(clientKeyOf(server, req))
-                          mintSession(router, store, rpc, settings, peer, req)
+                          mintSession(router, store, rpc, settings, clientKey, req)
                         case _ =>
                           ZIO.succeed(
                             jsonRpcErrorResponse(
@@ -651,11 +653,11 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       // out-of-request channel: it buffers nothing (see `Session.outboundCapacity`).
       session <- Session.makeProtocolSession(sid, peer, outboundCapacity = 0, router.clock)
       // Anything the handler chain sends while it runs rides this reply, ahead of the result.
-      sink <- Queue.unbounded[JsonRpcMessage]
+      sink <- ReplyChannel.make(settings.limits.maxOutboundMessages)
       dispatch <- session.runWithSink(sink)(router.dispatch(session, message)).fork
       _ <- ZIO.succeed(onClientAbort(http)(dispatch.interrupt))
       exit <- dispatch.await
-      sent <- sink.takeAll <* sink.shutdown
+      sent <- sink.closeAndDrain
       resp <- exit match
         case Exit.Success(answer @ Some(_: JsonRpcMessage.Success)) =>
           ZIO
@@ -741,11 +743,12 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       message: JsonRpcMessage,
       isNew: Boolean,
       settings: McpServerSettings,
-      http: js.Dynamic
+      http: js.Dynamic,
+      server: js.Dynamic
   ): ZIO[R, Throwable, js.Dynamic] =
     message match
       case req: JsonRpcMessage.Request =>
-        requestResponse(router, session, req, isNew, settings, context = None, http)
+        requestResponse(router, session, req, isNew, settings, context = None, http, server)
       case other =>
         val extra =
           if isNew then Map(SessionIdHeader -> session.sessionId) else Map.empty[String, String]
@@ -772,6 +775,11 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
     * Until a `Response` exists there is no `ReadableStream` whose `cancel` hook could tell us the
     * client went away, so the request's own abort signal does: it interrupts the dispatch and shuts
     * the queue down, which also ends the wait.
+    *
+    * `release` is what every end of the reply comes to — a complete reply, a stream that reached
+    * its final frame or the close sentinel, a failed pull, a client that left. It runs once: the
+    * dispatch is signalled and the queue is shut, so a fiber the handler left behind is stopped by
+    * its next send instead of filling a queue nobody reads.
     */
   private def requestResponse[R](
       router: McpRouter[R],
@@ -783,14 +791,16 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       // handed to the router so the dispatch does not decode `_meta` a second time.
       context: Option[RequestContext],
       // The Bun `Request`, for its abort signal.
-      http: js.Dynamic
+      http: js.Dynamic,
+      // The Bun `Server`, to end a connection whose client does not read.
+      server: js.Dynamic
   ): ZIO[R, Throwable, js.Dynamic] =
     val modern = context.isDefined
     val dispatch = context match
       case Some(ctx) => router.dispatchModern(session, req, ctx)
       case None => router.dispatch(session, req)
     for
-      reqQueue <- Queue.unbounded[JsonRpcMessage]
+      reqQueue <- ReplyChannel.make(settings.limits.maxOutboundMessages)
       // `ensuring` offers the close sentinel when dispatch ends replyless (cancellation) so a
       // streamed reply terminates; the bound fiber lets the stream's `cancel` hook interrupt the
       // dispatch when the client disconnects mid-request.
@@ -799,7 +809,13 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
         .flatMap(reply => ZIO.foreachDiscard(reply)(reqQueue.offer))
         .ensuring(reqQueue.offer(MessageLoop.CloseSentinel))
         .forkDaemon
-      _ <- ZIO.succeed(onClientAbort(http)(fiber.interrupt *> reqQueue.shutdown))
+      released = new java.util.concurrent.atomic.AtomicBoolean(false)
+      release = ZIO.suspendSucceed {
+        if released.compareAndSet(false, true) then
+          StreamableHttpHandler.signalInterrupt(fiber) *> reqQueue.shutdown
+        else ZIO.unit
+      }.uninterruptible
+      _ <- ZIO.succeed(onClientAbort(http)(release))
       keepAlive = settings.keepAliveInterval.map(Duration.fromJava)
       grace = StreamableHttpHandler.LegacyHeadGrace
       bound = if modern then keepAlive else Some(keepAlive.fold(grace)(_.min(grace)))
@@ -809,14 +825,13 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
           (router.clock.sleep(interval) *> reqQueue.offer(KeepAliveSentinel)).forkDaemon
             .map(Some(_))
       stopTimer = timer.fold(ZIO.unit)(StreamableHttpHandler.signalInterrupt)
-      first <- reqQueue.take.onInterrupt(stopTimer *> fiber.interrupt *> reqQueue.shutdown)
+      first <- reqQueue.take.onInterrupt(stopTimer *> release)
       _ <- stopTimer
       response <- (if modern then modernErrorStatus(first) else None) match
         case Some(status) =>
-          (fiber.interrupt *> reqQueue.shutdown).as(jsonResponse(first.toJson, Map.empty, status))
-        // The dispatch fiber is past its last step: signal it, do not wait for its exit.
+          release.as(jsonResponse(first.toJson, Map.empty, status))
         case None if isFinalReply(first, req.id) =>
-          (StreamableHttpHandler.signalInterrupt(fiber) *> reqQueue.shutdown).as(
+          release.as(
             webResponse(
               200,
               retryLine(settings, modern) +
@@ -830,11 +845,12 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
             req.id,
             session,
             isNew,
-            fiber,
+            release,
             settings,
             modern,
             Some(first),
-            router.clock
+            router.clock,
+            endUnread = ZIO.succeed(endStalled(server, http))
           )
     yield response
 
@@ -855,6 +871,15 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       if clientGone(http) then run()
       else
         val _ = signal.addEventListener("abort", run, js.Dynamic.literal(once = true))
+
+  /** Have Bun close the request's connection unless its client reads on: the listener has no idle
+    * timeout (`idleTimeout = 0`), so without this a write the client does not take holds the
+    * connection for as long as the client likes.
+    */
+  private def endStalled(server: js.Dynamic, http: js.Dynamic): Unit =
+    val _ = scala.util.Try(server.timeout(http, StalledTimeoutSeconds))
+
+  private val StalledTimeoutSeconds = 1
 
   /** True once the request's abort signal has fired: the client closed the connection. */
   private def clientGone(http: js.Dynamic): Boolean =
@@ -895,17 +920,22 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
     * [[evictIdleSessions]]. The heartbeat is interrupted when the stream closes (final reply or
     * close sentinel), when the client cancels, and when a pull fails; an offer into an already
     * shut-down queue interrupts it on its own.
+    *
+    * A reply that is cut off (`ReplyChannel.cutOff`: its client does not read) is ended from
+    * outside a pull, since Bun does not pull while a write waits for the client: the stream is
+    * closed and `endUnread` has Bun drop the connection.
     */
   private def sseResponse(
-      reqQueue: Queue[JsonRpcMessage],
+      reqQueue: ReplyChannel,
       reqId: RequestId,
       session: Session,
       isNew: Boolean,
-      dispatchFiber: Fiber.Runtime[?, ?],
+      release: UIO[Unit],
       settings: McpServerSettings,
       modern: Boolean,
       initial: Option[JsonRpcMessage],
-      clock: ServerClock
+      clock: ServerClock,
+      endUnread: UIO[Unit]
   ): UIO[js.Dynamic] =
     val heartbeat: UIO[Option[Fiber.Runtime[Nothing, Nothing]]] =
       settings.keepAliveInterval match
@@ -913,22 +943,25 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
         case Some(interval) =>
           val tick = Duration.fromJava(interval)
           (clock.sleep(tick) *> reqQueue.offer(KeepAliveSentinel)).forever.forkDaemon.map(Some(_))
-    heartbeat.map { hb =>
-      val stopHeartbeat: UIO[Unit] = hb.fold(ZIO.unit)(_.interrupt.unit)
+    heartbeat.flatMap { hb =>
+      val stopHeartbeat: UIO[Unit] = hb.fold(ZIO.unit)(StreamableHttpHandler.signalInterrupt)
+      // `close` throws on a stream that is over already: the client left, or the reply was cut off.
+      def finish(controller: js.Dynamic): UIO[Unit] =
+        stopHeartbeat *> release *> ZIO.succeed { val _ = scala.util.Try(controller.close()) }
+      var streamController = Option.empty[js.Dynamic]
       val encoder = js.Dynamic.newInstance(js.Dynamic.global.TextEncoder)()
       var initialMessage = initial
-      val takeNext: UIO[JsonRpcMessage] = ZIO.suspendSucceed {
-        initialMessage match
-          case Some(message) =>
-            initialMessage = None
-            ZIO.succeed(message)
-          case None => reqQueue.take
+      val takeNext: UIO[Option[JsonRpcMessage]] = ZIO.suspendSucceed {
+        val first = initialMessage
+        initialMessage = None
+        first.fold(reqQueue.next)(message => ZIO.some(message))
       }
       // `sseRetryInterval`: a legacy stream opens with an event that is only `retry: <ms>`, queued
       // before the first pull (the shared handler's opening frame on the other backends).
       val opening = retryLine(settings, modern)
       val source = js.Dynamic.literal(
         start = js.Any.fromFunction1((controller: js.Dynamic) =>
+          streamController = Some(controller)
           if opening.nonEmpty then
             val _ = controller.enqueue(encoder.encode(opening + "\n"))
         ),
@@ -936,19 +969,19 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
           ZioJsPromise.zioToPromise(
             takeNext
               .flatMap {
-                case msg if msg == KeepAliveSentinel =>
+                // Closed under this pull: the client left, or the reply was cut off.
+                case None => finish(controller)
+                case Some(msg) if msg == KeepAliveSentinel =>
                   ZIO.succeed { val _ = controller.enqueue(encoder.encode(": ping\n\n")) }
-                case msg if MessageLoop.isCloseSentinel(msg) =>
+                case Some(msg) if MessageLoop.isCloseSentinel(msg) =>
                   // Dispatch ended replyless (cancelled): end the stream without emitting a frame.
-                  stopHeartbeat *> ZIO.succeed { val _ = controller.close() }
-                case msg =>
+                  finish(controller)
+                case Some(msg) =>
                   val frame = s"event: message\ndata: ${MessageLoop.encodeOutbound(msg)}\n\n"
                   ZIO.succeed {
                     val _ = controller.enqueue(encoder.encode(frame))
                   } *>
-                    (if isFinalReply(msg, reqId) then
-                       stopHeartbeat *> ZIO.succeed { val _ = controller.close() }
-                     else ZIO.unit)
+                    (if isFinalReply(msg, reqId) then finish(controller) else ZIO.unit)
               }
               // A defect mid-stream ends the stream instead of rejecting the pull promise — Bun
               // would otherwise surface the raw error itself. A pull racing the client's cancel
@@ -959,7 +992,7 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                   case _ => false
                 }
                 (if benign then ZIO.unit else ZIO.logWarningCause("SSE pull failed", cause)) *>
-                  stopHeartbeat *>
+                  stopHeartbeat *> release *>
                   ZIO.succeed {
                     val _ = scala.util.Try(controller.error(js.Error("stream failed")))
                   }
@@ -968,14 +1001,17 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
         ),
         // Client disconnected mid-request: stop the heartbeat, interrupt the dispatch and drop the
         // queue, otherwise the pending `take` leaks a fiber per aborted request.
-        cancel = js.Any.fromFunction1((_: js.Any) =>
-          ZioJsPromise.zioToPromise(stopHeartbeat *> dispatchFiber.interrupt *> reqQueue.shutdown)
-        )
+        cancel =
+          js.Any.fromFunction1((_: js.Any) => ZioJsPromise.zioToPromise(stopHeartbeat *> release))
       )
       val stream = js.Dynamic.newInstance(js.Dynamic.global.ReadableStream)(source)
       val headers = sseHeaders(session, isNew, modern)
       val init = js.Dynamic.literal(status = 200, headers = js.Dictionary[String](headers.toSeq*))
-      js.Dynamic.newInstance(js.Dynamic.global.Response)(stream, init)
+      val response = js.Dynamic.newInstance(js.Dynamic.global.Response)(stream, init)
+      // `start` ran when the stream was built, so the controller is known.
+      reqQueue
+        .onCutOff(endUnread *> ZIO.suspendSucceed(ZIO.foreachDiscard(streamController)(finish)))
+        .as(response)
     }
 
   private def isFinalReply(message: JsonRpcMessage, reqId: RequestId): Boolean =
@@ -991,14 +1027,21 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       router: McpRouter[R],
       req: js.Dynamic,
       message: JsonRpcMessage,
+      frameChars: Int,
       settings: McpServerSettings,
-      clientKey: Option[String]
+      clientKey: Option[String],
+      server: js.Dynamic
   ): ZIO[R, Throwable, js.Dynamic] =
     // `clientKey` is the peer address (`server.requestIP`) — the default owner key for bearer-task
     // buckets (`TaskOwnerKey.Transport`); behind a reverse proxy use `TaskOwnerKey.Custom`.
     message match
       case rpc: JsonRpcMessage.Request =>
-        validateModernRequest(router, req, rpc) match
+        validateModernRequest(router, req, rpc).flatMap(context =>
+          ClientRetention
+            .streamFrameTooLong(rpc, frameChars, settings)
+            .map(400 -> _)
+            .toLeft(context)
+        ) match
           case Left((status, error)) =>
             val failure: JsonRpcMessage =
               JsonRpcMessage.Failure(Some(rpc.id), error.toErrorObject)
@@ -1011,7 +1054,16 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
                 clock = router.clock
               )
               .flatMap(session =>
-                requestResponse(router, session, rpc, isNew = false, settings, Some(context), req)
+                requestResponse(
+                  router,
+                  session,
+                  rpc,
+                  isNew = false,
+                  settings,
+                  Some(context),
+                  req,
+                  server
+                )
               )
       case _: JsonRpcMessage.Invalid =>
         val failure: JsonRpcMessage =

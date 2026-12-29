@@ -107,11 +107,31 @@ Hardening knobs worth knowing when you deploy over HTTP
   channel (Bun HTTP, 2026-07-28 HTTP requests, the legacy stateless adapter) buffer none; stdio
   applies back-pressure. The bound counts messages, not bytes: a tool that emits very large log
   or progress messages from a task should keep them small.
+- The same number bounds what one HTTP request holds for a client that does not read its reply, in
+  both protocol eras and on every backend: while `limits.maxOutboundMessages` messages are unread,
+  further log and progress messages are dropped (one warning per request). The handler never waits
+  for the client. The final reply, server-to-client requests and the notifications of a
+  long-lived stream are never dropped. A backlog is encoded one message at a time as it is written.
+- A `subscriptions/listen` or `events/stream` request whose client does not read is cut off: its
+  unread messages are released with its slot, and the connection is closed (zio-http at once, Bun
+  within a few seconds, the socket backend after its 30 s write timeout). A `notifications/tasks`,
+  which carries the task's result, is written only when everything before it was taken, so an
+  unread stream holds one of them however often the task changes. Such a request is itself kept
+  for as long as it is open, so its size is bounded (`-32602`): 256 JSON values and 16 KiB of text
+  besides the filter of a `subscriptions/listen`
+  ([docs/transports.md](docs/transports.md#bounds-and-what-a-slow-client-costs)). Every open
+  `subscriptions/listen` counts towards `changeNotifications.maxListeners` and
+  `maxListenersPerClient`, also on a server that publishes nothing.
+- A string request id or `_meta.progressToken` may hold at most 512 characters, on every transport:
+  the server repeats both in what it sends and may remember an id. A longer id is answered
+  `-32600` with a null id, a longer token `-32602`. The limit is fixed.
 - `maxSessions` (`Some(1000)`) caps the legacy session store, and what each stored session keeps
   from its client is bounded too: a session is stored only for an `initialize` that succeeded, and
   its `clientInfo` + `capabilities` may hold at most 256 JSON values and 16 KiB of text (`-32602`
-  otherwise; a fixed budget, independent of `maxRequestBodyBytes`). The store's worst case is
-  therefore `maxSessions` × the per-session budget — about 100 MiB of heap at the defaults; the
+  otherwise; a fixed budget, independent of `maxRequestBodyBytes`). It also remembers at most 64
+  cancellations of requests it has not seen, each an id of at most 512 characters, for 10 seconds.
+  The store's worst case is
+  therefore `maxSessions` × the per-session budget — about 170 MiB of heap at the defaults; the
   table in [docs/transports.md](docs/transports.md#the-legacy-session-store) adds the terms that
   `resourcesSubscribe` and tasks contribute when enabled.
 - At the cap, sessions are counted per client (the peer address the backend reports): a client
@@ -132,6 +152,18 @@ Hardening knobs worth knowing when you deploy over HTTP
   tasks are released even when the request that removed it is itself cut short.
 - Transport failures and defects answer a fixed JSON-RPC error (400/413/500) with no exception
   text, stack trace, or path, on the JVM and on Bun regardless of `NODE_ENV`.
+- An exception from a prompt, resource, completion, skill provider, extension or event source is
+  answered with a fixed text and logged on the server. **A tool is the exception**: its exception's
+  message is sent to the client, because models use it to correct their calls. Set
+  `maskToolErrors = true` when your tools can throw exceptions that name paths, hosts or statements;
+  an `McpError` still reaches the client
+  ([docs/transports.md](docs/transports.md#when-a-handler-fails)).
+- On the JVM a handler that overflows the stack fails its own call and not the server. An
+  `OutOfMemoryError` ends the process. On Scala Native a stack overflow can end the process too, so
+  a handler there must bound what it recurses over, regular expressions included.
+- A resource URI that several templates match is served by the most specific one
+  ([README.md](README.md#resources-static-and-templated)), so a stricter handler for `repos://private/{name}` is not
+  bypassed by one for `repos://{owner}/{name}`.
 - Modern Tasks IDs are bearer handles: possession grants access to that task
   ([docs/tasks.md](docs/tasks.md)). Per-client task caps, for modern and legacy tasks alike, are
   keyed on the peer address the HTTP transport supplies (`TaskOwnerKey.Transport`), however many
@@ -154,12 +186,18 @@ Hardening knobs worth knowing when you deploy over HTTP
 - Each tool's advertised `inputSchema` is enforced on `tools/call` before the handler runs
   (`validateToolInput`, on by default, every transport and platform): a value outside a declared
   `enum`, bound, length, type, `required` list or `additionalProperties` rule is answered with an
-  `isError` result and never reaches the handler. The built-in validator covers a documented
+  `isError` result and never reaches the handler. That holds for the value the handler receives: a
+  number that breaks a constraint only after it was rounded to a `Double` or `Float` parameter is
+  refused, as is one the type cannot hold, and an object that repeats a member name is refused
+  whole. The built-in validator covers a documented
   subset of JSON Schema and deliberately does not evaluate `pattern` (no backtracking regular
   expression is ever run on client input), `format`, `multipleOf` or `uniqueItems`; a handler
   that relies on one of those, or that runs with validation switched off, must check it itself.
+  The server logs a WARN at startup for each tool that declares a keyword it does not enforce, and
   `McpServer.toolInputValidation` lists, per tool, whether enforcement is on and which declared
   keywords are skipped ([docs/custom-types.md](docs/custom-types.md#what-the-server-enforces)).
+  The answer to `McpContext.elicit` is held to the `requestedSchema` by the same validator, and only
+  the actions `accept`, `decline` and `cancel` are delivered.
   Schema validation is input hygiene, not authorization.
 - `scanAnnotations` binds each `@Tool` / `@Resource` / `@Prompt` to the exact annotated overload,
   and duplicate registrations within one object are compile-time errors, so the advertised schema

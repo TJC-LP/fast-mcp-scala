@@ -63,7 +63,7 @@ final class Session private (
     private val clientInfoRef: Ref[Option[Implementation]],
     private val clientCapabilitiesRef: Ref[Option[ClientCapabilities]],
     val outbound: Queue[JsonRpcMessage],
-    private val sinkRef: FiberRef[Option[Queue[JsonRpcMessage]]],
+    private val sinkRef: FiberRef[Option[RequestSink]],
     private val requestContextRef: FiberRef[Option[RequestContext]],
     private val requestIdRef: FiberRef[Option[RequestId]],
     private val inputKeyOccurrencesRef: FiberRef[Option[Ref[Map[String, Int]]]],
@@ -235,10 +235,14 @@ final class Session private (
     * instead, so no message is lost. On a session whose transport has no reader for the channel —
     * or whose reader is gone ([[closeOutbound]]) — the message is discarded here rather than kept
     * for nobody.
+    *
+    * A request's own reply stream never makes the emitter wait either: while it holds
+    * `LimitSettings.maxOutboundMessages` unread messages, log and progress messages are dropped
+    * ([[ReplyChannel]]).
     */
   def send(message: JsonRpcMessage): UIO[Unit] =
     sinkRef.get.flatMap {
-      case Some(q) => q.offer(message).unit
+      case Some(sink) => sink.offer(message)
       case None =>
         if outboundCapacity > 0 && !outboundClosed then outbound.offer(message).unit else ZIO.unit
     }
@@ -290,13 +294,25 @@ final class Session private (
   /** How many messages the current request's own reply stream holds that its transport has not
     * taken yet; `0` outside a per-request sink (stdio, where [[outbound]] applies back-pressure
     * instead). A long-lived request that keeps sending (`subscriptions/listen`) reads it to notice
-    * a client that has stopped reading: the per-request queue itself is unbounded.
+    * a client that has stopped reading: what it sends is never dropped.
     */
   private[fastmcp] def sinkBacklog: UIO[Int] =
     sinkRef.get.flatMap {
-      case Some(q) => q.size
+      case Some(sink) => sink.size
       case None => ZIO.succeed(0)
     }
+
+  /** Wait until the transport has taken everything sent on the current request's own reply stream;
+    * returns at once outside of one.
+    */
+  private[fastmcp] def awaitSinkTaken: UIO[Unit] =
+    sinkRef.get.flatMap(ZIO.foreachDiscard(_)(_.awaitTaken))
+
+  /** End the current request's own reply stream because its client does not read it: what it has
+    * not read is released and the connection is given up ([[ReplyChannel.cutOff]]).
+    */
+  private[fastmcp] def cutOffSink: UIO[Unit] =
+    sinkRef.get.flatMap(ZIO.foreachDiscard(_)(_.cutOff))
 
   /** Route server→client messages emitted by `zio` (and its forked children) to `q` instead of the
     * shared outbound channel. Lets the streamable POST handler stream a request's notifications and
@@ -304,7 +320,11 @@ final class Session private (
     * before the final reply — eliminating the cross-stream race a GET-only side channel has.
     */
   def runWithSink[R, E, A](q: Queue[JsonRpcMessage])(zio: ZIO[R, E, A]): ZIO[R, E, A] =
-    sinkRef.locally(Some(q))(zio)
+    runWithSink(RequestSink.of(q))(zio)
+
+  /** [[runWithSink]] on the bounded channel the HTTP backends answer from ([[ReplyChannel]]). */
+  private[fastmcp] def runWithSink[R, E, A](sink: RequestSink)(zio: ZIO[R, E, A]): ZIO[R, E, A] =
+    sinkRef.locally(Some(sink))(zio)
 
   /** Run `zio` — and, crucially, anything it forks — with pushes routed to the shared outbound
     * channel even when the caller sits inside a per-POST sink scope ([[runWithSink]]). Task fibers
@@ -392,21 +412,33 @@ final class Session private (
   // Two bounds keep a cancellation of a request that already finished (or never existed) from
   // touching anything else: at most `MaxEarlyCancels` entries, and an entry applies only to a
   // request registered within `EarlyCancelWindowMs` of it. Request ids are unique within a
-  // session; the window limits the damage for a client that reuses them anyway.
+  // session; the window limits the damage for a client that reuses them anyway. An id is at most
+  // `Protocol.MaxCorrelationIdChars` characters, and entries past the window are dropped whenever
+  // the memory is read or written, so a stored session keeps at most 32 Ki characters here.
   private val earlyCancelled =
     new java.util.concurrent.atomic.AtomicReference(Vector.empty[(RequestId, Long)])
 
   private def rememberEarlyCancel(id: RequestId): Unit =
     val now = clock.monotonicMs()
     val _ = earlyCancelled.updateAndGet(entries =>
-      (entries.filterNot(_._1 == id) :+ (id -> now)).takeRight(Session.MaxEarlyCancels)
+      (applicable(entries, now).filterNot(_._1 == id) :+ (id -> now))
+        .takeRight(Session.MaxEarlyCancels)
     )
 
   private def takeEarlyCancel(id: RequestId): Boolean =
     val now = clock.monotonicMs()
     earlyCancelled
-      .getAndUpdate(_.filterNot(_._1 == id))
+      .getAndUpdate(applicable(_, now).filterNot(_._1 == id))
       .exists((cancelled, at) => cancelled == id && now - at <= Session.EarlyCancelWindowMs)
+
+  private def applicable(
+      entries: Vector[(RequestId, Long)],
+      now: Long
+  ): Vector[(RequestId, Long)] =
+    entries.filter((_, at) => now - at <= Session.EarlyCancelWindowMs)
+
+  /** Cancellations remembered for requests not registered yet (test seam). */
+  private[fastmcp] def earlyCancelledIds: Vector[RequestId] = earlyCancelled.get().map(_._1)
 
   def clearInflight(id: RequestId): UIO[Unit] = inflight.update(_ - id)
 
@@ -674,7 +706,7 @@ object Session:
           Ref.unsafe.make(Option.empty[Implementation]),
           Ref.unsafe.make(Option.empty[ClientCapabilities]),
           outbound,
-          FiberRef.unsafe.make(Option.empty[Queue[JsonRpcMessage]]),
+          FiberRef.unsafe.make(Option.empty[RequestSink]),
           FiberRef.unsafe.make(Option.empty[RequestContext]),
           FiberRef.unsafe.make(Option.empty[RequestId]),
           FiberRef.unsafe.make(Option.empty[Ref[Map[String, Int]]]),

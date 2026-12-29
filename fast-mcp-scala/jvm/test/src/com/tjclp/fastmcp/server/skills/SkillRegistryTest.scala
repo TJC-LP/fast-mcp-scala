@@ -293,6 +293,6 @@ class SkillRegistryTest extends AnyFunSuite with Matchers:
     runAny(r.addProvider(failing))
     val listErr = runUnsafe(r.listAll(ctx).either).left.getOrElse(fail("expected failure"))
     listErr.code shouldBe -32603
-    listErr.message should include("backend down")
+    listErr.message shouldBe "The skill provider failed"
     runUnsafe(r.get("skill://fail/x/SKILL.md", ctx).either).left.map(_.code) shouldBe Left(-32602)
   }
