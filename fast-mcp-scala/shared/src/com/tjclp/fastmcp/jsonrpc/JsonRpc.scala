@@ -23,14 +23,20 @@ private[fastmcp] object JsonFields:
 
 /** A JSON-RPC 2.0 request/response id. The spec allows `string | number`; we keep numbers as `Long`
   * (the spec discourages fractional ids) and preserve the original kind so responses echo the
-  * client's id shape exactly. A string id longer than `Protocol.MaxCorrelationIdChars` (512) is not
-  * decoded: the request that carries one is answered `-32600` with a null id.
+  * client's id shape exactly. The length of a string id is bounded where a frame arrives, by
+  * `LimitSettings.maxIdChars` (`MessageLoop.parseFrame`).
   */
 enum RequestId:
   case StrId(value: String)
   case NumId(value: Long)
 
 object RequestId:
+
+  /** Whether `id` is a string longer than `max` characters (`LimitSettings.maxIdChars`). */
+  private[fastmcp] def isTooLong(id: RequestId, max: Int): Boolean =
+    id match
+      case StrId(value) => value.length > max
+      case NumId(_) => false
 
   given JsonCodec[RequestId] = JsonCodec(
     JsonEncoder[Json].contramap[RequestId] {
@@ -39,11 +45,7 @@ object RequestId:
     },
     JsonDecoder[Json].mapOrFail {
       case Json.Str(s) =>
-        Either.cond(
-          s.length <= Protocol.MaxCorrelationIdChars,
-          StrId(s),
-          s"JSON-RPC id must be at most ${Protocol.MaxCorrelationIdChars} characters"
-        )
+        Right(StrId(s))
       case Json.Num(n) =>
         longId(n)
           .map(NumId(_))

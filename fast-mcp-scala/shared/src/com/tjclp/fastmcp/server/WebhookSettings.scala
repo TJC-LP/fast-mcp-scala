@@ -38,7 +38,9 @@ final class WebhookSettings private (
     private[fastmcp] val retryDelays: List[Duration],
     private[fastmcp] val allowsUrl: String => Boolean,
     private[fastmcp] val trustsUrl: String => Boolean,
-    private[fastmcp] val privateAddresses: Boolean
+    private[fastmcp] val privateAddresses: Boolean,
+    private[fastmcp] val maxVerificationsPerPrincipal: Int,
+    private[fastmcp] val maxVerificationsPerAddress: Int
 ):
 
   /** The lifetime of a subscription: what a client gets that suggests none, and the bounds of what
@@ -88,6 +90,20 @@ final class WebhookSettings private (
       maxPrincipalBytes = perPrincipal,
       maxTotalBytes = total
     )
+
+  /** Endpoint verifications a minute: how many one principal may cause, and how many may reach one
+    * address (an IPv6 /64 counts as one), whoever causes them. 5 and 10 unless set; one more is
+    * refused with `-32025`. They keep clients from making the server flood somebody, so raise them
+    * for clients you trust, or name their endpoints in [[withTrustedUrls]], which are not verified.
+    * Give one principal less than an address may get, or it can use that up for the others. The
+    * server counts at most 16384 a minute in all, and refuses what goes beyond.
+    */
+  def withVerificationLimits(perPrincipal: Int, perAddress: Int): WebhookSettings =
+    require(
+      perPrincipal >= 1 && perAddress >= perPrincipal,
+      "the verification limits must be at least 1, and perAddress at least perPrincipal"
+    )
+    copy(maxVerificationsPerPrincipal = perPrincipal, maxVerificationsPerAddress = perAddress)
 
   /** How many events of one subscription are under way at once, those waiting for a retry included.
     * 16 unless set. The event source is not read further while they are.
@@ -141,7 +157,9 @@ final class WebhookSettings private (
       retryDelays: List[Duration] = retryDelays,
       allowsUrl: String => Boolean = allowsUrl,
       trustsUrl: String => Boolean = trustsUrl,
-      privateAddresses: Boolean = privateAddresses
+      privateAddresses: Boolean = privateAddresses,
+      maxVerificationsPerPrincipal: Int = maxVerificationsPerPrincipal,
+      maxVerificationsPerAddress: Int = maxVerificationsPerAddress
   ): WebhookSettings =
     new WebhookSettings(
       principal,
@@ -160,7 +178,9 @@ final class WebhookSettings private (
       retryDelays,
       allowsUrl,
       trustsUrl,
-      privateAddresses
+      privateAddresses,
+      maxVerificationsPerPrincipal,
+      maxVerificationsPerAddress
     )
 
 object WebhookSettings:
@@ -190,5 +210,7 @@ object WebhookSettings:
       retryDelays = List(5.seconds, 30.seconds, 2.minutes, 5.minutes),
       allowsUrl = _ => true,
       trustsUrl = _ => false,
-      privateAddresses = false
+      privateAddresses = false,
+      maxVerificationsPerPrincipal = 5,
+      maxVerificationsPerAddress = 10
     )

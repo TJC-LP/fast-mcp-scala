@@ -47,7 +47,12 @@ private[fastmcp] final class WebhookSubscriptions[R](
   // Whoever takes a subscription out of `subscriptions` gives back what it is charged.
   private val quota = new SubscriptionQuota(settings)
   private val verified = new AtomicReference(Map.empty[(String, String), Long])
-  private val ledger = new VerificationLedger(clock)
+
+  private val ledger = new VerificationLedger(
+    clock,
+    settings.maxVerificationsPerPrincipal,
+    settings.maxVerificationsPerAddress
+  )
   private val locks = new KeyedLock[String]
 
   /** The last write to the store for an id, while it is under way. */

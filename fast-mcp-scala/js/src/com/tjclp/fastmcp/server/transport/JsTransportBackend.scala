@@ -950,13 +950,6 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
     */
   private val KeepAliveSentinel: JsonRpcMessage = MessageLoop.KeepAliveSentinel
 
-  /** The heartbeat of an open stream when `keepAliveInterval` is unset. Bun gives accepted sockets
-    * no TCP keepalive, so a client that vanished without closing its connection is only found by
-    * writing to it: the operating system gives the connection up when that goes unacknowledged. A
-    * reply that is not a stream yet waits without it, as on the other backends.
-    */
-  private val QuietHeartbeat: Duration = 60.seconds
-
   /** Build a Bun SSE `Response` whose `ReadableStream` is pull-fed from `reqQueue`: each take emits
     * one `event: message` frame, and the stream closes right after the request's final reply.
     *
@@ -987,7 +980,13 @@ object JsTransportBackend extends TransportBackend with HttpTransportBackend:
       connection: BunConnection
   ): UIO[js.Dynamic] =
     val heartbeat: UIO[Fiber.Runtime[Nothing, Nothing]] =
-      val tick = settings.keepAliveInterval.fold(QuietHeartbeat)(Duration.fromJava)
+      // Bun gives accepted sockets no TCP keepalive, so a client that vanished without closing its
+      // connection is only found by writing to it: the operating system gives the connection up
+      // when that goes unacknowledged. A reply that is not a stream yet waits without it, as on the
+      // other backends.
+      val tick = Duration.fromJava(
+        settings.keepAliveInterval.getOrElse(settings.connections.tcpKeepAliveIdle)
+      )
       (clock.sleep(tick) *> reqQueue.offer(KeepAliveSentinel)).forever.forkDaemon
     heartbeat.flatMap { hb =>
       val stopHeartbeat: UIO[Unit] = StreamableHttpHandler.signalInterrupt(hb)

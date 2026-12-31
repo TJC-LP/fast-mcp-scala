@@ -88,7 +88,9 @@ class SocketHttpBackend private[fastmcp] (
         idleTimeoutMs = connections.idleTimeout.toMillis.toInt,
         requestReadTimeoutMs = connections.requestReadTimeout.toMillis.toInt,
         writeStallTimeoutMs = connections.writeStallTimeout.toMillis.toInt,
-        keepAlive = keepAlive
+        keepAlive = keepAlive,
+        // Not an argument of `withSettings`.
+        keepAliveIdleSeconds = settings.connections.tcpKeepAliveIdleSeconds
       )
       started <- SocketHttpServer.start(settings.host, settings.port, config)(app)
     yield started

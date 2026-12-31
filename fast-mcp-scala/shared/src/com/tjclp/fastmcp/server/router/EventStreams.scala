@@ -40,8 +40,8 @@ private[fastmcp] final class EventStreams[R](
 
   def serve(session: Session, params: Json, context: McpContext): ZIO[R, McpError, Json] =
     for
-      _ <- ZIO.foreachDiscard(ClientRetention.streamOverBudget(params))(reason =>
-        ZIO.fail(McpError.invalidParams(s"${McpEvents.MethodStream}: $reason"))
+      _ <- ZIO.foreachDiscard(ClientRetention.streamOverBudget(params, serverSettings.limits))(
+        reason => ZIO.fail(McpError.invalidParams(s"${McpEvents.MethodStream}: $reason"))
       )
       request <- ZIO.fromEither(EventRegistry.StreamRequest.decode(params))
       event <- registry.resolve(request.name, request.arguments, EventDeliveryMode.Push)

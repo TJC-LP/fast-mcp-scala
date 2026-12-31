@@ -6,15 +6,16 @@ import zio.json.ast.Json
 
 import com.tjclp.fastmcp.core.McpEvents
 import com.tjclp.fastmcp.jsonrpc.{JsonRpcMessage, McpError}
-import com.tjclp.fastmcp.server.McpServerSettings
+import com.tjclp.fastmcp.server.{LimitSettings, McpServerSettings}
 
 /** The budget for what a durable legacy session keeps from its client's `initialize`.
   *
   * A stored session holds the decoded `clientInfo` and `capabilities` for as long as it lives
   * ([[Session.setClientInfo]]), and both have open members (`icons`, `experimental`, `extensions`,
-  * the per-capability objects). Their size is therefore bounded here, by fixed constants that do
-  * not depend on `maxRequestBodyBytes` or the frame limits: an `initialize` over the budget is
-  * refused with `-32602` before anything is retained.
+  * the per-capability objects). Their size is therefore bounded here, by
+  * `LimitSettings.maxRetainedValues` and `maxRetainedChars`, which do not depend on
+  * `maxRequestBodyBytes` or the frame limits: an `initialize` over the budget is refused with
+  * `-32602` before anything is retained.
   *
   * The two `params` members are weighed as they arrive, before decoding. What is decoded from them
   * is a subset of what they hold (unknown members are dropped), so the weight is an upper bound on
@@ -31,34 +32,30 @@ import com.tjclp.fastmcp.server.McpServerSettings
   */
 private[fastmcp] object ClientRetention:
 
-  /** Most JSON values `clientInfo` and `capabilities` may hold together. */
-  val MaxValues: Int = 256
-
-  /** Most characters of member names, strings and number digits the two may hold together. */
-  val MaxChars: Int = 16 * 1024
-
   private val Retained: Set[String] = Set("clientInfo", "capabilities")
 
   /** `None` when the `initialize` params are within the budget, else what to tell the client. A
     * member that appears twice is weighed twice: whichever one the decoder keeps is covered.
     */
-  def overBudget(params: Json): Option[String] =
+  def overBudget(params: Json, limits: LimitSettings): Option[String] =
     params match
       case Json.Obj(fields) =>
         val members = fields.iterator.collect { case (name, value) if Retained(name) => value }
-        val (values, chars) = weigh(members :: Nil, 0, 0L, MaxValues, MaxChars)
-        if values > MaxValues then
-          Some(s"clientInfo and capabilities together hold more than $MaxValues JSON values")
-        else if chars > MaxChars then
+        val maxValues = limits.maxRetainedValues
+        val maxChars = limits.maxRetainedChars
+        val (values, chars) = weigh(members :: Nil, 0, 0L, maxValues, maxChars)
+        if values > maxValues then
+          Some(s"clientInfo and capabilities together hold more than $maxValues JSON values")
+        else if chars > maxChars then
           Some(
-            s"clientInfo and capabilities together hold more than $MaxChars characters of names, strings and numbers"
+            s"clientInfo and capabilities together hold more than $maxChars characters of names, strings and numbers"
           )
         else None
       case _ => None
 
   /** `None` when the params of an `events/stream` request are within the budget. */
-  def streamOverBudget(params: Json): Option[String] =
-    refusal("params", List(params), MaxValues, MaxChars)
+  def streamOverBudget(params: Json, limits: LimitSettings): Option[String] =
+    refusal("params", List(params), limits.maxRetainedValues, limits.maxRetainedChars)
 
   /** `None` when the params of a `subscriptions/listen` request are within the budget. The filter
     * is weighed apart, against what the server can acknowledge of it plus the budget: entries
@@ -67,20 +64,25 @@ private[fastmcp] object ClientRetention:
     */
   def listenOverBudget(
       params: Json,
-      maxSubscriptions: Int,
+      limits: LimitSettings,
       maxSubscribedChars: Int
   ): Option[String] =
     params match
       case Json.Obj(fields) =>
         val (filter, rest) = fields.partition(_._1 == "notifications")
-        refusal("params without `notifications`", List(Json.Obj(rest)), MaxValues, MaxChars)
+        refusal(
+          "params without `notifications`",
+          List(Json.Obj(rest)),
+          limits.maxRetainedValues,
+          limits.maxRetainedChars
+        )
           .orElse(
             refusal(
               "`notifications`",
               filter.map(_._2),
               // URIs and task ids: two lists.
-              saturated(2L * maxSubscriptions + MaxValues),
-              saturated(maxSubscribedChars.toLong + MaxChars)
+              saturated(2L * limits.maxSubscriptionsPerSession + limits.maxRetainedValues),
+              saturated(maxSubscribedChars.toLong + limits.maxRetainedChars)
             )
           )
       case _ => None
@@ -94,7 +96,8 @@ private[fastmcp] object ClientRetention:
       frameChars: Int,
       settings: McpServerSettings
   ): Option[McpError] =
-    val max = 2 * (settings.changeNotifications.maxSubscribedChars.toLong + 2 * MaxChars)
+    val max = 2 * (settings.changeNotifications.maxSubscribedChars.toLong +
+      2L * settings.limits.maxRetainedChars)
     request.method match
       case Methods.SubscriptionsListen | McpEvents.MethodStream if frameChars > max =>
         Some(

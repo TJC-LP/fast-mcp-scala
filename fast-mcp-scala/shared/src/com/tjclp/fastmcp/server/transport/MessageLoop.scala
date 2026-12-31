@@ -101,8 +101,23 @@ object MessageLoop:
             case Some(violation) => Left(parseFailure(violation.message))
             // AST path: the envelope decoder is `mapOrFail`, whose `unsafeFromJsonAST` override
             // applies straight to the node — no re-encode.
-            case None => json.as[JsonRpcMessage].left.map(parseFailure)
+            case None =>
+              json.as[JsonRpcMessage].left.map(parseFailure).flatMap(boundId(_, limits.maxIdChars))
         }
+
+  /** Drop an id over `max` characters: nothing behind this point repeats or stores one. A request
+    * becomes [[Invalid]] (`-32600`, null id); a response with such an id answers nothing the server
+    * asked.
+    */
+  private def boundId(message: JsonRpcMessage, max: Int): Either[JsonRpcMessage, JsonRpcMessage] =
+    def tooLong(id: RequestId) = RequestId.isTooLong(id, max)
+    def reason = s"JSON-RPC id must be at most $max characters"
+    message match
+      case Request(id, _, _) if tooLong(id) => Right(Invalid(None, reason))
+      case Invalid(Some(id), problem) if tooLong(id) => Right(Invalid(None, problem))
+      case Success(id, _) if tooLong(id) => Left(parseFailure(reason))
+      case Failure(Some(id), error) if tooLong(id) => Right(Failure(None, error))
+      case other => Right(other)
 
   private def parseFailure(detail: String): JsonRpcMessage =
     Failure(None, McpError.parseError(s"Parse error: $detail").toErrorObject)

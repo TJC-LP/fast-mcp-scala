@@ -44,13 +44,6 @@ object Protocol:
     if LegacyProtocolVersions.contains(requested) then List(LatestProtocolVersion)
     else SupportedProtocolVersions
 
-  /** The longest string accepted as a JSON-RPC request id or a progress token, in UTF-16 code
-    * units. Both are correlation handles that the server repeats in every message of a request's
-    * stream and may keep for as long as a session lives, so their size is not the client's to
-    * choose.
-    */
-  private[fastmcp] val MaxCorrelationIdChars: Int = 512
-
   /** JSON-RPC version string embedded in every request/response. */
   val JsonRpcVersion: String = "2.0"
 
@@ -120,7 +113,7 @@ object ProgressToken:
       },
       JsonDecoder[zio.json.ast.Json].mapOrFail {
         case zio.json.ast.Json.Str(s) =>
-          Either.cond(!isTooLong(s), StringToken(s), TooLong)
+          Right(StringToken(s))
         // Json.Num wraps java.math.BigDecimal — wrap in scala BigDecimal for isWhole/toLong.
         case zio.json.ast.Json.Num(n) if BigDecimal(n).isWhole =>
           Right(NumberToken(BigDecimal(n).toLong))
@@ -128,9 +121,3 @@ object ProgressToken:
           Left(s"progressToken must be string or whole number, got: ${JsonLimits.typeName(other)}")
       }
     )
-
-  private[fastmcp] def isTooLong(token: String): Boolean =
-    token.length > Protocol.MaxCorrelationIdChars
-
-  private[fastmcp] val TooLong: String =
-    s"progressToken must be at most ${Protocol.MaxCorrelationIdChars} characters"

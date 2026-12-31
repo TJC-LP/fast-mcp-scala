@@ -140,7 +140,8 @@ for a whole heartbeat interval: the unread messages are dropped and the connecti
 a result. The client resumes from the last cursor it read.
 
 An open stream keeps its request, so `events/stream` refuses with `-32602` a request whose `params`,
-`_meta` included, hold more than 256 JSON values or 16 KiB of text. Log and progress notifications sent from a source are not delivered
+`_meta` included, hold more than 256 JSON values or 16 KiB of text (`limits.maxRetainedValues`,
+`maxRetainedChars`). Log and progress notifications sent from a source are not delivered
 over HTTP, because the stream carries the subscription's messages only.
 
 `McpServerSettings(events = EventSettings(...))`:
@@ -242,6 +243,10 @@ address outright is refused (`-32027`, `connection_refused`) without being count
 remembers at most 16384 of these events; while that many are less than a minute old, every new
 verification is refused.
 
+`withVerificationLimits(perPrincipal, perAddress)` changes the two numbers, for clients you trust with
+more. Keep the first below the second, or one caller can use up an address for the others. Endpoints
+you know are better named in `withTrustedUrls`: they are not asked at all.
+
 ### Settings
 
 | `WebhookSettings` | Default | |
@@ -250,6 +255,7 @@ verification is refused.
 | `withStore(store)` | none | see below |
 | `withMaxSubscriptions(total, perPrincipal)` | 1024, 64 | `-32025` beyond. One that the source ended counts until its endpoint was told, or the retries of that are over |
 | `withMaxSubscriptionBytes(perSubscription, perPrincipal, total)` | 256 KiB, 4 MiB, 64 MiB | memory for what subscriptions keep of their requests (`arguments`, URL, `cursor`), estimated: many small values take several times their JSON text. `-32602` for one that is too large, `-32025` with `data.limit: "subscriptionBytes"` when there is no room |
+| `withVerificationLimits(perPrincipal, perAddress)` | 5, 10 | endpoint verifications a minute, see [above](#how-many-verifications-are-sent) |
 | `withMaxInFlight(n)` | 16 | events of one subscription under way at once, waiting for a retry included. The source is not read further meanwhile |
 | `withRequestTimeout(d)` | 5 s | for one request |
 | `withRetryDelays(delays)` | 5 s, 30 s, 2 min, 5 min | one attempt more than there are delays |

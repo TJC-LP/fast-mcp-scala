@@ -322,8 +322,9 @@ final class McpRouter[R] private[fastmcp] (
       params: Json,
       modern: Boolean
   ): URIO[R, Option[JsonRpcMessage]] =
-    if McpRouter.progressTokenTooLong(params) then
-      ZIO.some(Failure(Some(id), McpError.invalidParams(ProgressToken.TooLong).toErrorObject))
+    if McpRouter.progressTokenTooLong(params, limits.maxIdChars) then
+      val reason = s"progressToken must be at most ${limits.maxIdChars} characters"
+      ZIO.some(Failure(Some(id), McpError.invalidParams(reason).toErrorObject))
     else dispatchAdmitted(session, id, method, params, modern)
 
   private def dispatchAdmitted(
@@ -434,7 +435,9 @@ final class McpRouter[R] private[fastmcp] (
   private def handleCancellation(session: Session, params: Json): UIO[Unit] =
     params.as[CancelledNotificationParams] match
       case Right(p) =>
-        p.requestId.flatMap(_.as[RequestId].toOption) match
+        p.requestId
+          .flatMap(_.as[RequestId].toOption)
+          .filterNot(RequestId.isTooLong(_, limits.maxIdChars)) match
           case Some(reqId) => session.cancelInflight(reqId)
           case None => ZIO.unit
       case Left(_) => ZIO.unit
@@ -444,9 +447,9 @@ object McpRouter:
   /** A handler repeats `_meta.progressToken` in every progress notification it sends, so its length
     * is checked before any handler runs.
     */
-  private def progressTokenTooLong(params: Json): Boolean =
+  private def progressTokenTooLong(params: Json, max: Int): Boolean =
     JsonFields.get(params, "_meta").flatMap(JsonFields.get(_, "progressToken")).exists {
-      case Json.Str(token) => ProgressToken.isTooLong(token)
+      case Json.Str(token) => token.length > max
       case _ => false
     }
 

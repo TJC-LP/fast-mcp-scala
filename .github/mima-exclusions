@@ -23,9 +23,9 @@ MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.McpServerSettings.copy   #
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.TaskSettings.this        # the 11-field constructor of 1.0.x; the 1.1.0 fields take their defaults
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.TaskSettings.apply       # the 11-field apply of 1.0.x; the 1.1.0 fields take their defaults
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.TaskSettings.copy        # the 11-field copy of 1.0.x; the 1.1.0 fields keep their values
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.this       # the 5-field constructor of 1.0.x; the 1.1.0 fields take their defaults
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.apply      # the 5-field apply of 1.0.x; the 1.1.0 fields take their defaults
-MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.copy       # the 5-field copy of 1.0.x; the 1.1.0 fields keep their values
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.this       # the 5-field (1.0.x) and 10-field (1.1.0 to 1.3.0) constructor; later fields take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.apply      # the 5-field (1.0.x) and 10-field (1.1.0 to 1.3.0) apply; later fields take their defaults
+MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.LimitSettings.copy       # the 5-field (1.0.x) and 10-field (1.1.0 to 1.3.0) copy; later fields keep their values
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.codec.DefaultDecodeContext.this # the (maxDepth, maxObjectFields) constructor of 1.0.x; the 1.1.0 bounds take their defaults
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.manager.ToolManager.this # the no-argument constructor of 1.0.x; validateInput takes its default
 MethodNoLongerCheckedProblem com.tjclp.fastmcp.server.router.Builtins.this     # the 12-parameter constructor of 1.0.x, from before the Skills extension, the 14-parameter one of 1.1.0 to 1.2.0, from before the change publishers, and the 16-parameter one of 1.3.0, from before `maskToolErrors`

@@ -417,8 +417,8 @@ final class Session private (
   // touching anything else: at most `MaxEarlyCancels` entries, and an entry applies only to a
   // request registered within `EarlyCancelWindowMs` of it. Request ids are unique within a
   // session; the window limits the damage for a client that reuses them anyway. An id is at most
-  // `Protocol.MaxCorrelationIdChars` characters, and entries past the window are dropped whenever
-  // the memory is read or written, so a stored session keeps at most 32 Ki characters here.
+  // `limits.maxIdChars` characters, and entries past the window are dropped whenever the memory is
+  // read or written, so by default a stored session keeps at most 32 Ki characters here.
   private val earlyCancelled =
     new java.util.concurrent.atomic.AtomicReference(Vector.empty[(RequestId, Long)])
 

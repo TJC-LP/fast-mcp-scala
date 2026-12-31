@@ -24,9 +24,12 @@ import com.tjclp.fastmcp.testkit.Await
   */
 class JvmKeepAliveTest extends AnyFunSuite with Matchers:
 
+  // Not the default, so that a value that is not passed on shows.
+  private val Idle = 90
+
   /** By name, as the library looks them up. */
   private val expected = Map(
-    "TCP_KEEPIDLE" -> TcpKeepAlive.IdleSeconds,
+    "TCP_KEEPIDLE" -> Idle,
     "TCP_KEEPINTERVAL" -> TcpKeepAlive.IntervalSeconds,
     "TCP_KEEPCOUNT" -> TcpKeepAlive.Probes
   )
@@ -37,7 +40,7 @@ class JvmKeepAliveTest extends AnyFunSuite with Matchers:
   test("the platforms this library is developed and deployed on let a socket have the times") {
     val os = java.lang.System.getProperty("os.name")
     assume(os == "Linux" || os == "Mac OS X")
-    JvmKeepAlive.times.map((option, value) => option.name -> value.intValue).toMap shouldBe expected
+    JvmKeepAlive.times(Idle).map((option, value) => option.name -> value.intValue).toMap shouldBe expected
   }
 
   test("the socket backend's accepted sockets") {
@@ -45,7 +48,7 @@ class JvmKeepAliveTest extends AnyFunSuite with Matchers:
     val client = new Socket(listener.getInetAddress, listener.getLocalPort)
     val accepted = listener.accept()
     try
-      JvmKeepAlive.accepted(accepted)
+      JvmKeepAlive.accepted(accepted, Idle)
       accepted.getKeepAlive shouldBe true
       options(accepted.supportedOptions).foreach { (name, option) =>
         accepted.getOption(option) shouldBe Integer.valueOf(expected(name))
@@ -62,7 +65,12 @@ class JvmKeepAliveTest extends AnyFunSuite with Matchers:
       val listener = new ServerBootstrap()
         .group(group)
         .channelFactory(
-          NettyConnections.channelFactory(ChannelType.NIO, ConnectionSettings(), 1024, () => ())
+          NettyConnections.channelFactory(
+            ChannelType.NIO,
+            ConnectionSettings(tcpKeepAliveIdle = java.time.Duration.ofSeconds(Idle.toLong)),
+            1024,
+            () => ()
+          )
         )
         .childHandler(watch)
         .bind(new InetSocketAddress(InetAddress.getLoopbackAddress, 0))
@@ -74,7 +82,7 @@ class JvmKeepAliveTest extends AnyFunSuite with Matchers:
         val config = Await.until("a connection is accepted")(child.get)(_.isDefined).map(_.config)
         config.map(_.getOption(ChannelOption.SO_KEEPALIVE)) shouldBe
           Some(java.lang.Boolean.TRUE)
-        JvmKeepAlive.times.foreach { (option, value) =>
+        JvmKeepAlive.times(Idle).foreach { (option, value) =>
           config.map(_.getOption(NioChannelOption.of(option))) shouldBe Some(value)
         }
       finally client.close()

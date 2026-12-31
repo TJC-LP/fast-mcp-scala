@@ -906,6 +906,27 @@ class WebhooksSpec extends AsyncFunSuite:
       assert(refused.map(code).distinct == List(-32025)))
   }
 
+  test("the verification limits are settings") {
+    run(for
+      to <- endpoint
+      from <- source()
+      c <- client(to, List(from.event), _.withVerificationLimits(perPrincipal = 12, perAddress = 15))
+      as = (who: String, n: Int) => c.caller.set(Some(who)) *> c.subscribe(url = s"https://$who.test/$n")
+      alice <- ZIO.foreach((1 to 14).toList)(as("alice", _))
+      bob <- ZIO.foreach((1 to 5).toList)(as("bob", _))
+    yield
+      val refused = (replies: List[Json]) =>
+        replies.filter(JsonFields.get(_, "error").isDefined).map(at(_, "error", "data").toJson)
+      assert(refused(alice) == List.fill(2)("""{"limit":"verifications","max":12}"""))
+      assert(refused(bob) == List.fill(2)("""{"limit":"verifications","max":15}"""))
+      val bad = List((0, 10), (5, 0), (11, 10))
+      assert(
+        bad.forall((caller, address) =>
+          scala.util.Try(WebhookSettings(_ => ZIO.none)(using to).withVerificationLimits(caller, address)).isFailure
+        )
+      ))
+  }
+
   test("a trusted URL is not challenged") {
     run(for
       to <- endpoint

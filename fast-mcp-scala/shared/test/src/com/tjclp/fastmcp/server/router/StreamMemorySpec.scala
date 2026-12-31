@@ -194,6 +194,53 @@ class StreamMemorySpec extends AsyncFunSuite:
       assert(served.forall(_.contains(""""result""""))))
   }
 
+  test("`limits.maxIdChars` moves the bound of ids, tokens and remembered cancellations") {
+    def ids(max: Int, length: Int) =
+      val id = "y" * length
+      val server =
+        McpServer("Limits", "1.0.0", McpServerSettings(limits = LimitSettings(maxIdChars = max)))
+      val call =
+        s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"count","arguments":{},"_meta":{"progressToken":"$id"}}}"""
+      for
+        _ <- server.tool(McpTool[ChangeArgs, String](name = "count")(_ => ZIO.succeed("ok")))
+        router <- server.buildRouter
+        session <- Session.make("limits")
+        _ <- session.markInitialized
+        ping <- frame(router, session, s"""{"jsonrpc":"2.0","id":"$id","method":"ping"}""")
+        called <- frame(router, session, call)
+        _ <- frame(
+          router,
+          session,
+          s"""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"$id"}}"""
+        )
+      yield (ping.contains(id), called.contains(""""result""""), session.earlyCancelledIds.size)
+    run(for
+      raised <- ids(max = 2000, length = 2000)
+      above <- ids(max = 2000, length = 2001)
+      lowered <- ids(max = 36, length = 37)
+    yield
+      assert(raised == (true, true, 1))
+      assert(above == (false, false, 0))
+      assert(lowered == (false, false, 0)))
+  }
+
+  test("a response whose id is too long answers nothing, and its id goes no further") {
+    val limits = LimitSettings(maxIdChars = 8)
+    def parsed(body: String) = MessageLoop.parseFrame(s"""{"jsonrpc":"2.0",$body}""", limits)
+    assert(parsed(""""id":"123456789","result":{}""").isLeft)
+    assert(
+      parsed(""""id":"123456789","error":{"code":1,"message":"m"}""") match
+        case Right(JsonRpcMessage.Failure(None, _)) => true
+        case _ => false
+    )
+    assert(
+      parsed(""""id":"123456789","method":7""") match
+        case Right(JsonRpcMessage.Invalid(None, _)) => true
+        case _ => false
+    )
+    assert(parsed(""""id":"12345678","result":{}""").isRight)
+  }
+
   test("early cancellations: an over-long id is not kept, and an expired one is dropped") {
     val clock = new ManualClock()
     def cancel(id: String) =

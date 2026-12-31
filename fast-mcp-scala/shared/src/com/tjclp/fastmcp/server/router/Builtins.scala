@@ -208,7 +208,7 @@ final class Builtins[R](
       // is bounded before anything is decoded or stored (see [[ClientRetention]]). Stdio and the
       // sessionless legacy adapter hold one client or nothing at all, and are left alone.
       _ <- ZIO
-        .foreachDiscard(ClientRetention.overBudget(params)) { reason =>
+        .foreachDiscard(ClientRetention.overBudget(params, limits)) { reason =>
           ZIO.fail(McpError.invalidParams(s"initialize: $reason"))
         }
         .when(session.isProtocolSession)
@@ -527,7 +527,7 @@ final class Builtins[R](
       _ <- ZIO.foreachDiscard(
         ClientRetention.listenOverBudget(
           params,
-          limits.maxSubscriptionsPerSession,
+          limits,
           changeHub.fold(0)(_.settings.maxSubscribedChars)
         )
       )(reason => ZIO.fail(McpError.invalidParams(s"subscriptions/listen: $reason")))

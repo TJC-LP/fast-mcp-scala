@@ -13,32 +13,38 @@ import com.tjclp.fastmcp.server.ServerClock
   * connections each address got. Subscribing must not be a way to make the server flood somebody,
   * whatever names point there, nor may one caller use up what an address is allowed for the others.
   *
-  * A caller is counted first and has the smaller bound, so it adds only a few entries a minute to a
-  * ledger that holds [[VerificationLedger.MaxEntries]]. Each entry is added and removed once.
+  * A caller is counted first and has a bound of its own, so by default it adds only a few entries a
+  * minute to a ledger that holds [[VerificationLedger.MaxEntries]]. Each entry is added and removed
+  * once.
   */
-private[webhook] final class VerificationLedger(clock: ServerClock):
+private[webhook] final class VerificationLedger(
+    clock: ServerClock,
+    maxPerCaller: Int,
+    maxPerAddress: Int
+):
   import VerificationLedger.*
 
   private val state = new AtomicReference(State())
 
   /** One more verification for `principal`. */
-  def caller(principal: String): Either[McpError, Unit] = count(Subject.Caller(principal))
+  def caller(principal: String): Either[McpError, Unit] =
+    count(Subject.Caller(principal), maxPerCaller)
 
   /** One more connection to `address`. */
   def connection(address: IpAddress): Either[McpError, Unit] =
-    count(Subject.Destination(address.destination))
+    count(Subject.Destination(address.destination), maxPerAddress)
 
   /** What is kept at the moment. For tests. */
   def size: Int = state.get().size
 
   @tailrec
-  private def count(subject: Subject): Either[McpError, Unit] =
+  private def count(subject: Subject, max: Int): Either[McpError, Unit] =
     val now = clock.monotonicMs()
     val current = state.get()
     val recent = current.since(now - WindowMs)
-    val admitted = recent.counts.getOrElse(subject, 0) < subject.max && recent.size < MaxEntries
+    val admitted = recent.counts.getOrElse(subject, 0) < max && recent.size < MaxEntries
     if !state.compareAndSet(current, if admitted then recent.added(subject, now) else recent) then
-      count(subject)
+      count(subject, max)
     else
       Either.cond(
         admitted,
@@ -46,20 +52,18 @@ private[webhook] final class VerificationLedger(clock: ServerClock):
         McpError.resourceExhausted(
           s"${McpEvents.MethodSubscribe}: too many endpoint verifications; try again in a minute",
           "verifications",
-          Some(subject.max.toLong)
+          Some(max.toLong)
         )
       )
 
 private[webhook] object VerificationLedger:
 
-  val MaxPerCaller = 5
-  val MaxPerDestination = 10
   val MaxEntries = 16384
   private val WindowMs = 60_000L
 
-  private enum Subject(val max: Int):
-    case Caller(principal: String) extends Subject(MaxPerCaller)
-    case Destination(address: IpAddress) extends Subject(MaxPerDestination)
+  private enum Subject:
+    case Caller(principal: String)
+    case Destination(address: IpAddress)
 
   /** `entries` in the order they were made, `counts` how many of them each subject has. */
   private final case class State(

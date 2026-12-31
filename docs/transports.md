@@ -598,7 +598,8 @@ grace other legacy replies have).
 **256 JSON values** (every object, array, string, number, boolean and null in the two members) and
 **16 KiB of text** (16,384 UTF-16 code units of member names, string values and number digits). An
 `initialize` over either bound is refused with `-32602` on the legacy streamable adapter. The
-budget is a fixed constant: it does not grow with `maxRequestBodyBytes` or `limits.maxFrameChars`.
+budget is set by `limits.maxRetainedValues` and `limits.maxRetainedChars` (since 1.4.0) and does not
+grow with `maxRequestBodyBytes` or `limits.maxFrameChars`.
 An ordinary `initialize` uses a few dozen values and a few hundred characters; the one thing that
 can meet the bound in practice is an icon sent inline as a large `data:` URI. Stdio and the
 sessionless adapter (`stateless = true`) store no session and are not subject to the budget.
@@ -609,7 +610,7 @@ hold:
 | Per session | Bound | Worst case |
 | --- | --- | --- |
 | `clientInfo` + `capabilities` | 256 JSON values, 16 KiB of text | under 100 KiB of heap on the JVM: the text at up to two bytes a character (32 KiB) plus object overhead per value |
-| Cancellations of requests not seen yet | 64 ids of at most 512 characters; dropped after 10 s, at the session's next request or cancellation | 32 Ki characters, about 64 KiB |
+| Cancellations of requests not seen yet | 64 ids of at most `limits.maxIdChars` (512) characters; dropped after 10 s, at the session's next request or cancellation | 32 Ki characters, about 64 KiB |
 | `resources/subscribe` URIs (only with `resourcesSubscribe = true`) | `limits.maxSubscriptionsPerSession` × `limits.maxUriChars` (1024 × 8192) | 8 Mi characters, about 16 MiB |
 | Legacy tasks (only with `tasks.enabled`) | `TaskSettings` caps, in entries and in bytes | see [tasks.md](tasks.md#memory-bounds) |
 | Messages buffered for the GET stream (JVM; server-emitted, not client-supplied) | `limits.maxOutboundMessages` messages (256); a count, not a byte bound | see [Messages outside a request](#messages-outside-a-request) |
@@ -740,7 +741,7 @@ no reply (it fails with its timeout). A JVM client whose GET stream falls more t
 | `sessionPrincipal` | `None` | Names the caller of a legacy request from its `contextHeaders`; a session then belongs to the caller that opened it. See "Who may use a session". |
 | `httpRoutes` | `Nil` | Plain `GET` (and `HEAD`) routes served next to the MCP endpoint (since 1.1.0): `HttpRoute.get("/health")(...)`. Behind the Host/Origin guard; never the endpoint itself. See [Other routes on the listener](#other-routes-on-the-listener-httproutes). |
 | `tasks` | `TaskSettings()` | The Tasks extension, off by default (see [tasks.md](./tasks.md)). |
-| `limits` | `LimitSettings()` | Input bounds on every transport: `maxFrameChars` 4 MiB, `maxDepth` 64, `maxObjectFields` 1024, `maxArrayElements` 4096, `maxValues` 65536, `maxNumberDigits` 512, `maxNumberExponent` 512 (`-32700` / HTTP 400 before dispatch), `maxUriChars` 8192 and `maxSubscriptionsPerSession` 1024 (`-32602`); plus `maxOutboundMessages` 256, the per-session buffer for messages emitted outside a request. See [Input limits](#input-limits). |
+| `limits` | `LimitSettings()` | Input bounds on every transport: `maxFrameChars` 4 MiB, `maxDepth` 64, `maxObjectFields` 1024, `maxArrayElements` 4096, `maxValues` 65536, `maxNumberDigits` 512, `maxNumberExponent` 512 (`-32700` / HTTP 400 before dispatch), `maxUriChars` 8192 and `maxSubscriptionsPerSession` 1024 (`-32602`); `maxIdChars` 512, `maxRetainedValues` 256 and `maxRetainedChars` 16384; plus `maxOutboundMessages` 256, the per-session buffer for messages emitted outside a request. See [Input limits](#input-limits). |
 
 HTTP-specific fields are ignored under stdio; `limits`, `tasks` and `exposeTemplatesEndpoint` apply on every transport.
 
@@ -762,10 +763,13 @@ cannot be disabled, only moved; the constructor rejects out-of-range values at c
 | `maxUriChars` | `8192` | A client-supplied resource URI (`resources/read`, `resources/subscribe`, `resources/unsubscribe`, `subscriptions/listen` entries). |
 | `maxSubscriptionsPerSession` | `1024` | Distinct URIs one legacy session may hold via `resources/subscribe`. |
 | `maxOutboundMessages` | `256` | Server→client messages one session buffers outside a request's own response stream — see [Messages outside a request](#messages-outside-a-request). Applies to the stdio session (back-pressure at the bound) and to each legacy JVM HTTP session (oldest dropped at the bound); sessions with no reader buffer nothing. Also the unread messages of one HTTP request's reply, on every backend and in both eras: at the bound further log and progress messages are dropped until the client reads, and nothing else is. |
+| `maxIdChars` | `512` | Since 1.4.0. A string request id and a string `_meta.progressToken`, which the server repeats in what it sends. |
+| `maxRetainedValues` | `256` | Since 1.4.0. JSON values kept of a client's request for longer than a call: `clientInfo` + `capabilities` of a stored legacy session, the params of an open `subscriptions/listen` or `events/stream`. `-32602` beyond. |
+| `maxRetainedChars` | `16384` | Since 1.4.0. The same in characters of member names, strings and numbers. |
 
-One limit is fixed: a string request id or `_meta.progressToken` holds at most **512 characters**, on
-every transport. A request with a longer id is answered `-32600` with a null id, one with a longer
-token `-32602`; neither error repeats the value.
+A request with an id over `maxIdChars` is answered `-32600` with a null id, one with a longer token
+`-32602`; neither error repeats the value. What `maxRetainedValues` and `maxRetainedChars` count is
+described under [The legacy session store](#the-legacy-session-store).
 
 A frame that violates `maxFrameChars`, `maxDepth`, `maxObjectFields`, `maxArrayElements`,
 `maxValues`, `maxNumberDigits` or `maxNumberExponent` is answered with JSON-RPC `-32700` (HTTP 400)
@@ -876,18 +880,21 @@ has the next move, no timeout runs.
 | `writeStallTimeout`: the client takes nothing of a reply | 30 s | yes | yes | yes; a complete reply of up to 32 KiB counts as sent and falls under `idleTimeout` |
 | `maxConnections`: more wait in the kernel's backlog | `None` | 4096 | 256 | not available; startup warns when it is set |
 | `maxStreamsPerClient`: event streams of one peer address; one more is 503 | `None` | three quarters of the ceiling | three quarters of the ceiling | not applied |
+| `tcpKeepAliveIdle`: quiet time before the kernel asks whether the client is there | 60 s | yes | yes | the interval of the comment on a quiet event stream |
 
-Timeouts are between 1 ms and 2147482 s and counts at least 1; anything else is refused when the
+Timeouts are between 1 ms and 2147482 s, `tcpKeepAliveIdle` between 1 s and 32767 s, and counts at
+least 1; anything else is refused when the
 settings are built. The JVM and Scala Native backends check about once a second, Bun fires within
 about four seconds of the time. After an event stream or a large reply, Bun closes the idle connection
 after the shorter of `idleTimeout` and `writeStallTimeout`.
 
 A socket backend built with `withSettings(...)` uses the timeouts and `maxConnections` given there and
-not those of the settings; `maxStreamsPerClient` always comes from the settings.
+not those of the settings; `maxStreamsPerClient` and `tcpKeepAliveIdle` always come from the settings.
 
 **Clients that vanish.** A client can go without closing its connection: its network drops, its
 machine is suspended. On zio-http and the socket backend every accepted connection has TCP keepalive
-on: after 60 seconds of quiet the kernel asks six times, 10 seconds apart, and closes the connection
+on: after 60 seconds of quiet (`tcpKeepAliveIdle`) the kernel asks six times, 10 seconds apart, and
+closes the connection
 when nothing answers. The request on it is then stopped and its stream slot freed as for any
 disconnect: **two minutes** at most, with no heartbeat configured and no byte added to any reply.
 Limits of that:
@@ -902,7 +909,8 @@ Limits of that:
   offers `TCP_KEEPIDLE`). Elsewhere keepalive runs on
   the system's own, commonly two hours.
 - Bun offers no TCP keepalive on accepted connections. An open stream there gets a comment (`: ping`)
-  every 60 seconds even when `keepAliveInterval` is unset, and the connection ends when the system's
+  every 60 seconds (`tcpKeepAliveIdle`) even when `keepAliveInterval` is unset, and the connection
+  ends when the system's
   retransmissions do. A 2026-07-28 reply that has not begun waits without a heartbeat: a client that
   vanishes during such a call is noticed when the reply is written.
 
@@ -1167,7 +1175,7 @@ is told once about each thing that changed while it was busy.
 | `changeNotifications.maxListenersPerClient` | 64 | the same per client: the peer address on HTTP (requests without one share a bucket; behind a reverse proxy every client is the proxy), the one connection on stdio. `-32003` |
 | `limits.maxSubscriptionsPerSession`, `changeNotifications.maxSubscribedChars` | 1024, 64 KiB | URIs / task ids kept per `subscriptions/listen` request (above) |
 | `limits.maxOutboundMessages` | 256 | see below |
-| the request itself | fixed: 256 JSON values and 16 KiB of text without `notifications`; for `notifications`, `2 × maxSubscriptionsPerSession` values and `maxSubscribedChars` of text, each plus that budget; for the whole body, twice the text allowed | the request is kept for as long as it is open, so a larger one is refused with `-32602` before it is acknowledged |
+| the request itself | `limits.maxRetainedValues` and `maxRetainedChars`: 256 JSON values and 16 KiB of text without `notifications`; for `notifications`, `2 × maxSubscriptionsPerSession` values and `maxSubscribedChars` of text, each plus that budget; for the whole body, twice the text allowed | the request is kept for as long as it is open, so a larger one is refused with `-32602` before it is acknowledged |
 
 What a receiver that does not read costs, per transport:
 
